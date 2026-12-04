@@ -266,8 +266,14 @@ roundup(bytes, 64) + 64 bytes from TX[s] into the peer's RX[s] with imm = the lo
 receive CQ until both the local send completion and the peer's write of q are in; checks the receive completion's
 byte_len and immediate and the trailer the peer wrote against its own slot words (any difference: Mismatch); then
 stores done[s] = q. TX ownership is tcp_proxy's (consumed gates the stage kernel, done waits for the send completion).
-RX ownership is transitive and holds for NSLOT >= 2, so NSLOT < 2 and the stripe thread (`TF_COLL_PROXY_STRIPE_KIB`
-> 0) are refused. The peer writes gather q + NSLOT into RX[s] only after this rank's write of q + NSLOT - 1, which the
+RX ownership is transitive and holds for NSLOT >= 2, so NSLOT < 2 is refused. `TF_COLL_PROXY_STRIPE_KIB` > 0 is
+refused unless it comes with `TF_TP_STRIPE` and `TF_RDMA_DEVICES2`: two rails, a second device, QP, CQ pair and
+registration of the same slab on the second cable. A gather of at least that many payload bytes is cut at half its wire
+bytes (rounded up to 64): the first part on rail 1, the rest with the trailer on rail 2, both posted by the one proxy
+thread (posting is asynchronous, so no second thread is needed and `done` has a single writer); `done` is stored only
+after both rails' send and receive completions, so the sequence below is unchanged: the peer's write of q + NSLOT on
+either rail still waits for this rank's both halves of q + NSLOT - 1. Smaller gathers use rail 1 only; a failure on
+either rail fails the call and poison moves both QPs to ERR; the handshake carries `rails=2`. The peer writes gather q + NSLOT into RX[s] only after this rank's write of q + NSLOT - 1, which the
 proxy posts only once stage(q + NSLOT - 1) set ready. The engine issues every gather on its one stream, one begun
 gather at a time, so collect(q), the last reader of RX[s], is ahead of that stage in stream order. gatherEnd refuses
 an end on a different stream from its begin (CollectiveFailed), the one way a caller could break that order inside a

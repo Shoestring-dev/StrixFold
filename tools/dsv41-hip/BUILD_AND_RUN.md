@@ -84,7 +84,7 @@ probe. Put your copy at the same path under each box's `$HOME`, then from the de
 
 A pair linked by RDMA-capable network cards (RoCE v2) can set `TRANSPORT=rdma` with `RDMA_DEV0`/`RDMA_DEV1` (or
 `RDMA_IFNAME`) and `RDMA_GID`: the slot collective then moves each gather as one RDMA write with immediate instead of
-over TCP (COLLECTIVES-DESIGN.md 3.6). `TP_STRIPE` and `COLL_PROXY_STRIPE_KIB` must be empty, `RLIMIT_MEMLOCK` must
+over TCP (COLLECTIVES-DESIGN.md 3.6). `TP_STRIPE` and `COLL_PROXY_STRIPE_KIB` must be empty (or all of `TP_STRIPE`, `COLL_PROXY_STRIPE_KIB` > 0 and `RDMA_DEV0_2`/`RDMA_DEV1_2` set: two rails, memlock then counts the slab twice), `RLIMIT_MEMLOCK` must
 cover the slab, and `preflight.sh --rdma-check` on each box says whether a rank can start.
 
 ```
