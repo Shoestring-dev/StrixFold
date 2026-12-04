@@ -223,25 +223,71 @@ pub const Nic = struct {
 
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
+/// How many rails (one QP each, one device and cable each) a rank runs, from the settings that name them.
+pub const RailPlan = union(enum) {
+    one,
+    two,
+    refused: []const u8,
+};
+
+/// One rail (the default) needs none of the three settings; two rails need all three: TF_TP_STRIPE (the second cable's
+/// address, rank 0's), TF_COLL_PROXY_STRIPE_KIB > 0 (the split threshold) and TF_RDMA_DEVICES2 (the second devices).
+pub fn railPlan(tp_stripe: bool, stripe_kib: u64, devices2: bool) RailPlan {
+    const n: u8 = @as(u8, @intFromBool(tp_stripe)) + @intFromBool(stripe_kib != 0) + @intFromBool(devices2);
+    if (n == 0) return .one;
+    if (n == 3) return .two;
+    if (stripe_kib == 0) return .{ .refused = "a second rail needs TF_COLL_PROXY_STRIPE_KIB > 0 (the split threshold); with it 0 nothing would use the second QP" };
+    if (!tp_stripe) return .{ .refused = "a second rail needs TF_TP_STRIPE (rank 0's address on the second cable)" };
+    if (!devices2) return .{ .refused = "a second rail needs TF_RDMA_DEVICES2 (the second device of each rank)" };
+    return .{ .refused = "rail settings differ" };
+}
+
+pub const max_rails = 2;
+
+/// A gather's wire bytes (payload rounded up, then the trailer) cut for two rails: the first rail's part is half,
+/// rounded up to 64 (tcp_proxy's splitAt); the second rail's part is the rest and carries the trailer.
+pub fn splitWire(len: u64) struct { first: u64, second: u64 } {
+    const first = @min(len, std.mem.alignForward(u64, len / 2, 64));
+    return .{ .first = first, .second = len - first };
+}
+
+/// A comma list of device names: the one name for both ranks, or rank's own; null when it names none for `rank`.
+pub fn pickDevice(text: []const u8, buf: *[64]u8, rank: u32) ?[]const u8 {
+    var it = std.mem.tokenizeAny(u8, text, ",+ ");
+    var first: ?[]const u8 = null;
+    var pick: ?[]const u8 = null;
+    var n: usize = 0;
+    while (it.next()) |p| : (n += 1) {
+        if (n == 0) first = p;
+        if (n == rank) pick = p;
+    }
+    const name = (if (n == 1) first else pick) orelse return null;
+    if (name.len >= buf.len) return null;
+    @memcpy(buf[0..name.len], name);
+    return buf[0..name.len];
+}
+
+/// The second rail's device of this rank: TF_RDMA_DEVICES2, a list in the same form (no other way to name it).
+pub fn deviceName2(buf: *[64]u8, rank: u32) Error![]const u8 {
+    const val = c.getenv("TF_RDMA_DEVICES2") orelse {
+        std.log.err("collectives: the second rail needs TF_RDMA_DEVICES2", .{});
+        return error.BadSetting;
+    };
+    const text = std.mem.span(val);
+    return pickDevice(text, buf, rank) orelse {
+        std.log.err("collectives: TF_RDMA_DEVICES2={s} names no device for rank {d}", .{ text, rank });
+        return error.BadSetting;
+    };
+}
+
 /// This rank's device: TF_RDMA_DEVICES (one name, or one per rank), else TF_RDMA_IFNAME's ibdev, else the only one.
 pub fn deviceName(v: *const Verbs, buf: *[64]u8, rank: u32) Error![]const u8 {
     if (c.getenv("TF_RDMA_DEVICES")) |val| {
         const text = std.mem.span(val);
-        var it = std.mem.tokenizeAny(u8, text, ",+ ");
-        var first: ?[]const u8 = null;
-        var pick: ?[]const u8 = null;
-        var n: usize = 0;
-        while (it.next()) |p| : (n += 1) {
-            if (n == 0) first = p;
-            if (n == rank) pick = p;
-        }
-        const name = (if (n == 1) first else pick) orelse {
+        return pickDevice(text, buf, rank) orelse {
             std.log.err("collectives: TF_RDMA_DEVICES={s} names no device for rank {d}", .{ text, rank });
             return error.BadSetting;
         };
-        if (name.len >= buf.len) return error.BadSetting;
-        @memcpy(buf[0..name.len], name);
-        return buf[0..name.len];
     }
     var names: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
     defer names.deinit();
@@ -279,23 +325,52 @@ pub fn deviceName(v: *const Verbs, buf: *[64]u8, rank: u32) Error![]const u8 {
 
 /// The two ranks' Infos over the control link (both send first), checked for magic, size, slot count, size and length.
 pub fn exchangeInfo(fan: *const Fan, mine: Info) !Info {
-    const link = fan.links[0] orelse return error.NoControlLink;
-    try link.send(std.mem.asBytes(&mine));
-    var buf: [256]u8 = undefined;
-    const got = try link.recv(&buf);
-    if (got.len != @sizeOf(Info)) return error.BadInfo;
-    var theirs: Info = undefined;
-    @memcpy(std.mem.asBytes(&theirs), got);
-    if (theirs.magic != info_magic) return error.BadInfo;
-    if (theirs.nslot != mine.nslot or theirs.slot_bytes != mine.slot_bytes or theirs.rx_len != mine.rx_len) {
-        std.log.err("collectives handshake refused: this rank has {d} slots of {d} bytes ({d}-byte receive region), the peer {d} of {d} ({d})", .{ mine.nslot, mine.slot_bytes, mine.rx_len, theirs.nslot, theirs.slot_bytes, theirs.rx_len });
-        return error.Mismatch;
-    }
-    _ = try pathMtu(mine.active_mtu, theirs.active_mtu);
-    return theirs;
+    var theirs: [1]Info = undefined;
+    try exchangeInfos(fan, &.{mine}, &theirs);
+    return theirs[0];
 }
 
-/// A second small frame each once both QPs are in RTS: neither rank writes before the peer can receive.
+/// The frame a rank sends: its rails' Infos back to back (one rail: the one Info, as before).
+pub fn encodeInfos(buf: []u8, mine: []const Info) []const u8 {
+    const n = mine.len * @sizeOf(Info);
+    @memcpy(buf[0..n], std.mem.sliceAsBytes(mine));
+    return buf[0..n];
+}
+
+/// Checks the peer's frame against this rank's Infos, rail by rail, and fills `theirs`. BadInfo: not a whole number of
+/// Infos or a wrong magic; RailsDiffer: a different number of rails; Mismatch: slot geometry; BadMtu from pathMtu.
+pub fn decodeInfos(got: []const u8, mine: []const Info, theirs: []Info) (Error || error{ RailsDiffer, Mismatch })!void {
+    if (got.len == 0 or got.len % @sizeOf(Info) != 0) return error.BadInfo;
+    if (got.len != mine.len * @sizeOf(Info)) return error.RailsDiffer;
+    for (mine, theirs, 0..) |m, *t, i| {
+        @memcpy(std.mem.asBytes(t), got[i * @sizeOf(Info) ..][0..@sizeOf(Info)]);
+        if (t.magic != info_magic) return error.BadInfo;
+        if (t.nslot != m.nslot or t.slot_bytes != m.slot_bytes or t.rx_len != m.rx_len) return error.Mismatch;
+        _ = try pathMtu(m.active_mtu, t.active_mtu);
+    }
+}
+
+/// Every rail's Info over the control link (both ranks send first), checked as decodeInfos does; refusals are logged.
+pub fn exchangeInfos(fan: *const Fan, mine: []const Info, theirs: []Info) !void {
+    const link = fan.links[0] orelse return error.NoControlLink;
+    var out: [max_rails * @sizeOf(Info)]u8 = undefined;
+    try link.send(encodeInfos(&out, mine));
+    var buf: [256]u8 = undefined;
+    const got = try link.recv(&buf);
+    decodeInfos(got, mine, theirs) catch |e| {
+        switch (e) {
+            error.RailsDiffer => std.log.err("collectives handshake refused: this rank runs {d} rail(s) (one QP each), the peer sent {d} Info(s)", .{ mine.len, got.len / @sizeOf(Info) }),
+            error.Mismatch => for (mine, theirs, 0..) |m, t, i| {
+                if (t.nslot != m.nslot or t.slot_bytes != m.slot_bytes or t.rx_len != m.rx_len)
+                    std.log.err("collectives handshake refused (rail {d}): this rank has {d} slots of {d} bytes ({d}-byte receive region), the peer {d} of {d} ({d})", .{ i + 1, m.nslot, m.slot_bytes, m.rx_len, t.nslot, t.slot_bytes, t.rx_len });
+            },
+            else => {},
+        }
+        return e;
+    };
+}
+
+/// A second small frame each once every QP is in RTS: neither rank writes before the peer can receive.
 pub fn startBarrier(fan: *const Fan) !void {
     const link = fan.links[0] orelse return error.NoControlLink;
     try link.send("rts");
