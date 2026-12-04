@@ -21,6 +21,16 @@ test "trailer placement and the slot capacity" {
     try testing.expect(nic.wireLen(nic.capacity(4_456_448)) == 4_456_448);
 }
 
+// E810/irdma: accept RECV (128) with WITH_IMM as well
+test "a write with immediate completes as RECV (128) or RECV_RDMA_WITH_IMM (129), both need WITH_IMM" {
+    try testing.expect(nic.isImmRecv(128, 2));
+    try testing.expect(nic.isImmRecv(129, 2));
+    try testing.expect(!nic.isImmRecv(128, 0));
+    try testing.expect(!nic.isImmRecv(129, 0));
+    try testing.expect(!nic.isImmRecv(0, 2)); // a send completion with WITH_IMM is not a receive
+    try testing.expect(!nic.isImmRecv(2, 2));
+}
+
 test "the GID index defaults to 3 and refuses malformed settings" {
     try testing.expectEqual(@as(u8, 3), try nic.parseGidIndex(null));
     try testing.expectEqual(@as(u8, 5), try nic.parseGidIndex("5"));
@@ -45,6 +55,79 @@ test "TF_RDMA_DEVICES: one name for both ranks, or one per rank" {
 test "the Info a peer reads is a plain extern struct" {
     try testing.expectEqual(@as(usize, 64), @sizeOf(nic.Info));
     try testing.expectEqual(@as(usize, 40), @offsetOf(nic.Info, "rx_base"));
+}
+
+test "rail plan: one rail needs none of the three settings, two need all three, anything between is refused by name" {
+    try testing.expect(nic.railPlan(false, 0, false) == .one);
+    try testing.expect(nic.railPlan(true, 16, true) == .two);
+    // threshold 0 with the rest set: the second QP would never be used
+    const zero = nic.railPlan(true, 0, true);
+    try testing.expect(zero == .refused);
+    try testing.expect(std.mem.indexOf(u8, zero.refused, "TF_COLL_PROXY_STRIPE_KIB") != null);
+    // the old single-rail refusals: a stripe setting alone is still refused
+    try testing.expect(std.mem.indexOf(u8, nic.railPlan(false, 16, false).refused, "TF_TP_STRIPE") != null);
+    try testing.expect(std.mem.indexOf(u8, nic.railPlan(true, 16, false).refused, "TF_RDMA_DEVICES2") != null);
+    try testing.expect(nic.railPlan(true, 0, false) == .refused);
+    try testing.expect(nic.railPlan(false, 0, true) == .refused);
+    try testing.expect(nic.railPlan(false, 16, true) == .refused);
+}
+
+test "the wire bytes of a split gather: halves rounded to 64, nothing lost, the trailer in the second part" {
+    for ([_]u64{ 0, 1, 1000, 16384, 20480, 65536, 4_136_960, 4_456_448 - 64 }) |bytes| {
+        const len = nic.wireLen(bytes);
+        const s = nic.splitWire(len);
+        try testing.expectEqual(len, s.first + s.second);
+        try testing.expectEqual(@as(u64, 0), s.first % 64);
+        try testing.expect(s.first <= s.second + 64);
+        if (bytes >= 1024) try testing.expect(s.second >= 64 and s.first >= 64); // both rails carry something
+        try testing.expect(s.first <= nic.trailerAt(bytes) or bytes == 0); // the trailer is never in the first part
+    }
+    try testing.expectEqual(@as(u64, 10304), nic.splitWire(nic.wireLen(20480)).first); // 20544 / 2 = 10272, up to 10304
+}
+
+test "the second rail's device is picked from a per-rank list, like TF_RDMA_DEVICES" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("rocep100s0f1", nic.pickDevice("rocep100s0f1", &buf, 0).?);
+    try testing.expectEqualStrings("rocep100s0f1", nic.pickDevice("rocep100s0f1", &buf, 1).?);
+    try testing.expectEqualStrings("b", nic.pickDevice("a,b", &buf, 1).?);
+    try testing.expect(nic.pickDevice("a,b", &buf, 2) == null);
+    try testing.expect(nic.pickDevice("", &buf, 0) == null);
+}
+
+fn testInfo(qpn: u32) nic.Info {
+    return .{ .qpn = qpn, .psn = qpn + 1, .rkey = qpn + 2, .gid = @splat(@truncate(qpn)), .active_mtu = 5, .nslot = 8, .rx_base = 0x1000 * qpn, .rx_len = 8 << 20, .slot_bytes = 1 << 20 };
+}
+
+test "Info frames: one rail is the old single Info, two rails round-trip both QPs, a different rail count is refused" {
+    var buf: [nic.max_rails * @sizeOf(nic.Info)]u8 = undefined;
+    const one = [_]nic.Info{testInfo(7)};
+    const two = [_]nic.Info{ testInfo(7), testInfo(9) };
+    // one rail: exactly the bytes the single-rail code sent
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&one[0]), nic.encodeInfos(&buf, &one));
+    var got1: [1]nic.Info = undefined;
+    try nic.decodeInfos(nic.encodeInfos(&buf, &one), &one, &got1);
+    try testing.expectEqual(@as(u32, 7), got1[0].qpn);
+    // two rails: both QPs and both rkeys come back in order
+    const frame = nic.encodeInfos(&buf, &two);
+    try testing.expectEqual(@as(usize, 2 * @sizeOf(nic.Info)), frame.len);
+    var got2: [2]nic.Info = undefined;
+    try nic.decodeInfos(frame, &two, &got2);
+    try testing.expectEqual(@as(u32, 7), got2[0].qpn);
+    try testing.expectEqual(@as(u32, 9), got2[1].qpn);
+    try testing.expectEqual(@as(u32, 11), got2[1].rkey);
+    try testing.expectEqual(@as(u64, 0x9000), got2[1].rx_base);
+    // rail counts differ in either direction
+    try testing.expectError(error.RailsDiffer, nic.decodeInfos(frame, &one, &got1));
+    try testing.expectError(error.RailsDiffer, nic.decodeInfos(nic.encodeInfos(&buf, &one), &two, &got2));
+    // a torn frame, a wrong magic, a different slot geometry on the second rail only
+    try testing.expectError(error.BadInfo, nic.decodeInfos(frame[0..70], &two, &got2));
+    try testing.expectError(error.BadInfo, nic.decodeInfos(frame[0..0], &two, &got2));
+    var bad = two;
+    bad[1].magic = 1;
+    try testing.expectError(error.BadInfo, nic.decodeInfos(nic.encodeInfos(&buf, &bad), &two, &got2));
+    bad = two;
+    bad[1].nslot = 4;
+    try testing.expectError(error.Mismatch, nic.decodeInfos(nic.encodeInfos(&buf, &bad), &two, &got2));
 }
 
 test "an idle rdma proxy sleeps instead of spinning: its CPU time stays far under the wall clock (no device)" {
@@ -151,6 +234,8 @@ const TestRank = struct {
     tx: []u8,
     rx: []u8,
     nic: Nic,
+    /// the second rail's QP (two-rail tests)
+    nic2: ?Nic = null,
     core: Core = undefined,
     stop: std.atomic.Value(u32) = .init(0),
     exchanged: std.atomic.Value(u64) = .init(0),
@@ -161,8 +246,16 @@ const TestRank = struct {
         r.code = r.core.run();
     }
 
+    fn toErr(r: *TestRank) void {
+        r.nic.toErr();
+        if (r.nic2) |*n2| n2.toErr();
+    }
+
     fn kill(r: *TestRank) void {
-        if (r.alive) r.nic.close();
+        if (r.alive) {
+            r.nic.close();
+            if (r.nic2) |*n2| n2.close();
+        }
         r.alive = false;
     }
 };
@@ -213,6 +306,25 @@ fn testPair(nslot: u32, slot_bytes: u64, progress_ns: u64) !?Pair {
     return p;
 }
 
+/// testPair plus a second QP per rank on TF_RDMA_TEST_DEVICE2 (a different device from the first: its own PD and
+/// registrations of the same slab), gathers from `stripe_min` payload bytes cut over both; null without both devices.
+fn testPair2(nslot: u32, slot_bytes: u64, progress_ns: u64, stripe_min: u64) !?Pair {
+    const dev2 = c.getenv("TF_RDMA_TEST_DEVICE2") orelse return null;
+    var p = (try testPair(nslot, slot_bytes, progress_ns)) orelse return null;
+    errdefer p.close();
+    const gid_index = try nic.parseGidIndex(if (c.getenv("TF_RDMA_GID_INDEX")) |v| std.mem.span(v) else null);
+    for (p.rk) |r| r.nic2 = try Nic.open(&p.v, std.mem.span(dev2), gid_index, r.tx, r.rx);
+    for (p.rk, 0..) |r, i| {
+        const peer = p.rk[1 - i];
+        try r.nic2.?.connect(peer.nic2.?.info(nslot, slot_bytes));
+        r.core.nic2 = &r.nic2.?;
+        r.core.peer_rx2 = peer.nic2.?.rx_base;
+        r.core.peer_rkey2 = peer.nic2.?.mr_rx.rkey;
+        r.core.stripe_min = stripe_min;
+    }
+    return p;
+}
+
 fn runBoth(p: *Pair, g: *[2]FakeGpu) !void {
     const c0 = try std.Thread.spawn(.{}, TestRank.runCore, .{p.rk[0]});
     const c1 = try std.Thread.spawn(.{}, TestRank.runCore, .{p.rk[1]});
@@ -220,7 +332,7 @@ fn runBoth(p: *Pair, g: *[2]FakeGpu) !void {
     g[0].run();
     g1.join();
     for (p.rk) |r| r.stop.store(1, .release);
-    for (p.rk) |r| r.nic.toErr(); // a core waiting for a completion that never comes leaves at once
+    for (p.rk) |r| r.toErr(); // a core waiting for a completion that never comes leaves at once
     c0.join();
     c1.join();
 }
@@ -238,6 +350,39 @@ test "rdma loopback: the slab protocol moves every gather through reused slots, 
         try testing.expectEqual(@as(u64, 2000), r.core.sends);
         try testing.expectEqual(@as(u64, 2000), r.core.recvs);
     }
+}
+
+test "rdma two rails (TF_RDMA_TEST_DEVICE and TF_RDMA_TEST_DEVICE2): split gathers are byte-verified, small ones stay on rail 1" {
+    // sizes run 1000..25000 B (bytesOf): with the threshold at 8192 both kinds occur
+    var p = (try testPair2(4, 32768, 2 * std.time.ns_per_s, 8192)) orelse return error.SkipZigTest;
+    defer p.close();
+    var g = p.gpus(1400);
+    try runBoth(&p, &g);
+    try testing.expectEqual(@as(usize, 0), g[0].bad + g[1].bad);
+    for (p.rk) |r| {
+        try testing.expectEqual(@as(u32, 0), r.code);
+        try testing.expectEqual(@as(u64, 1400), r.exchanged.load(.acquire));
+        // sends and receives are counted per completion: one per rail used by a gather
+        var split: u64 = 0;
+        for (1..1401) |q| split += @intFromBool(@as(u64, 1000 + (q % 7) * 4096) >= 8192);
+        try testing.expectEqual(1400 + split, r.core.sends);
+        try testing.expectEqual(1400 + split, r.core.recvs);
+    }
+}
+
+test "rdma two rails: a dead peer on the second rail fails the call promptly with PeerLost, not at the progress deadline" {
+    var p = (try testPair2(4, 32768, 20 * std.time.ns_per_s, 8192)) orelse return error.SkipZigTest;
+    defer p.close();
+    // rank 1's second QP goes to ERR; rank 0 stages a split gather (20480 B) and must see the rail-2 failure
+    p.rk[1].nic2.?.toErr();
+    p.rk[0].shared.slot[1].bytes = 20480;
+    p.rk[0].shared.slot[1].site = (@as(u32, @intFromEnum(coll.Phase.round_attn)) << 16) | 3;
+    @atomicStore(u64, &p.rk[0].shared.slot[1].ready, 1, .release);
+    const t0 = wire.monotonicNs();
+    const code = p.rk[0].core.run();
+    const waited = wire.monotonicNs() - t0;
+    try testing.expect(code == 1 or code == 5);
+    try testing.expect(waited < 8 * std.time.ns_per_s);
 }
 
 test "rdma loopback: RX reuse with NSLOT=2, a slow collector on one rank and a fast peer: nothing is overwritten" {

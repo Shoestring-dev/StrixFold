@@ -26,6 +26,10 @@ pub const RdmaProxy = struct {
     verbs: Verbs,
     nic: Nic,
     peer: nic.Info,
+    /// the second rail (see rdma_core.Core.nic2): its QP, the peer's Info for it, and the split threshold in bytes
+    nic2: ?Nic = null,
+    peer2: nic.Info = std.mem.zeroes(nic.Info),
+    stripe_min: u64 = std.math.maxInt(u64),
     epoch: [16]u8,
     slab: gpu.HostBuffer,
     shared: *Shared,
@@ -82,6 +86,7 @@ pub const RdmaProxy = struct {
         _ = t.failed.cmpxchgStrong(0, code, .acq_rel, .acquire);
         tcp_proxy.raiseAbort(t.shared);
         t.nic.toErr();
+        if (t.nic2) |*n2| n2.toErr();
         t.host.w.abort();
     }
 
@@ -96,6 +101,10 @@ pub const RdmaProxy = struct {
             .nic = &t.nic,
             .peer_rx = t.peer.rx_base,
             .peer_rkey = t.peer.rkey,
+            .nic2 = if (t.nic2 != null) &t.nic2.? else null,
+            .peer_rx2 = t.peer2.rx_base,
+            .peer_rkey2 = t.peer2.rkey,
+            .stripe_min = t.stripe_min,
             .epoch = t.epoch,
             .stop = &t.stop,
             .exchanged = &t.exchanged,
@@ -177,10 +186,12 @@ pub const RdmaProxy = struct {
         t.stop.store(1, .release);
         @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
         t.nic.toErr(); // posted work flushes; the loop leaves
+        if (t.nic2) |*n2| n2.toErr();
         if (t.thread) |th| th.join();
         // queued kernels see the abort word and leave the slab alone; the MRs go after they drained and the QP is gone
         _ = t.d.api.hipDeviceSynchronize();
         t.nic.close();
+        if (t.nic2) |*n2| n2.close();
         t.verbs.close();
         t.slab.free();
         t.host.coll_().vtable.close(t.host);
@@ -201,10 +212,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const slot_bytes = std.mem.alignForward(u64, slot_kib << 10, 4096);
     const proxy_cpu: i32 = @intCast(try tcp_proxy.envU("TF_COLL_PROXY_CPU", 6));
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
-    if (stripe_kib != 0) {
-        std.log.err("collectives: TF_COLL_PROXY_STRIPE_KIB={d}: kind=rdma moves every slot gather over one QP (a second thread breaks the one-sequence rule)", .{stripe_kib});
-        return error.BadSetting;
-    }
+    // one QP per pair (default), or two rails: TF_TP_STRIPE, TF_COLL_PROXY_STRIPE_KIB > 0 and TF_RDMA_DEVICES2 together
+    const rails: u8 = switch (nic.railPlan(c.getenv("TF_TP_STRIPE") != null, stripe_kib, c.getenv("TF_RDMA_DEVICES2") != null)) {
+        .one => 1,
+        .two => 2,
+        .refused => |why| {
+            std.log.err("collectives: kind=rdma: {s} (TF_COLL_PROXY_STRIPE_KIB={d})", .{ why, stripe_kib });
+            return error.BadSetting;
+        },
+    };
     const gid_index = nic.parseGidIndex(if (c.getenv("TF_RDMA_GID_INDEX")) |v| std.mem.span(v) else null) catch {
         std.log.err("collectives: TF_RDMA_GID_INDEX: a decimal GID index in 0..255", .{});
         return error.BadSetting;
@@ -213,9 +229,22 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer vb.close();
     var name_buf: [64]u8 = undefined;
     const dev_name = try nic.deviceName(&vb, &name_buf, id.rank);
-    // the device name is this rank's own (the two boxes may differ), so it is logged, not compared
+    var name2_buf: [64]u8 = undefined;
+    var dev_name2: []const u8 = "";
+    if (rails == 2) {
+        dev_name2 = try nic.deviceName2(&name2_buf, id.rank);
+        if (std.mem.eql(u8, dev_name, dev_name2)) {
+            std.log.err("collectives: the second rail's device is the first's ({s}): a rail is one device per cable", .{dev_name});
+            return error.BadSetting;
+        }
+    }
+    // the device name is this rank's own (the two boxes may differ), so it is logged, not compared;
+    // the rail count and the split threshold are compared (both ranks must run the same rails)
     var extra_buf: [128]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0", .{ gid_index, nslot, slot_kib });
+    const extra = if (rails == 2)
+        try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe={d} rails=2", .{ gid_index, nslot, slot_kib, stripe_kib })
+    else
+        try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0", .{ gid_index, nslot, slot_kib });
     const se = try tcp_coll.handshake(fan, id, extra);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
@@ -253,13 +282,25 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     };
     t.nic = try Nic.open(&t.verbs, dev_name, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);
     errdefer t.nic.close();
-    t.peer = try nic.exchangeInfo(fan, t.nic.info(nslot, slot_bytes));
+    // the second rail registers the same slab again on its own device (an MR belongs to one device's PD)
+    if (rails == 2) t.nic2 = try Nic.open(&t.verbs, dev_name2, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);
+    errdefer if (t.nic2) |*n2| n2.close();
+    var mine: [nic.max_rails]nic.Info = undefined;
+    var theirs: [nic.max_rails]nic.Info = undefined;
+    mine[0] = t.nic.info(nslot, slot_bytes);
+    if (t.nic2) |*n2| mine[1] = n2.info(nslot, slot_bytes);
+    try nic.exchangeInfos(fan, mine[0..rails], theirs[0..rails]);
+    t.peer = theirs[0];
+    if (rails == 2) t.peer2 = theirs[1];
     try t.nic.connect(t.peer);
+    if (t.nic2) |*n2| try n2.connect(t.peer2);
     try nic.startBarrier(fan);
+    t.stripe_min = if (rails == 2) stripe_kib << 10 else std.math.maxInt(u64);
     t.thread = try std.Thread.spawn(.{}, RdmaProxy.proxyLoop, .{t});
     std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms; larger gathers through tcp_host", .{
         dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms,
     });
+    if (t.nic2) |*n2| std.log.info("collectives: rdma_proxy second rail on {s} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}): gathers of at least {d} KiB are cut over both rails, the same proxy thread posts both writes", .{ dev_name2, n2.active_mtu, n2.qp.qp_num, t.peer2.qpn, t.peer2.rkey, stripe_kib });
     return t.coll_();
 }
 

@@ -51,8 +51,18 @@ serve_load() {
     tcp) ;;
     rdma)
       COLL_KIND=rdma
-      [ -z "$TP_STRIPE" ] || die "TRANSPORT=rdma: TP_STRIPE must be empty (the rdma collective moves every gather over one QP)"
-      [ "${COLL_PROXY_STRIPE_KIB:-0}" = 0 ] || die "TRANSPORT=rdma: COLL_PROXY_STRIPE_KIB must be empty or 0 (no second proxy thread)"
+      # one QP per pair (the default), or two rails: TP_STRIPE (rank 0's second-cable address),
+      # COLL_PROXY_STRIPE_KIB > 0 (the split threshold) and RDMA_DEV0_2 / RDMA_DEV1_2 (the second devices) all set;
+      # anything between is refused
+      RDMA_DEV0_2=${RDMA_DEV0_2:-} RDMA_DEV1_2=${RDMA_DEV1_2:-} RDMA_RAILS=1
+      if [ -n "$TP_STRIPE" ] || [ "${COLL_PROXY_STRIPE_KIB:-0}" != 0 ] || [ -n "$RDMA_DEV0_2$RDMA_DEV1_2" ]; then
+        [ -n "$TP_STRIPE" ] || die "TRANSPORT=rdma: two rails need TP_STRIPE (rank 0's address on the second cable); with one rail it must be empty"
+        [[ ${COLL_PROXY_STRIPE_KIB:-0} =~ ^[0-9]+$ ]] && [ "${COLL_PROXY_STRIPE_KIB:-0}" -gt 0 ] || die "TRANSPORT=rdma: two rails need COLL_PROXY_STRIPE_KIB > 0 (the split threshold); with one rail it must be empty or 0"
+        [ -n "$RDMA_DEV0_2" ] && [ -n "$RDMA_DEV1_2" ] || die "TRANSPORT=rdma: two rails need RDMA_DEV0_2 and RDMA_DEV1_2 (the second device of each rank)"
+        [ -n "$RDMA_DEV0" ] && [ -n "$RDMA_DEV1" ] || die "TRANSPORT=rdma: two rails need RDMA_DEV0 and RDMA_DEV1 as well (named, not found by RDMA_IFNAME)"
+        [ "$RDMA_DEV0" != "$RDMA_DEV0_2" ] && [ "$RDMA_DEV1" != "$RDMA_DEV1_2" ] || die "TRANSPORT=rdma: the second rail's device must differ from the first's (one device per cable)"
+        RDMA_RAILS=2
+      fi
       if [ -n "$RDMA_DEV0$RDMA_DEV1" ]; then
         [ -n "$RDMA_DEV0" ] && [ -n "$RDMA_DEV1" ] || die "TRANSPORT=rdma: RDMA_DEV0 and RDMA_DEV1 come together (both or neither)"
       fi
@@ -178,13 +188,18 @@ PY
 # proxy registers is 2 x 8 slots x COLL_SLOT_KIB (the engine's TF_COLL_SLOTS default); memlock must hold at least
 # that, and 256 MiB.
 serve_rdma_check() {
-  local dv=RDMA_DEV$RANK need args=()
-  need=$(( (2 * 8 * COLL_SLOT_KIB + 1023) / 1024 ))
+  local dv=RDMA_DEV$RANK need args=() dv2=RDMA_DEV${RANK}_2
+  # each rail registers the slab on its own device: the locked bytes count once per rail
+  need=$(( (RDMA_RAILS * 2 * 8 * COLL_SLOT_KIB + 1023) / 1024 ))
   [ "$need" -ge 256 ] || need=256
   [ -n "${!dv:-}" ] && args+=(--dev "${!dv}")
   [ -n "$RDMA_IFNAME" ] && args+=(--ifname "$RDMA_IFNAME")
   python3 "$SERVE_TOOLS/rdma_check.py" "${args[@]}" --gid "$RDMA_GID" --memlock-mib "$need" >&2 ||
     die "rank $RANK: the rdma check failed on $(hostname) (rdma_check.py above)"
+  if [ "$RDMA_RAILS" = 2 ]; then   # the second rail's device: the same checks (GID index is the same on both rails)
+    python3 "$SERVE_TOOLS/rdma_check.py" --dev "${!dv2}" --gid "$RDMA_GID" --memlock-mib "$need" >&2 ||
+      die "rank $RANK: the rdma check of the second rail (${!dv2}) failed on $(hostname) (rdma_check.py above)"
+  fi
 }
 
 # serve_idle (U25): this box is idle before a rank starts: no other engine process, and MemAvailable at least the
@@ -211,6 +226,8 @@ serve_env() {
   if [ "$TRANSPORT" = rdma ]; then
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
     [ -n "$RDMA_DEV0" ] && SERVE_ENV+=(TF_RDMA_DEVICES="$RDMA_DEV0,$RDMA_DEV1")   # rank order: rank 0's, rank 1's
+    # two rails: the split threshold and the second devices (TF_TP_STRIPE below is the same setting as for tcp)
+    [ "$RDMA_RAILS" = 2 ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="$COLL_PROXY_STRIPE_KIB" TF_RDMA_DEVICES2="$RDMA_DEV0_2,$RDMA_DEV1_2")
     [ -n "$RDMA_IFNAME" ] && SERVE_ENV+=(TF_RDMA_IFNAME="$RDMA_IFNAME")
   fi
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
