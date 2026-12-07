@@ -1230,7 +1230,21 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        var n = @min(self.m.prefill_chunk, f.len - f.start);
+        // When prefill_chunk > model.chunk_rows (e.g. 4096), stop on disk / prefix-reuse checkpoints (multiples of
+        // model.chunk_rows) and ensure any tail crossing replay fits within the split halves.
+        if (n > model.chunk_rows) {
+            if (f.last_end > f.start and f.last_end < f.start + n) n = f.last_end - f.start;
+            if (f.keyed) {
+                for (f.s.reuse.marks) |w| {
+                    const at = w / model.chunk_rows * model.chunk_rows;
+                    if (at > f.start and at < f.start + n) n = at - f.start;
+                }
+            }
+            if (self.m.ch2) |ch2| {
+                if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
+            }
+        }
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);

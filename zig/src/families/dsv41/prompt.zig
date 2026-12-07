@@ -330,7 +330,8 @@ pub const Chunk = struct {
         return initSharing(e, a, cap, tokens, null);
     }
 
-    /// init; with `scratch` (the other half of a split chunk, the same rows) its indexer scratch serves this one too.
+    /// init; with `scratch` (the other half of a split chunk, the same rows) every step-local compute buffer is shared
+    /// (the halves run sequentially on one stream), keeping only cross-layer and in-flight gather buffers distinct.
     pub fn initSharing(e: *const Engine, a: *Arena, cap: usize, tokens: usize, scratch: ?*const Chunk) !Chunk {
         if (scratch) |o| if (o.cap != cap) return error.ScratchCapDiffers;
         const c = e.c;
@@ -343,6 +344,8 @@ pub const Chunk = struct {
         const o_lora = l0.wo_a[0].n;
         const ex = l0.experts;
         const sl = e.slots();
+        // On HIP TP2, Engine.sendOf writes directly into the gather's own rank block, so pa/pm/head_l are unused.
+        const in_place_hip = gpu.backend == .hip and two2d(e) == null;
         var ch: Chunk = undefined;
         ch.spans = &.{};
         ch.img_rows = 0;
@@ -350,63 +353,74 @@ pub const Chunk = struct {
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
+        // Cross-layer persistent state (distinct between split halves)
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
         ch.pos = ch.pos0;
         ch.h = try a.take(cap * hc * d * 2);
         ch.h_alt = try a.take(cap * hc * d * 2);
-        ch.x = try a.take(cap * d * 2);
-        ch.part = try a.take(cap * tri_basic.hc_blocks * 32 * 4);
         ch.pre = try a.take(cap * hc * 4);
         ch.pre_a = try a.take(cap * hc * 4);
         ch.pre_f = try a.take(cap * hc * 4);
         ch.post = try a.take(cap * hc * 4);
         ch.comb = try a.take(cap * hc * hc * 4);
-        ch.qa = try a.take(cap * l0.wq_a.n * 2);
-        ch.y = try a.take(cap * hd * 2);
-        ch.qr = try a.take(cap * l0.wq_a.n * 2);
-        ch.q = try a.take(cap * hl * hd * 2);
-        ch.wsrc = try a.take((c.window - 1 + cap) * hd * 2);
-        ch.wlo = try a.take(8);
-        ch.o = try a.take(cap * hl * hd * 2);
-        ch.u = try a.take(cap * groups * o_lora * 2);
-        ch.pa = try a.take(cap * d * 4);
+        ch.pa = if (in_place_hip) 0 else try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
-        ch.neg = try a.take(cap * 8);
-        ch.ring_idx = try a.take((c.window + ring_extra) * 8);
-        ch.rslot = try a.take(ring_extra * 8);
-        ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
-        ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
-        ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
-        ch.invalid = try a.take(4);
-        ch.xf = try a.take(cap * d * 4);
-        ch.gate_f = try a.take(c.experts * d * 4);
-        ch.logits = try a.take(cap * c.experts * 4);
-        ch.pick = try a.take(cap * sl * 4);
-        ch.wts = try a.take(cap * sl * 4);
-        ch.pick_r = 0;
-        ch.wts_r = 0;
-        ch.sh_g = 0;
-        ch.sh_u = 0;
-        ch.sh_h = 0;
-        ch.sh_y = 0;
-        for (e.w.layers) |lay| {
-            const sh = lay.shared orelse continue;
-            ch.pick_r = try a.take(cap * (sl - 1) * 4);
-            ch.wts_r = try a.take(cap * (sl - 1) * 4);
-            ch.sh_g = try a.take(cap * sh.w1.n * 4);
-            ch.sh_u = try a.take(cap * sh.w3.n * 4);
-            ch.sh_h = try a.take(cap * sh.w1.n * 2);
-            break;
-        }
-        for (e.w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
-            ch.sh_y = try a.take(cap * d * 4);
-            break;
-        };
-        ch.pick_vl = try a.take(cap * sl * 4);
-        ch.wts_vl = try a.take(cap * sl * 4);
-        ch.pm = try a.take(cap * d * 4);
+        ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
         ch.gm = try a.take(e.world * cap * d * 4);
+        // Step-local compute scratch (never live across split halves on the single stream)
+        ch.x = if (scratch) |o| o.x else try a.take(cap * d * 2);
+        ch.part = if (scratch) |o| o.part else try a.take(cap * tri_basic.hc_blocks * 32 * 4);
+        ch.qa = if (scratch) |o| o.qa else try a.take(cap * l0.wq_a.n * 2);
+        ch.y = if (scratch) |o| o.y else try a.take(cap * hd * 2);
+        ch.qr = if (scratch) |o| o.qr else try a.take(cap * l0.wq_a.n * 2);
+        ch.q = if (scratch) |o| o.q else try a.take(cap * hl * hd * 2);
+        ch.wsrc = if (scratch) |o| o.wsrc else try a.take((c.window - 1 + cap) * hd * 2);
+        ch.wlo = if (scratch) |o| o.wlo else try a.take(8);
+        ch.o = if (scratch) |o| o.o else try a.take(cap * hl * hd * 2);
+        ch.u = if (scratch) |o| o.u else try a.take(cap * groups * o_lora * 2);
+        ch.neg = if (scratch) |o| o.neg else try a.take(cap * 8);
+        ch.ring_idx = if (scratch) |o| o.ring_idx else try a.take((c.window + ring_extra) * 8);
+        ch.rslot = if (scratch) |o| o.rslot else try a.take(ring_extra * 8);
+        ch.pm_ = if (scratch) |o| o.pm_ else try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
+        ch.pl_ = if (scratch) |o| o.pl_ else try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
+        ch.po_ = if (scratch) |o| o.po_ else try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
+        ch.invalid = if (scratch) |o| o.invalid else try a.take(4);
+        ch.xf = if (scratch) |o| o.xf else try a.take(cap * d * 4);
+        ch.gate_f = if (scratch) |o| o.gate_f else try a.take(c.experts * d * 4);
+        ch.logits = if (scratch) |o| o.logits else try a.take(cap * c.experts * 4);
+        ch.pick = if (scratch) |o| o.pick else try a.take(cap * sl * 4);
+        ch.wts = if (scratch) |o| o.wts else try a.take(cap * sl * 4);
+        if (scratch) |o| {
+            ch.pick_r = o.pick_r;
+            ch.wts_r = o.wts_r;
+            ch.sh_g = o.sh_g;
+            ch.sh_u = o.sh_u;
+            ch.sh_h = o.sh_h;
+            ch.sh_y = o.sh_y;
+        } else {
+            ch.pick_r = 0;
+            ch.wts_r = 0;
+            ch.sh_g = 0;
+            ch.sh_u = 0;
+            ch.sh_h = 0;
+            ch.sh_y = 0;
+            for (e.w.layers) |lay| {
+                const sh = lay.shared orelse continue;
+                ch.pick_r = try a.take(cap * (sl - 1) * 4);
+                ch.wts_r = try a.take(cap * (sl - 1) * 4);
+                ch.sh_g = try a.take(cap * sh.w1.n * 4);
+                ch.sh_u = try a.take(cap * sh.w3.n * 4);
+                ch.sh_h = try a.take(cap * sh.w1.n * 2);
+                break;
+            }
+            for (e.w.layers) |lay| if (lay.shared) |sh| if (sh.edit != null) {
+                ch.sh_y = try a.take(cap * d * 4);
+                break;
+            };
+        }
+        ch.pick_vl = if (scratch) |o| o.pick_vl else try a.take(cap * sl * 4);
+        ch.wts_vl = if (scratch) |o| o.wts_vl else try a.take(cap * sl * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
@@ -415,39 +429,42 @@ pub const Chunk = struct {
         if (min_ratio != 0) {
             const ih = c.index_heads * c.index_head_dim;
             ch.max_comp = tokens / min_ratio;
-            ch.kvc = try a.take(cap * c.head_dim * 4);
-            ch.scc = try a.take(cap * c.head_dim * 4);
-            ch.lat = try a.take(cap * c.head_dim * 2);
-            ch.lat2 = try a.take(cap * c.head_dim * 2);
-            ch.ik = try a.take(cap * c.index_head_dim * 2);
-            ch.groups = try a.take(cap * 8);
-            ch.gpos = try a.take(cap * 8);
-            ch.raw_idx = try a.take(raw_rows * 8);
-            ch.iq = try a.take(cap * ih * 2);
-            ch.iq4 = try a.take(cap * ih * 2);
-            ch.wl = try a.take(cap * c.index_heads * 4);
-            ch.iw = try a.take(cap * c.index_heads * 2);
-            ch.vis = try a.take(cap * 8);
-            ch.vis_blk = try a.take(cap * 8);
+            ch.kvc = if (scratch) |o| o.kvc else try a.take(cap * c.head_dim * 4);
+            ch.scc = if (scratch) |o| o.scc else try a.take(cap * c.head_dim * 4);
+            ch.lat = if (scratch) |o| o.lat else try a.take(cap * c.head_dim * 2);
+            ch.lat2 = if (scratch) |o| o.lat2 else try a.take(cap * c.head_dim * 2);
+            ch.ik = if (scratch) |o| o.ik else try a.take(cap * c.index_head_dim * 2);
+            ch.groups = if (scratch) |o| o.groups else try a.take(cap * 8);
+            ch.gpos = if (scratch) |o| o.gpos else try a.take(cap * 8);
+            ch.raw_idx = if (scratch) |o| o.raw_idx else try a.take(raw_rows * 8);
+            ch.iq = if (scratch) |o| o.iq else try a.take(cap * ih * 2);
+            ch.iq4 = if (scratch) |o| o.iq4 else try a.take(cap * ih * 2);
+            ch.wl = if (scratch) |o| o.wl else try a.take(cap * c.index_heads * 4);
+            ch.iw = if (scratch) |o| o.iw else try a.take(cap * c.index_heads * 2);
+            ch.vis = if (scratch) |o| o.vis else try a.take(cap * 8);
+            ch.vis_blk = if (scratch) |o| o.vis_blk else try a.take(cap * 8);
             // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
             const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
             // (one stream: a half's indexer reads its keys and scores before the next half's indexer writes them)
             ch.keys = if (scratch) |o| o.keys else try a.take(ke * 8);
             ch.score = if (scratch) |o| o.score else try a.take(ke * 4);
             ch.tmax = if (scratch) |o| o.tmax else try a.take((ke / tri_index.tile + cap) * 8);
+            // cidx can be reused across layers with idx_wq_b == null, so each split half keeps its own cidx and pool.
             ch.cidx = try a.take(cap * c.index_topk * 8);
-            ch.ktop = try a.take(cap * c.index_topk * 8);
-            ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+            ch.ktop = if (scratch) |o| o.ktop else try a.take(cap * c.index_topk * 8);
+            ch.cidxp = if (scratch) |o| o.cidxp else try a.take(cap * (c.index_topk + 16) * 8);
             // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
             const cb = c.candidate_block;
             ch.pool_ms = (ch.max_comp + cb - 1) / cb;
             if (ch.pool_ms > c.candidate_blocks) {
                 ch.pool = try a.take(cap * ch.pool_ms);
-                ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
-                ch.pidx = try a.take(cap * c.candidate_blocks * 8);
+                ch.bmax = if (scratch) |o| o.bmax else try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
+                ch.pidx = if (scratch) |o| o.pidx else try a.take(cap * c.candidate_blocks * 8);
             }
-            ch.every = try a.take(cap * 8);
-            {
+            if (scratch) |o| {
+                ch.every = o.every;
+            } else {
+                ch.every = try a.take(cap * 8);
                 const ev = try std.heap.page_allocator.alloc(i64, cap);
                 defer std.heap.page_allocator.free(ev);
                 @memset(ev, tri_index.every_vis);
@@ -461,13 +478,30 @@ pub const Chunk = struct {
         for (e.w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             const en = if (two2d(e)) |t| t.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
-            ch.eb = try a.take(cap * ew.k * 2);
-            ch.ek = try a.take(cap * ew.n * 4);
+            const ek_n = if (engramHalves(e)) ew.n / 2 else ew.n; // engramHalves only stores this rank's column half in ek
+            ch.eb = if (scratch) |o| o.eb else try a.take(cap * ew.k * 2);
+            ch.ek = try a.take(cap * ek_n * 4);
             ch.ekg = try a.take(e.world * cap * en * 4);
-            ch.kv = try a.take(cap * en * 2);
+            ch.kv = if (scratch) |o| o.kv else try a.take(cap * en * 2);
             break;
         }
         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
+        if (scratch) |o| {
+            ch.xs = o.xs;
+            ch.xsd = o.xsd;
+            ch.gl = o.gl;
+            ch.ws = o.ws;
+            ch.blas_ws = o.blas_ws;
+            ch.counters = o.counters;
+            ch.n_counters = o.n_counters;
+            ch.head_x = o.head_x;
+            ch.head_l = o.head_l;
+            ch.head_g = o.head_g;
+            ch.taps = o.taps;
+            ch.gxh = o.gxh;
+            ch.gz = o.gz;
+            return ch;
+        }
         var xs: exl3_experts.Scratch = undefined;
         xs.rows = cap;
         xs.slots = sl;
@@ -477,9 +511,10 @@ pub const Chunk = struct {
         ch.xs = xs;
         ch.xsd = try decodeScratch(e, a, ex, sl);
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
-        // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
+        // prefill.Workspace: the largest prompt GEMM's rotated input and (only when unpack fallback is reachable) W_q and H
         var max_xk: usize = 0;
         var max_kn: usize = 0;
+        var need_unpack = false;
         for (e.w.layers) |lay| {
             var ls: [16]?weights.Linear = @splat(null);
             ls[0] = lay.wq_a;
@@ -501,11 +536,18 @@ pub const Chunk = struct {
                 const l = ol orelse continue;
                 if (l.dense != 0) continue; // (hipBLAS reads it as it is)
                 max_xk = @max(max_xk, l.k);
-                max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+                if (e.pf.gemm[l.k2][0] == null or e.pf.gemm[l.k2][1] == null) {
+                    need_unpack = true;
+                    max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+                }
             }
         }
-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
-        ch.blas_ws = if (scratch) |o| o.blas_ws else try a.take(blas.Blas.workspace_bytes); // (Model opens BLAS on the first)
+        ch.ws = .{
+            .xh = try a.take(cap * max_xk * 2),
+            .w = if (need_unpack) try a.take(max_kn * 2) else 0,
+            .h = if (need_unpack) try a.take(128 * 128 * 2) else 0,
+        };
+        ch.blas_ws = try a.take(blas.Blas.workspace_bytes); // (Model opens BLAS on the first)
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -517,7 +559,7 @@ pub const Chunk = struct {
             const l = e.w.head;
             try addLinear(e, &ch, a, l, &max_gk, &max_gz);
             ch.head_x = try a.take(d * 2);
-            ch.head_l = try a.take(l.n * 4);
+            ch.head_l = if (in_place_hip) 0 else try a.take(l.n * 4);
             const hn = if (two2d(e)) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
             ch.head_g = try a.take(e.world * hn * 4);
         }
@@ -543,9 +585,11 @@ pub const Chunk = struct {
         for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
         try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
         try fill(e, ch.neg, 0xff, cap * 8);
-        var had: [128 * 128]u16 = undefined;
-        exl3_prefill.hadamard(&had);
-        try upload(e, ch.ws.h, &had, had.len * 2);
+        if (ch.ws.h != 0) {
+            var had: [128 * 128]u16 = undefined;
+            exl3_prefill.hadamard(&had);
+            try upload(e, ch.ws.h, &had, had.len * 2);
+        }
         return ch;
     }
 };
