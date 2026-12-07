@@ -678,6 +678,68 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     try r.expect(nans == 4, "{d} rows with NaNs, 4 placed", .{nans});
 }
 
+fn draftConf(r: *Receipt, e: *const Env) !void {
+    const tri_markov = dsv41.tri_markov;
+    const tri_aux = dsv41.tri_aux;
+    const ax = try hip_load.aux(e.kit, tri_aux.Which.triton);
+    const f = ax.draft_conf orelse return r.expect(false, "the kit has no aux.draft_conf", .{});
+    const t: dsv41.tri.Tri = .{ .stream = e.s };
+    const n_streams: usize = 4;
+    const block: usize = 5;
+    const steps: usize = 5;
+    const ts: usize = steps + 1;
+    const d: usize = 5120;
+    const rank: usize = 64;
+    const vocab: usize = 1024;
+    const xc = try e.gpa.alloc(u16, n_streams * block * d);
+    defer e.gpa.free(xc);
+    const emb = try e.gpa.alloc(u16, vocab * rank);
+    defer e.gpa.free(emb);
+    const confw = try e.gpa.alloc(f32, d + rank);
+    defer e.gpa.free(confw);
+    const tok = try e.gpa.alloc(i64, n_streams * ts);
+    defer e.gpa.free(tok);
+    for (xc, 0..) |*v, i| {
+        const f32v: f32 = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 1) % 2001)) - 1000)) / 500.0;
+        v.* = @truncate(@as(u32, @bitCast(f32v)) >> 16);
+    }
+    for (emb, 0..) |*v, i| {
+        const f32v: f32 = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 17) % 2001)) - 1000)) / 500.0;
+        v.* = @truncate(@as(u32, @bitCast(f32v)) >> 16);
+    }
+    for (confw, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 31) % 2001)) - 1000)) / 1000.0;
+    for (tok, 0..) |*v, i| v.* = @intCast(mix(i + 53) % vocab);
+    var dxc = try upload(e, xc);
+    defer dxc.free();
+    var demb = try upload(e, emb);
+    defer demb.free();
+    var dtok = try upload(e, tok);
+    defer dtok.free();
+    var dconfw = try upload(e, confw);
+    defer dconfw.free();
+    var dout = try gpu.DeviceBuffer.alloc(e.d, n_streams * steps * 4);
+    defer dout.free();
+    try tri_markov.draftConf(t, f, .{
+        .xc = dxc.ptr, .emb = demb.ptr, .tok = dtok.ptr, .confw = dconfw.ptr, .out = dout.ptr,
+        .d = d, .rank = rank, .block = block, .steps = steps, .ts = ts, .n_streams = n_streams, .vocab = vocab,
+    });
+    var got: [n_streams * steps]f32 = undefined;
+    try download(e, dout, 0, got[0..]);
+    var max_err: f64 = 0;
+    for (0..n_streams) |s_i| for (0..steps) |j| {
+        var acc: f64 = 0;
+        const xrow = xc[(s_i * block + j) * d ..][0..d];
+        for (xrow, confw[0..d]) |xb, wv| acc += @as(f64, @as(f32, @bitCast(@as(u32, xb) << 16))) * @as(f64, wv);
+        const tid: usize = @intCast(tok[s_i * ts + j]);
+        const erow = emb[tid * rank ..][0..rank];
+        for (erow, confw[d..][0..rank]) |eb, wv| acc += @as(f64, @as(f32, @bitCast(@as(u32, eb) << 16))) * @as(f64, wv);
+        const err = @abs(@as(f64, got[s_i * steps + j]) - acc);
+        if (err > max_err) max_err = err;
+        try r.expect(err <= 1e-4 * @max(1.0, @abs(acc)), "stream {d} step {d}: got {d}, want {d} (err {e})", .{ s_i, j, got[s_i * steps + j], acc, err });
+    };
+    r.note("{d} rows (d={d}, rank={d}): max abs err vs fp64 {e:.2}", .{ n_streams * steps, d, rank, max_err });
+}
+
 // ---- the profile clock
 
 fn clock(r: *Receipt, e: *const Env) !void {
@@ -1131,6 +1193,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("copy_rows_strided_copy", copyRows, &env);
     try r.run("argmax_rows", argmaxRows, &env);
     try r.run("markov_race", markovRace, &env);
+    try r.run("draft_conf", draftConf, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);

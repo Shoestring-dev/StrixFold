@@ -54,6 +54,7 @@ pub const params = struct {
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
     pub const AuxMarkovRacePart = tri_aux.MarkovRacePartArgs;
     pub const AuxMarkovRaceFinish = tri_aux.MarkovRaceFinishArgs;
+    pub const AuxDraftConf = tri_aux.DraftConfArgs;
 
     // EXL3: exl3_prefill.zig
     pub const Exl3RotIn = extern struct { x: u64, x_dtype: i32, ldx: i64, suh: u64, xh: u64, k: i32 };
@@ -204,7 +205,8 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
         .markov_race_part = try optional(kit, "aux.markov_race_part", p.AuxMarkovRacePart),
         .markov_race_finish = try optional(kit, "aux.markov_race_finish", p.AuxMarkovRaceFinish),
-        .markov_greedy_hip = !std.meta.eql(which, tri_aux.Which.triton),
+        .draft_conf = try optional(kit, "aux.draft_conf", p.AuxDraftConf),
+        .draft_hip = !std.meta.eql(which, tri_aux.Which.triton),
     };
 }
 
@@ -229,6 +231,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
         .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },
         .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
+        .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -528,7 +531,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .draft_conf = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -542,6 +545,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
     try expectPacked(mk.racePart(t, ax.markov_race_part.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .pv = 112, .pi = 128, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2, .n_part = 64 }), .{.{ ax.markov_race_part.?, p.AuxMarkovRacePart }});
     try expectPacked(mk.raceFinish(t, ax.markov_race_finish.?, .{ .pv = 112, .pi = 128, .send = 144, .n_rows = 4, .n_part = 64, .id0 = 64640 }), .{.{ ax.markov_race_finish.?, p.AuxMarkovRaceFinish }});
+    try expectPacked(mk.draftConf(t, ax.draft_conf.?, .{ .xc = 16, .emb = 32, .tok = 48, .confw = 64, .out = 80, .d = 5120, .rank = 64, .block = 5, .steps = 5, .ts = 6, .n_streams = 4, .vocab = 129280 }), .{.{ ax.draft_conf.?, p.AuxDraftConf }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };

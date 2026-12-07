@@ -55,6 +55,11 @@ pub fn racePart(t: Tri, f: gpu.Function, a: tri_aux.MarkovRacePartArgs) !void {
     return t.runHipParams("aux.markov_race_part", f, .{ @intCast(a.n_part), @intCast(a.n_rows), 1 }, tri_aux.markov_race_part_block, a);
 }
 
+/// Fused drafter confidence head (aux.draft_conf): 1 WG of 256 threads per (stream, step) row.
+pub fn draftConf(t: Tri, f: gpu.Function, a: tri_aux.DraftConfArgs) !void {
+    return t.runHipParams("aux.draft_conf", f, .{ @intCast(a.n_streams * a.steps), 1, 1 }, tri_aux.draft_conf_block, a);
+}
+
 /// Multi-CTA Markov pass 2 (aux.markov_race_finish): reduce n_part tile bests per row into send.
 pub fn raceFinish(t: Tri, f: gpu.Function, a: tri_aux.MarkovRaceFinishArgs) !void {
     return t.runHipParams("aux.markov_race_finish", f, .{ @intCast(a.n_rows), 1, 1 }, tri_aux.markov_race_finish_block, a);
@@ -170,7 +175,7 @@ pub const Markov = struct {
         const l_seg = if (m.lg_w != 0) nc else n * block * nc; // a segment's offset in them
         const tok = out + 8 * i;
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
-        if (t.aux) |ax| if (ax.markov_greedy_hip and ax.markov_race_part != null and ax.markov_race_finish != null and m.races()) {
+        if (t.aux) |ax| if (ax.draft_hip and ax.markov_race_part != null and ax.markov_race_finish != null and m.races()) {
             try racePart(t, ax.markov_race_part.?, .{
                 .lg = lg + 4 * i * nc, .tok = tok, .slot = m.slot, .cache = m.cache, .stage = sc.stage,
                 .keys = 0, .pv = sc.pv, .pi = sc.pi, .l_row = @intCast(block * nc), .t_stride = @intCast(ts),
@@ -464,8 +469,8 @@ test "multi-CTA aux.markov_race_part + finish run for sampled and greedy HIP ste
     try std.testing.expectEqual([3]u32{ 2, 1, 1 }, log.items.items[2].grid);
     try std.testing.expectEqual(@as(u32, tri_aux.markov_race_finish_block), log.items.items[2].block);
     try std.testing.expectEqualStrings("_pick", log.items.items[3].name);
-    // greedy with markov_greedy_hip uses keys = 0
-    const ax: tri_aux.Aux = .{ .markov_race_part = f, .markov_race_finish = f, .markov_greedy_hip = true };
+    // greedy with draft_hip uses keys = 0
+    const ax: tri_aux.Aux = .{ .markov_race_part = f, .markov_race_finish = f, .draft_hip = true };
     log.items.clearRetainingCapacity();
     try m.steps(.{ .log = &log, .aux = &ax }, lg, out, 4, 1, cfg.dspark_block, 1, sc, .{ .ctx = &ranks, .run = Ranks.run }, null);
     try std.testing.expectEqual(@as(usize, 4), log.items.items.len);

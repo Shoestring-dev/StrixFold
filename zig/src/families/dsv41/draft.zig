@@ -565,6 +565,14 @@ pub const Drafter = struct {
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
+        if (t.aux) |ax| if (ax.draft_hip) if (ax.draft_conf) |dc| {
+            try tri_markov.draftConf(t, dc, .{
+                .xc = dr.xc, .emb = dr.ds.markov_embed, .tok = dr.out, .confw = dr.confw, .out = dr.conf,
+                .d = @intCast(d), .rank = @intCast(rank), .block = @intCast(n), .steps = @intCast(steps),
+                .ts = @intCast(ts), .n_streams = @intCast(N), .vocab = @intCast(c.vocab),
+            });
+            return;
+        };
         const w = d + rank;
         try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
         for (0..N) |i| {

@@ -89,6 +89,23 @@ pub const MarkovRaceFinishArgs = extern struct { pv: u64, pi: u64, send: u64, n_
 pub const markov_race_part_block = 256;
 pub const markov_race_finish_block = 64;
 
+/// Fused drafter confidence head (aux.draft_conf): 1 WG per (stream, step) row.
+pub const DraftConfArgs = extern struct {
+    xc: u64,
+    emb: u64,
+    tok: u64,
+    confw: u64,
+    out: u64,
+    d: i32,
+    rank: i32,
+    block: i32,
+    steps: i32,
+    ts: i32,
+    n_streams: i32,
+    vocab: i32,
+};
+pub const draft_conf_block = 256;
+
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
 pub const attn_hd = 512;
@@ -176,9 +193,10 @@ pub const Aux = struct {
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
-    markov_race_part: ?gpu.Function = null, // multi-CTA Markov pass 1 (sampled or greedy when markov_greedy_hip)
+    markov_race_part: ?gpu.Function = null, // multi-CTA Markov pass 1 (sampled or greedy when draft_hip)
     markov_race_finish: ?gpu.Function = null, // multi-CTA Markov pass 2 (reduces pv/pi into send)
-    markov_greedy_hip: bool = false, // true when TF_DS_AUX != triton (lets greedy localBest use multi-CTA HIP)
+    draft_conf: ?gpu.Function = null, // fused drafter confidence head (replaces 5 + 2*N launches + hipBLAS xv)
+    draft_hip: bool = false, // true when TF_DS_AUX != triton (enables greedy multi-CTA Markov and fused draft_conf)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.

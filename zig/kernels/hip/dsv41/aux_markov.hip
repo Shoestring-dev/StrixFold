@@ -260,3 +260,53 @@ extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_markov_race_finish(
         out[3] = 0.0f;
     }
 }
+
+// Fused drafter confidence head: out[i * steps + j] = dot([bf16->f32(xc[i * block + j]), bf16->f32(emb[tok[i * ts + j]])], confw).
+// Replaces 5 + 2*N launches (memset, gatherRows, toF32 x2, copyRows x2, hipBLAS sgemv) with 1 launch.
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_draft_conf(
+    const uint16_t* xc, const uint16_t* emb, const int64_t* tok, const float* confw, float* out,
+    int32_t d, int32_t rank, int32_t block, int32_t steps, int32_t ts, int32_t n_streams, int32_t vocab) {
+    const int row = blockIdx.x;
+    const int total = n_streams * steps;
+    if (row >= total) return;
+    const int i = row / steps;
+    const int j = row % steps;
+    const uint16_t* xcr = xc + ((int64_t)i * block + j) * d;
+    const int64_t t_id = tok[(int64_t)i * ts + j];
+    const uint16_t* emr = (t_id >= 0 && t_id < vocab) ? emb + t_id * rank : nullptr;
+    float sum = 0.0f;
+    if ((d & 3) == 0 && (((uintptr_t)xcr & 7) == 0) && (((uintptr_t)confw & 15) == 0)) {
+        const uint2* x4 = reinterpret_cast<const uint2*>(xcr);
+        const float4* w4 = reinterpret_cast<const float4*>(confw);
+        const int d4 = d >> 2;
+        for (int k = threadIdx.x; k < d4; k += 256) {
+            const uint2 x = x4[k];
+            const float4 w = w4[k];
+            sum += __uint_as_float((x.x & 0xffffu) << 16) * w.x;
+            sum += __uint_as_float(x.x & 0xffff0000u) * w.y;
+            sum += __uint_as_float((x.y & 0xffffu) << 16) * w.z;
+            sum += __uint_as_float(x.y & 0xffff0000u) * w.w;
+        }
+    } else {
+        for (int k = threadIdx.x; k < d; k += 256) {
+            sum += __uint_as_float((uint32_t)xcr[k] << 16) * confw[k];
+        }
+    }
+    if (emr != nullptr) {
+        const float* wr = confw + d;
+        for (int k = threadIdx.x; k < rank; k += 256) {
+            sum += __uint_as_float((uint32_t)emr[k] << 16) * wr[k];
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down(sum, off, 32);
+    __shared__ float sw[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) sw[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        sum = lane < 8 ? sw[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) sum += __shfl_down(sum, off, 32);
+        if (lane == 0) out[row] = sum;
+    }
+}
