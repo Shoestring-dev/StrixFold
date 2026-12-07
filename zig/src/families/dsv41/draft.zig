@@ -243,6 +243,8 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    // coherent mapped host/device I/O slab (HIP): holds keys, rows, bidx, out, conf with zero H2D/D2H copies per pass
+    io_buf: ?gpu.HostBuffer = null,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -250,6 +252,20 @@ pub const Drafter = struct {
     steps: usize = 0,
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
+
+    const io_keys_off: usize = 0;
+    const io_rows_off: usize = std.mem.alignForward(usize, io_keys_off + max_streams * @sizeOf(SampleKey), 256);
+    const io_bidx_off: usize = std.mem.alignForward(usize, io_rows_off + 6 * max_rows * 8, 256);
+    const io_out_off: usize = std.mem.alignForward(usize, io_bidx_off + max_rows * pick_pad * 8, 256);
+    const io_conf_off: usize = std.mem.alignForward(usize, io_out_off + max_streams * (max_block + 1) * 8, 256);
+    const io_buf_bytes: usize = std.mem.alignForward(usize, io_conf_off + max_rows * 4, 256);
+
+    pub fn deinit(dr: *Drafter) void {
+        if (dr.io_buf) |*b| {
+            b.free();
+            dr.io_buf = null;
+        }
+    }
 
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
@@ -272,9 +288,24 @@ pub const Drafter = struct {
         dr.taps_w = c.dspark_taps.slice().len * d;
         dr.streams = 0;
         dr.steps = 0;
+        dr.io_buf = null;
         dr.graphs = null;
-        dr.rows = try a.take(6 * R * 8);
-        dr.bidx = try a.take(R * pick_pad * 8);
+        if (comptime gpu.backend == .hip) {
+            dr.io_buf = try gpu.HostBuffer.allocFlags(e.d, io_buf_bytes, .{ .mapped = true, .coherent = true });
+            const io_dev = dr.io_buf.?.device() catch |err| {
+                dr.deinit();
+                return err;
+            };
+            dr.keys = io_dev + io_keys_off;
+            dr.rows = io_dev + io_rows_off;
+            dr.bidx = io_dev + io_bidx_off;
+            dr.out = io_dev + io_out_off;
+            dr.conf = io_dev + io_conf_off;
+        } else {
+            dr.rows = try a.take(6 * R * 8);
+            dr.bidx = try a.take(R * pick_pad * 8);
+        }
+        errdefer dr.deinit();
         dr.wlo = try a.take(8);
         try prompt.fill(e, dr.wlo, 0, 8);
         dr.h = try a.take(R * hc * d * 2);
@@ -352,8 +383,10 @@ pub const Drafter = struct {
         };
         try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
         dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
-        dr.keys = try a.take(max_streams * @sizeOf(SampleKey));
-        dr.out = try a.take(max_streams * (max_block + 1) * 8);
+        if (dr.io_buf == null) {
+            dr.keys = try a.take(max_streams * @sizeOf(SampleKey));
+            dr.out = try a.take(max_streams * (max_block + 1) * 8);
+        }
         // the confidence head
         const rank = c.markov_rank;
         dr.embs = try a.take(R * rank * 2);
@@ -362,7 +395,7 @@ pub const Drafter = struct {
         dr.conf_in = try a.take(R * (d + rank) * 4);
         dr.confw = try a.take((d + rank) * 4);
         try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
-        dr.conf = try a.take(R * 4);
+        if (dr.io_buf == null) dr.conf = try a.take(R * 4);
         // absorbs
         const ring = c.window + ring_extra;
         dr.at = try a.take(ring * dr.taps_w * 2);
@@ -469,41 +502,73 @@ pub const Drafter = struct {
             if (k.len != N) return error.BadDraftPass;
             break :blk dr.races(e);
         } else false;
-        if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
-        // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
-        var hv: [6 * max_rows]i64 = @splat(0);
-        var hb: [max_rows * pick_pad]i64 = @splat(-1);
-        const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
-        for (0..N) |i| {
-            if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
-            for (0..n) |j| {
-                const r = i * n + j;
-                hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
-                hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
-                hv[2 * max_rows + r] = q0[i] - 1;
-                hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
-                hv[4 * max_rows + r] = 0;
-                hv[5 * max_rows + r] = -1;
-                for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
-            }
-        }
-        try prompt.upload(e, dr.rows, &hv, hv.len * 8);
-        try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
-        // the Markov loop's out [N, steps + 1]: each stream's last token first
         const ts = steps + 1;
-        var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
-        for (0..N) |i| ho[i * ts] = tokens[i];
-        try prompt.upload(e, dr.out, &ho, N * ts * 8);
-        if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
-        // one host read: the drafts and the confidences
-        try e.s.synchronize();
-        var hc: [max_streams * max_block]f32 = undefined;
-        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
-        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
-        for (0..N) |i| for (0..steps) |j| {
-            dr.drafts[i][j] = ho[i * ts + 1 + j];
-            dr.confs[i][j] = hc[i * steps + j];
-        };
+        const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
+        if (dr.io_buf) |io| {
+            // HIP unified memory: write inputs directly to coherent mapped slab (pass always syncs before returning)
+            if (race) @memcpy(io.bytes[io_keys_off..][0 .. N * @sizeOf(SampleKey)], std.mem.sliceAsBytes(keys.?[0..N]));
+            const hv = std.mem.bytesAsSlice(i64, io.bytes[io_rows_off..][0 .. 6 * max_rows * 8]);
+            const hb = std.mem.bytesAsSlice(i64, io.bytes[io_bidx_off..][0 .. R * bw * 8]);
+            @memset(hv, 0);
+            @memset(hb, -1);
+            for (0..N) |i| {
+                if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
+                for (0..n) |j| {
+                    const r = i * n + j;
+                    hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
+                    hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
+                    hv[2 * max_rows + r] = q0[i] - 1;
+                    hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
+                    hv[4 * max_rows + r] = 0;
+                    hv[5 * max_rows + r] = -1;
+                    for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
+                }
+            }
+            const ho = std.mem.bytesAsSlice(i64, io.bytes[io_out_off..][0 .. N * ts * 8]);
+            @memset(ho, 0);
+            for (0..N) |i| ho[i * ts] = tokens[i];
+            if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
+            try e.s.synchronize();
+            const hc = std.mem.bytesAsSlice(f32, io.bytes[io_conf_off..][0 .. N * steps * 4]);
+            for (0..N) |i| for (0..steps) |j| {
+                dr.drafts[i][j] = ho[i * ts + 1 + j];
+                dr.confs[i][j] = hc[i * steps + j];
+            };
+        } else {
+            if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
+            // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
+            var hv: [6 * max_rows]i64 = @splat(0);
+            var hb: [max_rows * pick_pad]i64 = @splat(-1);
+            for (0..N) |i| {
+                if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
+                for (0..n) |j| {
+                    const r = i * n + j;
+                    hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
+                    hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
+                    hv[2 * max_rows + r] = q0[i] - 1;
+                    hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
+                    hv[4 * max_rows + r] = 0;
+                    hv[5 * max_rows + r] = -1;
+                    for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
+                }
+            }
+            try prompt.upload(e, dr.rows, &hv, hv.len * 8);
+            try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
+            // the Markov loop's out [N, steps + 1]: each stream's last token first
+            var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
+            for (0..N) |i| ho[i * ts] = tokens[i];
+            try prompt.upload(e, dr.out, &ho, N * ts * 8);
+            if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
+            // one host read: the drafts and the confidences
+            try e.s.synchronize();
+            var hc: [max_streams * max_block]f32 = undefined;
+            try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
+            try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
+            for (0..N) |i| for (0..steps) |j| {
+                dr.drafts[i][j] = ho[i * ts + 1 + j];
+                dr.confs[i][j] = hc[i * steps + j];
+            };
+        }
         dr.streams = N;
         dr.steps = steps;
     }

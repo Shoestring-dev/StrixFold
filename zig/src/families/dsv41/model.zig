@@ -632,6 +632,7 @@ pub const Model = struct {
         if (m.ev_head) |*ev| ev.deinit();
         if (m.amax_buf) |*b| b.free();
         if (m.logits_buf) |*b| b.free();
+        if (m.dr) |*dr| dr.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
