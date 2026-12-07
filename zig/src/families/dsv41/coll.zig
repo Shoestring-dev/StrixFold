@@ -112,6 +112,12 @@ pub const Coll = struct {
         /// The all-gather in two halves (Coll.gatherBegin / gatherEnd; null: the gather runs whole at its end).
         gather_begin: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize) Error!void = null,
         gather_end: ?*const fn (ptr: *anyopaque, stream: gpu.Stream) Error!void = null,
+        /// Optional COLL_FOLD endpoints (device-proxy transports only): finish a begun slot gather by reading peer
+        /// directly from the RX slot into the consumer's op, returning true if folded (consuming the begun gather) or
+        /// false to let the caller run gatherEnd + the separate kernel.
+        gather_end_add2_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) Error!bool = null,
+        gather_end_hc_post: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) Error!bool = null,
+        gather_end_head_rows: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) Error!bool = null,
         /// The transport's failure, if it has failed (null: it reports failures only from its calls). A transport whose
         /// gathers run without a host call (a device proxy, a captured graph) is checked after the stream synchronizes.
         check: ?*const fn (ptr: *anyopaque) Error!void = null,
@@ -170,6 +176,31 @@ pub const Coll = struct {
         const t0 = try t.start(stream);
         if (c.vtable.gather_end) |f| try f(c.ptr, stream) else try c.vtable.all_gather(c.ptr, stream, p.site, p.send, p.recv, p.bytes);
         try t.stop(stream, .prompt_gather, t0);
+    }
+
+    pub fn canFold(c: Coll) bool {
+        return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_head_rows != null);
+    }
+
+    /// Folds gatherEnd + glue.add2_bf16 when the transport supports it; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndAdd2Bf16(c: Coll, _: Pending, own: u64, out: u64, count: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_add2_bf16 orelse return false;
+        return f(c.ptr, stream, own, out, count);
+    }
+
+    /// Folds gatherEnd + _hc_post when the transport supports it; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndHcPost(c: Coll, _: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_hc_post orelse return false;
+        return f(c.ptr, stream, own, h_in, h_out, post, comb, rows, d);
+    }
+
+    /// Folds gatherEnd + 2x copyRows head transpose when supported; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndHeadRows(c: Coll, _: Pending, own: u64, out: u64, rows: usize, row_bytes: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_head_rows orelse return false;
+        return f(c.ptr, stream, own, out, rows, row_bytes);
     }
 
     /// `count` elements to rank `peer` and `rcount` from it (the four-node split's pairs).

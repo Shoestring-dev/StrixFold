@@ -487,16 +487,23 @@ pub const Round = struct {
         rd.pf_out = true;
     }
 
-    /// A site's gather, a deferred prefetch forked between its stage and collect; a failed fork aborts the collectives.
-    fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
-        const a = rd.pf_pending orelse return e.gatherF32(src, dst, count, site);
+    /// Begins a site's gather and forks any deferred prefetch behind its stage; a failed fork aborts the collectives.
+    fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+        const a = rd.pf_pending;
         rd.pf_pending = null;
         const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
-        rd.forkPrefetch(e, a) catch |err| {
+        if (a) |pf| rd.forkPrefetch(e, pf) catch |err| {
             std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
             e.comm.abort(.device_fault);
             return error.CollectiveFailed;
         };
+        return p;
+    }
+
+    /// A site's gather, a deferred prefetch forked between its stage and collect; a failed fork aborts the collectives.
+    fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        if (rd.pf_pending == null) return e.gatherF32(src, dst, count, site);
+        const p = try rd.gatherBeginPf(e, src, dst, count, site);
         try e.comm.gatherEnd(p, e.s);
     }
 
@@ -1112,12 +1119,21 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
+    var pending_fold: ?coll.Coll.Pending = null;
+    const can_fold = probe == null and rd.pt == null and two2d(e) == null and e.ring == null and e.comm.canFold();
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
         if (try Probe.reanchor(probe, l, h, pre)) pending = null;
         if (lay.engram_wkv) |ew| {
-            if (pending) |gp| {
+            if (pending_fold) |pf| {
+                try rd.joinSide(e);
+                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf, e.s);
+                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                }
+                pending_fold = null;
+            } else if (pending) |gp| {
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                 pending = null;
             }
@@ -1125,10 +1141,23 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, ek);
             const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n;
-            if (two2d(e)) |tw| try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
-            try Probe.check(probe, .engram_gather, l, rd.ekg);
-            if (e.world != 2) return notPorted(@src());
-            try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            if (two2d(e)) |tw| {
+                try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4);
+                try Probe.check(probe, .engram_gather, l, rd.ekg);
+                if (e.world != 2) return notPorted(@src());
+                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            } else if (can_fold) {
+                const p = try e.comm.gatherBegin(.at(.round_engram, l), ek, rd.ekg, R * ew.n, .f32, e.s);
+                if (!try e.comm.gatherEndAdd2Bf16(p, ek, rd.ekv, R * en, e.s)) {
+                    try e.comm.gatherEnd(p, e.s);
+                    try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+                }
+            } else {
+                try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
+                try Probe.check(probe, .engram_gather, l, rd.ekg);
+                if (e.world != 2) return notPorted(@src());
+                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            }
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
@@ -1160,16 +1189,29 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
-        try rd.mark(e, .gather_m);
-        if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
-        try Probe.check(probe, .moe_gather, l, rd.gm);
-        pending = rd.gm;
+        if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
+            pending_fold = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+            pending = null;
+        } else {
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+            try rd.mark(e, .gather_m);
+            if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
+            try Probe.check(probe, .moe_gather, l, rd.gm);
+            pending = rd.gm;
+        }
         std.mem.swap(u64, &pre, &pre_f);
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
+    if (pending_fold) |pf| {
+        if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+            try e.comm.gatherEnd(pf, e.s);
+            try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+        }
+        pending_fold = null;
+    } else if (pending) |gp| {
+        try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+    }
     try rd.joinPrefetch(e);
-    if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
@@ -1180,10 +1222,24 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    if (R > 1) {
-        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    if (two2d(e)) |tw| {
+        try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
+        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+        if (R > 1) {
+            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+        }
+    } else if (R > 1 and can_fold) {
+        const p = try e.comm.gatherBegin(.at(.round_head, w.layers.len), hl, rd.hg, R * hn, .f32, e.s);
+        if (!try e.comm.gatherEndHeadRows(p, hl, rd.logits, R, hh * 4, e.s)) {
+            try e.comm.gatherEnd(p, e.s);
+            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+        }
+    } else {
+        try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+        if (R > 1) {
+            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+        }
     }
     try rd.mark(e, .head);
     try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));

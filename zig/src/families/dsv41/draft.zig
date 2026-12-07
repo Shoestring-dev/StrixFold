@@ -603,12 +603,26 @@ pub const Drafter = struct {
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, j, R);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
-            if (two2d(e)) |tw| try tw.pairGather(e, dr.pm, dr.gm, R, d, 4) else try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
-            try Probe.check(probe, .moe_gather, j, dr.gm);
-            pending = dr.gm;
+            if (two2d(e)) |tw| {
+                try tw.pairGather(e, dr.pm, dr.gm, R, d, 4);
+                try Probe.check(probe, .moe_gather, j, dr.gm);
+                pending = dr.gm;
+            } else if (j + 1 == dr.ds.blocks.len and probe == null and e.ring == null and e.comm.canFold()) {
+                const own = e.sendOf(dr.pm, dr.gm, R * d * 4);
+                const p = try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
+                if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(p, e.s);
+                    try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+                }
+                pending = null;
+            } else {
+                try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
+                try Probe.check(probe, .moe_gather, j, dr.gm);
+                pending = dr.gm;
+            }
             std.mem.swap(u64, &pre, &pre_f);
         }
-        try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+        if (pending) |gp| try tri_basic.hcPost(t, gp, h, dr.post, dr.comb, h, e.world, R, d);
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .stages_h, S, h);
         try Probe.check(probe, .stages_pre, S, pre);

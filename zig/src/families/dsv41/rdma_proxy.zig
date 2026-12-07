@@ -16,6 +16,9 @@ pub const max_slots = tcp_proxy.max_slots;
 pub const Error = nic.Error;
 const StageK = gpu.Kernel("coll.stage", tcp_proxy.params.Stage);
 const CollectK = gpu.Kernel("coll.collect", tcp_proxy.params.Collect);
+const CollectAdd2Bf16K = gpu.Kernel("coll.collect_add2_bf16", tcp_proxy.params.CollectAdd2Bf16);
+const CollectHcPostK = gpu.Kernel("coll.collect_hc_post", tcp_proxy.params.CollectHcPost);
+const CollectHeadRowsK = gpu.Kernel("coll.collect_head_rows", tcp_proxy.params.CollectHeadRows);
 
 /// The same slab, kernels, generation protocol and fault contract as tcp_proxy; graph capture is unchanged.
 pub const RdmaProxy = struct {
@@ -38,6 +41,9 @@ pub const RdmaProxy = struct {
     progress_ns: u64,
     stage: StageK,
     collect: CollectK,
+    collect_add2_bf16: ?CollectAdd2Bf16K = null,
+    collect_hc_post: ?CollectHcPostK = null,
+    collect_head_rows: ?CollectHeadRowsK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
@@ -49,7 +55,18 @@ pub const RdmaProxy = struct {
 
     /// `stream` is the begin's; the end must be on it (see gatherEnd)
     const Begun = struct { host: bool, recv: u64, bytes: usize, stream: gpu.Stream };
-    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
+    const vtable: coll.Coll.VTable = .{
+        .all_gather = allGather,
+        .abort = abort,
+        .close = close,
+        .gather_begin = gatherBegin,
+        .gather_end = gatherEnd,
+        .gather_end_add2_bf16 = gatherEndAdd2Bf16,
+        .gather_end_hc_post = gatherEndHcPost,
+        .gather_end_head_rows = gatherEndHeadRows,
+        .check = check,
+        .counts = counts,
+    };
 
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
@@ -165,6 +182,54 @@ pub const RdmaProxy = struct {
         };
     }
 
+    fn gatherEndAdd2Bf16(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) coll.Error!bool {
+        const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_add2_bf16 orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bytes == 0 or b.bytes != count * 4) return false;
+        t.begun = null;
+        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .count = count, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
+    fn gatherEndHcPost(ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) coll.Error!bool {
+        const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_hc_post orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bytes == 0 or b.bytes != rows * d * 4 or (d & 3) != 0 or (own & 15) != 0 or ((h_in | h_out) & 7) != 0) return false;
+        t.begun = null;
+        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
+    fn gatherEndHeadRows(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) coll.Error!bool {
+        const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_head_rows orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bytes == 0 or b.bytes != rows * row_bytes or (row_bytes & 15) != 0 or ((own | out) & 15) != 0) return false;
+        t.begun = null;
+        if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .row_bytes = row_bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks, .rank = t.rank }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
         _ = reason;
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
@@ -221,6 +286,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
+    const collect_add2_bf16: ?CollectAdd2Bf16K = if (kit.find("coll.collect_add2_bf16", &.{}) != null) try CollectAdd2Bf16K.bind(kit, &.{}) else null;
+    const collect_hc_post: ?CollectHcPostK = if (kit.find("coll.collect_hc_post", &.{}) != null) try CollectHcPostK.bind(kit, &.{}) else null;
+    const collect_head_rows: ?CollectHeadRowsK = if (kit.find("coll.collect_head_rows", &.{}) != null) try CollectHeadRowsK.bind(kit, &.{}) else null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
     const rx_off: u64 = tx_off + nslot * slot_bytes;
@@ -249,6 +317,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .progress_ns = se.settings.opt.progress_ns,
         .stage = stage,
         .collect = collect,
+        .collect_add2_bf16 = collect_add2_bf16,
+        .collect_hc_post = collect_hc_post,
+        .collect_head_rows = collect_head_rows,
         .proxy_cpu = proxy_cpu,
     };
     t.nic = try Nic.open(&t.verbs, dev_name, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);
