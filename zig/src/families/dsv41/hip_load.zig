@@ -79,6 +79,7 @@ pub const params = struct {
     pub const DownCombine = extern struct { z: u64, pick: u64, svh_d: u64, y: u64, wts: u64, add: u64, out: u64, p: i32, d: i32, splits: i32, e: i32, slots: i32, store_y: i32 };
     pub const DecodePrep = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32, r: i32, ids: u64, count: u64, members: u64, maxm: i32, wts: u64, y: u64, add: u64, out: u64, d_out: i32, store_y: i32, epoch: u64 };
     pub const GroupedCp = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
+    pub const GroupedCpFused = extern struct { xg: u64, xu: u64, gate_ptr: u64, up_ptr: u64, down_ptr: u64, gate_k2: u64, up_k2: u64, down_k2: u64, ids: u64, count: u64, members: u64, z: u64, cnt_d: u64, ctl: u64, d: i32, i: i32, p: i32, sk_gu: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
     // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
 };
@@ -386,6 +387,17 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
         .down_combine = try bind(kit, "exl3.experts.down_combine", p.DownCombine),
         .decode_prep = try bind(kit, "exl3.experts.decode_prep", p.DecodePrep),
     };
+    const fused_on = blk: {
+        const raw = std.c.getenv("TF_DS_EXPERTS_FUSED") orelse break :blk true;
+        const s = std.mem.span(raw);
+        if (s.len == 0 or std.mem.eql(u8, s, "1")) break :blk true;
+        if (std.mem.eql(u8, s, "0")) {
+            std.log.info("dsv41: exl3.experts.grouped_cp_fused disabled (TF_DS_EXPERTS_FUSED=0)", .{});
+            break :blk false;
+        }
+        std.log.err("TF_DS_EXPERTS_FUSED must be 0 or 1 (got '{s}')", .{s});
+        return error.BadSetting;
+    };
     for (kit.entries, 0..) |*e, i| {
         const grouped = std.mem.startsWith(u8, e.k.id, "exl3.experts.grouped_");
         if (!grouped or try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
@@ -398,6 +410,8 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
             const epi = try specValue(e, "epi", 2);
             if (epi < 1) return error.KitManifest;
             k.cp[r][epi - 1] = try bindAt(kit, i, "exl3.experts.grouped_cp", p.GroupedCp);
+        } else if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp_fused")) {
+            if (fused_on) k.cp_fused[r] = try bindAt(kit, i, "exl3.experts.grouped_cp_fused", p.GroupedCpFused);
         }
     }
     k.pf = try pfExperts(kit);
@@ -642,6 +656,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
+    });
+    // persistent fused decode path: decode_prep + grouped_cp_fused (when cp_fused is bound and fused_ctl != 0)
+    xk.cp_fused[rg] = fake(&n);
+    var dsc_fused = dsc;
+    dsc_fused.fused_ctl = 0x2d0000;
+    try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
 }
 

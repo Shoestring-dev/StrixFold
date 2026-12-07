@@ -62,6 +62,8 @@ pub const Kernels = struct {
     mma: [3]?gpu.Function = @splat(null), // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
     rows: [3]?gpu.Function = @splat(null), // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
     cp: [3][2]?gpu.Function = @splat(@splat(null)), // grouped_cp_kernel<CB, 8, 4, 3, LO, HI, EPI> by range(), EPI - 1
+    /// Persistent 2-phase fused decode (gate/up + down in one launch, AMD kit exl3.experts.grouped_cp_fused); null on CUDA or older kits.
+    cp_fused: [3]?gpu.Function = @splat(null),
     /// The AMD kit's prompt experts (exl3.pf_experts.*, hip_load.zig); null in a CUDA build or a kit without them.
     pf: ?Pf = null,
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
@@ -477,6 +479,8 @@ pub const DecodeScratch = struct {
     ids: u64, // int32 [maxu], zeros
     count: u64, // int32 [1], zeros
     members: u64, // int32 [maxu * ceil(rows / 128) * 128], -1
+    /// Persistent fused decode work-stealing counters int32 [3] (phase0, phase1, exit), zero-initialized and self-resetting; 0 disables fused path.
+    fused_ctl: u64 = 0,
 
     /// Bytes of each buffer, in the field order above (xg .. members); maxu = min(rows * slots, E).
     pub fn sizes(rows: usize, slots: usize, d: usize, i: usize, e: usize) ![13]usize {
@@ -497,14 +501,30 @@ pub const DecodeLaunch = struct {
     args: gpu.Args = .{},
 };
 
+/// Persistent fused decode launch: gate/up + down in one resident grid (up to 120 WGs = 3 WGs/CU on gfx1151).
+pub const FusedDecodeLaunch = struct {
+    range: usize,
+    cfg: gpu.Config,
+    args: gpu.Args = .{},
+};
+
+pub const fused_max_wgs: usize = 120;
+
 /// routed(x, pick, wts, ex, s, None, R, limit, ACT_F32, before_down=None, shared_slot=slots - 1) on a decode window
 /// (R < 64), the served Model.moe's one call a layer: out fp32 [R, D] = each row's slots' expert outputs weighted by
 /// wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and wts fp32 [R, slots]
 /// contiguous, every pick an expert id (the shared expert, the last, in every row's last slot); out need not be
 /// initialized. shared_slot changes nothing here (only a prompt chunk's SHARED_DENSE path reads it), and without
-/// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
-/// dependents.
+/// before_down nothing waits before down. On HIP kits with grouped_cp_fused and sc.fused_ctl != 0, two launches
+/// (decode_prep + persistent grouped_cp_fused); otherwise three launches (decode_prep, gate/up, down).
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
+    if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
+        var pair = try decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+        try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
+        try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
+        return;
+    };
     var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
@@ -513,6 +533,65 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
         .down => k.cp[l.range][1] orelse return error.MissingKernel,
     };
     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+}
+
+/// decode's persistent fused two-launch pair (decode_prep + grouped_cp_fused).
+pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
+    const d: usize = ex.dims;
+    const i: usize = ex.width;
+    const e: usize = ex.count;
+    const slots = sc.slots;
+    if (r == 0 or r >= exact_rows or r > sc.rows) return error.NotADecodeWindow;
+    const cgu = try config(d, i, true);
+    const cd = try config(i, d, false);
+    if (cgu[0] != 8 or cgu[1] != 4 or cd[0] != 8 or cd[1] != 4 or cd[2] != 1) return error.UnsupportedShape;
+    if (i % 128 != 0 or d % 128 != 0 or slots > 32) return error.UnsupportedShape;
+    const p = r * slots;
+    const maxu = @min(p, e);
+    const mt = (r + 15) / 16;
+
+    var prep: gpu.Args = .{};
+    prep.add(x);
+    i32a(&prep, x_stride);
+    for ([_]u64{ pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu }) |v| prep.add(v);
+    for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
+    for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
+    i32a(&prep, r);
+    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v);
+    for ([_]usize{ d, 1 }) |v| i32a(&prep, v);
+    prep.add(sc.epoch);
+    const prep_warps = prep_threads / 32;
+    const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+
+    const max_tasks = maxu * ((i / 128) * 2 * cgu[2] * mt + (d / 128) * mt);
+    const nwg = @min(max_tasks, fused_max_wgs);
+    var fa: gpu.Args = .{};
+    for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.down_ptr, ex.gate_k2, ex.up_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z, sc.cnt_d, sc.fused_ctl }) |v| fa.add(v);
+    for ([_]usize{ d, i, p, cgu[2], r, slots }) |v| i32a(&fa, v);
+    fa.add(DecodeEpi{
+        .pick = pick,
+        .E = @intCast(e),
+        .svh_g = ex.svh_g,
+        .svh_u = ex.svh_u,
+        .suh_d = ex.suh_d,
+        .xd = sc.xd,
+        .limit = limit,
+        .act_mode = act_f32,
+        .svh_d = ex.svh_d,
+        .y = sc.y,
+        .wts = wts,
+        .out = out,
+        .cnt = sc.cnt_gu,
+        .ready = sc.ready,
+        .ready_cnt = sc.ready_cnt,
+        .epoch = sc.epoch,
+        .discard = @intFromBool(8 * cgu[2] <= 32),
+    });
+
+    return .{
+        .prep = .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
+        .fused = .{ .range = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1])), .cfg = .{ .grid = .{ .x = @intCast(nwg) }, .block = .{ .x = 4 * 32 } }, .args = fa },
+    };
 }
 
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
@@ -649,4 +728,15 @@ test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {
     small.rows = 8;
     try std.testing.expectError(error.NotADecodeWindow, decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 9, 10));
     _ = try decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+    // persistent fused decode: capped at 120 resident WGs (3 WGs/CU on gfx1151), spans union of gu & down K2 ranges
+    small.fused_ctl = 0x1000;
+    const fl = try decodeFusedLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+    try std.testing.expectEqual(@as(usize, 1), fl.fused.range);
+    try std.testing.expectEqual(@as(u32, fused_max_wgs), fl.fused.cfg.grid.x);
+    try std.testing.expectEqual(@as(u32, 128), fl.fused.cfg.block.x);
+    var ex_mtp = ex;
+    ex_mtp.k2_d = .{ 8, 12 };
+    const fl_mtp = try decodeFusedLaunches(ex_mtp, small, 0, 5120, 0, 0, 0, 1, 10);
+    try std.testing.expectEqual(@as(usize, 2), fl_mtp.fused.range);
+    try std.testing.expectEqual(@as(u32, fused_max_wgs), fl_mtp.fused.cfg.grid.x);
 }

@@ -660,6 +660,11 @@ pub fn decodeScratch(e: *const Engine, a: *Arena, ex: weights.Experts, slots: us
         @field(sc, f) = ptr;
         if (j == 12) try fill32(e, ptr, 0xffffffff, sz[j] / 4) else try fill(e, ptr, 0, sz[j]);
     }
+    sc.fused_ctl = if (gpu.backend == .hip and two2d(e) == null) blk: {
+        const ptr = try a.take(16);
+        try fill(e, ptr, 0, 16);
+        break :blk ptr;
+    } else 0;
     return sc;
 }
 
