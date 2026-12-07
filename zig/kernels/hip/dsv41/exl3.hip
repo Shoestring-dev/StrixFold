@@ -818,6 +818,36 @@ namespace {
 
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 
+// LDS-only workgroup barrier (matches exl3_pf.hip): avoids GL0 cache invalidation on every K-stage and epilogue pass.
+__device__ __forceinline__ void gemm_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Full-rate 16-bit MUL1 products (matches exl3_pf.hip PF_PK16): v_mul_lo_u32 is quarter rate on gfx11.5, whereas
+// v_pk_mul_lo_u16 + v_mad_u32_u16 run at full rate and compute the exact same 32-bit products mod 2^32.
+__device__ __forceinline__ uint32_t gemm_mul1_hi(uint32_t r) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(h) : "v"(r), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(p) : "v"(r), "s"(0xd12du), "v"(h));
+    return p;
+}
+__device__ __forceinline__ uint32_t gemm_mul1_lo(uint32_t w) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(h) : "v"(w), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(w), "s"(0xd12du), "v"(h));
+    return p;
+}
+template <int K>
+__device__ __forceinline__ uint32_t gemm_decode_pair(uint32_t r) {
+    const uint32_t s0 = __builtin_amdgcn_sad_u8(gemm_mul1_hi(r), 0u, 0x64006400u);
+    const uint32_t s = __builtin_amdgcn_sad_hi_u8(gemm_mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - K)), 0u, s0);
+    h2 hv = __builtin_bit_cast(h2, s);  // bitcast-ok: a whole u32 to f16x2, no lane extract
+    hv = __builtin_elementwise_fma(hv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));  // bitcast-ok: whole-vector constants
+    return __builtin_bit_cast(uint32_t, hv);  // bitcast-ok: a whole f16x2 to u32, no lane extract
+}
+
 // the tile window of a pair: words j, j + 1 of the staged tile (a wrap word after its last), alignbit shift sh
 template <int K>
 struct GemmLaneDec {
@@ -845,7 +875,8 @@ struct GemmRaw {
 #pragma unroll
         for (int i = 0; i < NL; ++i) {
             const int idx = i * 32 + lane;
-            w[i] = idx < TW ? __builtin_nontemporal_load(gl(p) + idx) : 0u;
+            // Cacheable global loads: every dense weight strip is reused across all M/BM row tiles (L2 + 32 MiB MALL).
+            w[i] = idx < TW ? *(gl(p) + idx) : 0u;
         }
     }
     __device__ __forceinline__ void stage(uint32_t* st, int lane) const {   // st[0..TW), st[TW] = st[0]
@@ -875,7 +906,7 @@ struct GemmWords {
     __device__ __forceinline__ void decode_store(const GemmLaneDec<K>& d, GemmBTile& bt, int lane) const {
         uint32_t v[4];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) v[q] = decode_pair<K>(__builtin_amdgcn_alignbit(w[q][0], w[q][1], d.sh[q]));
+        for (int q = 0; q < 4; ++q) v[q] = gemm_decode_pair<K>(__builtin_amdgcn_alignbit(w[q][0], w[q][1], d.sh[q]));
         *reinterpret_cast<u32x4*>(&bt[lane >> 4][lane & 15][0]) = (u32x4){v[0], v[1], v[2], v[3]};
     }
 };
@@ -914,9 +945,20 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
     float* cs = reinterpret_cast<float*>(smem);
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    // Swizzle blocks in groups of GROUP_N strips across all M-tiles so concurrent WGs reuse both weight strips
+    // (m_tiles x) and input row tiles (GROUP_N x) inside L2 (4 MiB) and MALL (32 MiB).
     const int strips = N / 128;
-    const int strip = (int)blockIdx.x % strips;
-    const int m0 = ((int)blockIdx.x / strips) * BM;
+    const int m_tiles = (M + BM - 1) / BM;
+    constexpr int GROUP_N = 8;
+    const int bid = (int)blockIdx.x;
+    const int group_size = GROUP_N * m_tiles;
+    const int group_id = bid / group_size;
+    const int strip0 = group_id * GROUP_N;
+    const int rem_strips = strips - strip0;
+    const int gn = rem_strips < GROUP_N ? rem_strips : GROUP_N;
+    const int in_group = bid - group_id * group_size;
+    const int strip = strip0 + (in_group % gn);
+    const int m0 = (in_group / gn) * BM;
     const int KT = Kd / 16, NS = KT / BK;
     const int wr = wave >> 1, wc = wave & 1;
     const uint32_t* tbase = words + strip * stride_nb + wave * TW;   // this wave's tile of the strip, k tile 0
@@ -965,7 +1007,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
         }
         TF_DS_EXL3_A_STORE(0)
     }
-    __syncthreads();
+    gemm_lds_barrier();
 
     for (int s0 = 0; s0 < NS; s0 += PFS) {
 #pragma unroll
@@ -1005,7 +1047,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                 for (int kk = 0; kk < BK; ++kk) wn[kk].decode_store(ld, Bs[buf ^ 1][kk][wave], lane);
                 TF_DS_EXL3_A_STORE(buf ^ 1)
             }
-            __syncthreads();
+            gemm_lds_barrier();
         }
     }
 #undef TF_DS_EXL3_A_LOAD
@@ -1025,7 +1067,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                     for (int r = 0; r < 8; ++r)
                         cs[(ii * 16 + 2 * r + (lane >> 4)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
         }
-        __syncthreads();
+        gemm_lds_barrier();
         for (int rr = wave; rr < 32; rr += 8) {
             const int row = m0 + pass * 32 + rr;
             float v[4];
@@ -1034,7 +1076,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
             finish(v, lane, svh, nullptr, strip * 128 + lane * 4);
             if (row < M) store4(out, out_f32 ? F32 : BF16, (size_t)row * o_stride + strip * 128 + lane * 4, v);
         }
-        __syncthreads();
+        gemm_lds_barrier();
     }
 }
 
