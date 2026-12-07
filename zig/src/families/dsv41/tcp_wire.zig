@@ -106,6 +106,15 @@ pub const Wire = struct {
     why: [96]u8 = @splat(0),
     /// how long the last call waited for the peer's first byte (never_arrived: it did not come); caller's thread only
     peer_wait_ns: u64 = 0,
+    /// persistent helper thread driving link 1 in parallel with link 0 on 2-link striped exchanges (spawned lazily once
+    /// Wire sits at its stable address, joined in close)
+    stripe_thread: ?std.Thread = null,
+    stripe_stop: std.atomic.Value(u32) = .init(0),
+    stripe_gen: std.atomic.Value(u64) = .init(0),
+    stripe_done: std.atomic.Value(u64) = .init(0),
+    stripe_part: ?*Part = null,
+    stripe_err: ?Error = null,
+    stripe_wait_ns: u64 = never_arrived,
 
     /// Rank 0: listen on each address (one per link, its USB4 address), take one connection on each, and check its
     /// hello (magic, version, rank, epoch, link index). Rank 1: connect to each, retrying while rank 0 starts.
@@ -172,7 +181,7 @@ pub const Wire = struct {
         }
     }
 
-    /// Aborts a call in flight, waits up to `ns` for it to leave, and closes the sockets.
+    /// Aborts a call in flight, waits up to `ns` for it to leave, stops the link-1 stripe helper, and closes the sockets.
     pub fn close(w: *Wire, ns: u64) void {
         if (w.status() == null) _ = w.state.cmpxchgStrong(0, @intFromEnum(State.closed), .acq_rel, .acquire);
         for (w.fds[0..w.links]) |fd| {
@@ -180,11 +189,19 @@ pub const Wire = struct {
         }
         const t0 = monotonicNs();
         while (w.busy.load(.acquire) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
-        if (w.busy.load(.acquire) == 0) w.closeFds();
+        if (w.busy.load(.acquire) == 0) {
+            w.stripe_stop.store(1, .release);
+            if (w.stripe_thread) |th| {
+                th.join();
+                w.stripe_thread = null;
+            }
+            w.closeFds();
+        }
     }
 
     /// Sends `out` and receives the peer's equally long payload into `in`, both at once. The payload is split over the
-    /// links when it is at least opt.stripe_min bytes and there is more than one link.
+    /// links when it is at least opt.stripe_min bytes and there is more than one link (link 0 on this thread, link 1 on
+    /// a dedicated helper thread so dual USB4 links are not bottlenecked by a single core's ~1.6 GB/s ceiling).
     pub fn exchange(w: *Wire, site: u32, out: []const u8, in: []u8) Error!void {
         w.peer_wait_ns = never_arrived;
         if (w.status()) |e| return e;
@@ -205,7 +222,52 @@ pub const Wire = struct {
                 .in = in[lo..hi],
             };
         }
+        if (parts == 1) return w.runPart(&io[0], &w.peer_wait_ns);
+        if (w.stripe_thread == null and w.stripe_stop.load(.acquire) == 0) {
+            w.stripe_thread = std.Thread.spawn(.{}, stripeLoop, .{w}) catch null;
+        }
+        if (w.stripe_thread != null) {
+            w.stripe_part = &io[1];
+            w.stripe_err = null;
+            w.stripe_wait_ns = never_arrived;
+            const gen = w.stripe_gen.load(.monotonic) + 1;
+            w.stripe_gen.store(gen, .release);
+            var wait0: u64 = never_arrived;
+            const r0 = w.runPart(&io[0], &wait0);
+            while (w.stripe_done.load(.acquire) != gen) std.atomic.spinLoopHint();
+            w.peer_wait_ns = @min(wait0, w.stripe_wait_ns);
+            try r0;
+            if (w.stripe_err) |e| return e;
+            return;
+        }
         return w.run(io[0..parts]);
+    }
+
+    fn stripeLoop(w: *Wire) void {
+        var seen: u64 = 0;
+        var idle_since: u64 = 0;
+        while (w.stripe_stop.load(.acquire) == 0) {
+            const gen = w.stripe_gen.load(.acquire);
+            if (gen == seen) {
+                idleWait(&idle_since);
+                continue;
+            }
+            idle_since = 0;
+            seen = gen;
+            const p = w.stripe_part.?;
+            w.stripe_err = if (w.runPart(p, &w.stripe_wait_ns)) |_| null else |e| e;
+            w.stripe_done.store(gen, .release);
+        }
+    }
+
+    fn idleWait(idle_since: *u64) void {
+        const now = monotonicNs();
+        if (idle_since.* == 0) idle_since.* = now;
+        const idle = now - idle_since.*;
+        if (idle <= 20 * std.time.ns_per_ms) return std.atomic.spinLoopHint();
+        const ns: u64 = if (idle > std.time.ns_per_s) std.time.ns_per_ms else 50 * std.time.ns_per_us;
+        var ts: c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
+        _ = c.nanosleep(&ts, null);
     }
 
     fn failed(w: *Wire, e: Error, why: []const u8) Error {
@@ -227,6 +289,58 @@ pub const Wire = struct {
             return @sizeOf(Header) + p.out.len;
         }
     };
+
+    fn runPart(w: *Wire, p: *Part, wait_ns: *u64) Error!void {
+        const t0 = monotonicNs();
+        var last = t0;
+        var idle: u32 = 0;
+        const tot = p.total();
+        while (true) {
+            var moved = false;
+            if (p.sent < tot) {
+                switch (sendPart(p)) {
+                    .moved => moved = true,
+                    .again => {},
+                    .closed => return w.failed(error.PeerLost, "peer closed while sending"),
+                    .err => return w.failed(error.SocketFailed, "send failed"),
+                }
+            }
+            if (p.got < tot) {
+                switch (recvPart(p)) {
+                    .moved => {
+                        moved = true;
+                        if (wait_ns.* == never_arrived) wait_ns.* = monotonicNs() - t0;
+                    },
+                    .again => {},
+                    .closed => return w.failed(error.PeerLost, "peer closed while receiving"),
+                    .err => return w.failed(error.SocketFailed, "receive failed"),
+                }
+                if (!p.checked and p.got >= @sizeOf(Header)) {
+                    if (!w.headerMatches(p)) {
+                        logMismatch(w, p);
+                        return w.failed(error.Mismatch, "peer header differs (sequence, site, size or epoch)");
+                    }
+                    p.checked = true;
+                }
+            }
+            if (p.sent >= tot and p.got >= tot) return;
+            if (w.state.load(.monotonic) != 0) return w.status().?;
+            if (moved) {
+                idle = 0;
+                last = monotonicNs();
+                continue;
+            }
+            idle +%= 1;
+            if (idle % 1024 != 0) continue;
+            const now = monotonicNs();
+            if (wait_ns.* == never_arrived) {
+                if (now - t0 > @max(w.opt.arrival_ns, w.opt.progress_ns))
+                    return w.failed(error.Timeout, "the peer did not arrive within the limit");
+            } else if (now - last > w.opt.progress_ns) {
+                return w.failed(error.Timeout, "no progress within the deadline");
+            }
+        }
+    }
 
     fn run(w: *Wire, parts: []Part) Error!void {
         const t0 = monotonicNs();

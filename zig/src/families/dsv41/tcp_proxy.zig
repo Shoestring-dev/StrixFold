@@ -505,7 +505,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     else
         null;
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
-    const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
+    const host = try tcp_coll.openHost(gpa, ctx, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});

@@ -76,6 +76,7 @@ pub const WaitClock = struct {
 
 pub const TcpColl = struct {
     gpa: std.mem.Allocator,
+    ctx: *const gpu.Context,
     d: *const gpu.Driver,
     rank: u32,
     w: wire.Wire,
@@ -98,10 +99,18 @@ pub const TcpColl = struct {
     rx_dev: u64 = 0,
     gpu_failed: std.atomic.Value(u32) = .init(0),
     reason: std.atomic.Value(u32) = .init(0),
-    /// the gather begun by gatherBegin, which gatherEnd exchanges
+    /// the gather begun by gatherBegin, which gatherEnd exchanges (or awaits from the async worker)
     begun: ?Begun = null,
     /// the upload `uploaded` marks (its gather), for waitUploaded's log line
     uploading: Wait = .{ .op = "upload", .site = .{ .phase = .test_only, .layer = 0 }, .bytes = 0 },
+    /// persistent background worker started at gatherBegin so TCP exchange + H2D upload overlap the engine thread's
+    /// submission of the other split half and Engram read-ahead
+    worker: ?std.Thread = null,
+    worker_stop: std.atomic.Value(u32) = .init(0),
+    worker_gen: std.atomic.Value(u64) = .init(0),
+    worker_done: std.atomic.Value(u64) = .init(0),
+    worker_job: Begun = undefined,
+    worker_err: ?coll.Error = null,
 
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
 
@@ -117,8 +126,8 @@ pub const TcpColl = struct {
     const max_chunks = 64;
 
     /// A begun gather: its chunks' copies to pinned memory (and the own block's copy) queued on the copy stream.
-    /// `whole`: blit staging, gathered in one piece at the end instead.
-    const Begun = struct { site: coll.Site, send: u64, recv: u64, bytes: usize, chunk: usize, n: usize, whole: bool = false };
+    /// `whole`: blit staging, gathered in one piece at the end instead. `async_gen`: > 0 when handed to `worker`.
+    const Begun = struct { site: coll.Site, send: u64, recv: u64, bytes: usize, chunk: usize, n: usize, whole: bool = false, async_gen: u64 = 0 };
 
     pub fn coll_(t: *TcpColl) coll.Coll {
         return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = false };
@@ -297,18 +306,22 @@ pub const TcpColl = struct {
         // the own block off the caller's stream, while the wire runs
         const own = recv + @as(u64, t.rank) * bytes;
         if (own != send) gpu.copyD2DAsync(t.d, t.copy.handle, own, send, bytes) catch return t.gpuFail();
-        t.begun = .{ .site = site, .send = send, .recv = recv, .bytes = bytes, .chunk = chunk, .n = n };
+        var b: Begun = .{ .site = site, .send = send, .recv = recv, .bytes = bytes, .chunk = chunk, .n = n };
+        if (t.worker != null) {
+            const gen = t.worker_gen.load(.monotonic) + 1;
+            b.async_gen = gen;
+            t.worker_job = b;
+            t.worker_err = null;
+            t.begun = b;
+            t.worker_gen.store(gen, .release);
+        } else {
+            t.begun = b;
+        }
     }
 
-    /// The second half: each chunk is exchanged as soon as its copy lands and its upload is queued on the copy stream
-    /// right behind, so copies overlap the wire; the caller's stream then waits for the last upload (and the own
-    /// block's copy before it).
-    fn gatherEnd(ptr: *anyopaque, stream: gpu.Stream) coll.Error!void {
-        const t: *TcpColl = @ptrCast(@alignCast(ptr));
-        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
-        t.begun = null;
+    /// Runs a begun gather's chunk loop: wait for each chunk's D2H, exchange over tcp_wire, and queue its H2D upload.
+    fn runBegun(t: *TcpColl, b: Begun) coll.Error!void {
         if (t.status()) |e| return e;
-        if (b.whole) return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
         try t.waitUploaded(); // rx is about to be overwritten
         const tx = t.tx.?.bytes[0..b.bytes];
         const rx = t.rx.?.bytes[0..b.bytes];
@@ -323,6 +336,55 @@ pub const TcpColl = struct {
         t.uploaded.record(t.copy) catch return t.gpuFail();
         t.upload_pending = true;
         t.uploading = .{ .op = "upload", .site = b.site, .bytes = b.bytes, .chunk = b.n - 1, .chunks = b.n };
+    }
+
+    fn workerLoop(t: *TcpColl) void {
+        const ctx_ok = if (t.ctx.makeCurrent()) |_| true else |_| blk: {
+            _ = t.gpuFail();
+            break :blk false;
+        };
+        var seen: u64 = 0;
+        var idle_since: u64 = 0;
+        while (t.worker_stop.load(.acquire) == 0) {
+            const gen = t.worker_gen.load(.acquire);
+            if (gen == seen) {
+                workerIdleWait(&idle_since);
+                continue;
+            }
+            idle_since = 0;
+            seen = gen;
+            t.worker_err = if (!ctx_ok) error.CollectiveFailed else if (t.runBegun(t.worker_job)) |_| null else |e| e;
+            t.worker_done.store(gen, .release);
+        }
+    }
+
+    fn workerIdleWait(idle_since: *u64) void {
+        const now = wire.monotonicNs();
+        if (idle_since.* == 0) idle_since.* = now;
+        const idle = now - idle_since.*;
+        if (idle <= 20 * std.time.ns_per_ms) return std.atomic.spinLoopHint();
+        const ns: u64 = if (idle > std.time.ns_per_s) std.time.ns_per_ms else 50 * std.time.ns_per_us;
+        var ts: c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
+        _ = c.nanosleep(&ts, null);
+    }
+
+    /// The second half: awaits the async worker (or runs synchronously if no worker), then orders the caller's stream
+    /// after the last chunk's upload (and the own block's copy before it).
+    fn gatherEnd(ptr: *anyopaque, stream: gpu.Stream) coll.Error!void {
+        const t: *TcpColl = @ptrCast(@alignCast(ptr));
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        t.begun = null;
+        if (b.whole) {
+            if (t.status()) |e| return e;
+            return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
+        }
+        if (b.async_gen != 0) {
+            while (t.worker_done.load(.acquire) != b.async_gen) std.atomic.spinLoopHint();
+            if (t.worker_err) |e| return e;
+            if (t.status()) |e| return e;
+        } else {
+            try t.runBegun(b);
+        }
         stream.wait(t.uploaded) catch return t.gpuFail();
     }
 
@@ -334,6 +396,21 @@ pub const TcpColl = struct {
 
     fn close(ptr: *anyopaque) void {
         const t: *TcpColl = @ptrCast(@alignCast(ptr));
+        // Abort first so an in-flight async gather worker exits spinEvent / exchange before teardown.
+        t.w.abort();
+        t.worker_stop.store(1, .release);
+        var worker_idle = true;
+        if (t.worker) |th| {
+            const want = t.worker_gen.load(.acquire);
+            const t0 = wire.monotonicNs();
+            while (t.worker_done.load(.acquire) != want and wire.monotonicNs() - t0 < 2 * std.time.ns_per_s) std.atomic.spinLoopHint();
+            if (t.worker_done.load(.acquire) == want) {
+                th.join();
+                t.worker = null;
+            } else {
+                worker_idle = false;
+            }
+        }
         t.w.close(std.time.ns_per_s);
         // the copy stream may still write tx (a begun or failed chunked gather's copies) or read rx: a bounded wait
         // for it before the buffers go, else they leak below
@@ -349,17 +426,19 @@ pub const TcpColl = struct {
                 }
             }
         }
-        if (copy_idle and !t.upload_pending) {
+        if (worker_idle and copy_idle and !t.upload_pending) {
             if (t.tx) |*b| b.free();
             if (t.rx) |*b| b.free();
         } // else: leaked on purpose; freeing memory a DMA may still read is worse
-        t.staged.deinit();
-        t.uploaded.deinit();
-        t.start.deinit();
-        for (&t.chunk_ready) |*e| e.deinit();
-        t.copy.deinit();
-        const gpa = t.gpa;
-        gpa.destroy(t);
+        if (worker_idle) {
+            t.staged.deinit();
+            t.uploaded.deinit();
+            t.start.deinit();
+            for (&t.chunk_ready) |*e| e.deinit();
+            t.copy.deinit();
+            const gpa = t.gpa;
+            gpa.destroy(t);
+        }
     }
 };
 
@@ -503,7 +582,8 @@ pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !
 }
 
 /// tcp_host over the session's data links (`port_offset` past the data port: the proxy keeps its own wire).
-pub fn openHost(gpa: std.mem.Allocator, d: *const gpu.Driver, rank: u32, se: Session, port_offset: u16) !*TcpColl {
+pub fn openHost(gpa: std.mem.Allocator, ctx: *const gpu.Context, rank: u32, se: Session, port_offset: u16) !*TcpColl {
+    const d = ctx.d;
     const s = se.settings;
     var w = try wire.Wire.open(@intCast(rank), se.addrs[0..se.links], s.data_port + port_offset, se.epoch, s.opt);
     errdefer w.close(std.time.ns_per_s);
@@ -521,8 +601,9 @@ pub fn openHost(gpa: std.mem.Allocator, d: *const gpu.Driver, rank: u32, se: Ses
     var made: usize = 0;
     errdefer for (ready[0..made]) |*e| e.deinit();
     while (made < ready.len) : (made += 1) ready[made] = try gpu.Event.init(d, false);
-    t.* = .{ .gpa = gpa, .d = d, .rank = rank, .w = w, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
-    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20 });
+    t.* = .{ .gpa = gpa, .ctx = ctx, .d = d, .rank = rank, .w = w, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
+    t.worker = std.Thread.spawn(.{}, TcpColl.workerLoop, .{t}) catch null;
+    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks, async_worker={}", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20, t.worker != null });
     return t;
 }
 
@@ -536,7 +617,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*
     }
     if (!std.mem.eql(u8, kind, "host")) return error.BadSetting;
     const se = try handshake(fan, id, "kind=host");
-    const t = try openHost(gpa, ctx.d, id.rank, se, 0);
+    const t = try openHost(gpa, ctx, id.rank, se, 0);
     return t.coll_();
 }
 
