@@ -140,6 +140,7 @@ pub const Engine = struct {
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
+    coll_bf16: bool = false, // opt-in TF_DS_COLL_DTYPE=bf16: transfer hidden attn/MoE gathers in bf16 (head stays fp32)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -278,6 +279,7 @@ pub const Chunk = struct {
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [cap, D]; zero when no block is edited)
     pm: u64, // fp32 [cap, D]: the MoE partial
     gm: u64, // fp32 [world, cap, D]: its gather (the pending post)
+    g_bf16: u64 = 0, // bf16 [world, cap, D]: opt-in TF_DS_COLL_DTYPE=bf16 wire staging for prompt_attn / prompt_moe
     xs: exl3_experts.Scratch,
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
@@ -368,6 +370,7 @@ pub const Chunk = struct {
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
         ch.gm = try a.take(e.world * cap * d * 4);
+        ch.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * cap * d * 2) else 0;
         // Step-local compute scratch (never live across split halves on the single stream)
         ch.x = if (scratch) |o| o.x else try a.take(cap * d * 2);
         ch.part = if (scratch) |o| o.part else try a.take(cap * tri_basic.hc_blocks * 32 * 4);
@@ -1169,7 +1172,15 @@ pub fn scale(hd: usize) f32 {
 /// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order (`site`: .prompt_attn or .prompt_moe).
 pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll.Site) !void {
     if (two2d(e)) |t| return t.quarters(e, src, dst, ch.n, t.ow, 4); // 2D: the same [2, n, D] from the four quarters
-    try e.comm.allGather(site, src, dst, ch.n * e.c.hidden, .f32, e.s);
+    const count = ch.n * e.c.hidden;
+    if (e.coll_bf16 and ch.g_bf16 != 0) {
+        const send = ch.g_bf16 + @as(u64, e.comm.rank) * count * 2;
+        try e.ops.toBf16(e.s, src, send, count);
+        try e.comm.allGather(site, send, ch.g_bf16, count, .bf16, e.s);
+        try e.ops.toF32(e.s, ch.g_bf16, dst, e.world * count);
+        return;
+    }
+    try e.comm.allGather(site, src, dst, count, .f32, e.s);
 }
 
 /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's

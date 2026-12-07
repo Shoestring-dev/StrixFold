@@ -217,6 +217,7 @@ pub const Drafter = struct {
     mw: u64,
     pm: u64,
     gm: u64,
+    g_bf16: u64 = 0, // bf16 [world, R, D]: host/fallback wire buffer for opt-in TF_DS_COLL_DTYPE=bf16
     xsd: exl3_experts.DecodeScratch,
     xs: exl3_experts.Scratch, // a pass of EXACT_ROWS rows or more (13+ streams): the chunk path on a scratch of its own (d48)
     // the head
@@ -364,6 +365,7 @@ pub const Drafter = struct {
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
+        dr.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * R * d * 2) else 0;
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
         {
@@ -594,6 +596,18 @@ pub const Drafter = struct {
         dr.steps = steps;
     }
 
+    fn gatherHidden(dr: *const Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: @import("coll.zig").Site) !void {
+        if (!e.coll_bf16) return e.gatherF32(src, dst, count, site);
+        if (try e.comm.gatherBeginF32AsBf16(site, src, dst, count, e.s)) |p| {
+            try e.comm.gatherEnd(p, e.s);
+            return;
+        }
+        const send = dr.g_bf16 + @as(u64, e.comm.rank) * count * 2;
+        try e.ops.toBf16(e.s, src, send, count);
+        try e.comm.allGather(site, send, dr.g_bf16, count, .bf16, e.s);
+        try e.ops.toF32(e.s, dr.g_bf16, dst, e.world * count);
+    }
+
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
     /// inputs uploaded, a sampled pass's keys too): what a pass graph captures; `race` draws the steps with the keys.
     fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool, probe: ?Probe) !void {
@@ -617,7 +631,7 @@ pub const Drafter = struct {
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
             try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
-            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
+            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try dr.gatherHidden(e, e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
@@ -630,14 +644,22 @@ pub const Drafter = struct {
                 pending = dr.gm;
             } else if (j + 1 == dr.ds.blocks.len and probe == null and e.ring == null and e.comm.canFold()) {
                 const own = e.sendOf(dr.pm, dr.gm, R * d * 4);
-                const p = try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
-                if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
-                    try e.comm.gatherEnd(p, e.s);
-                    try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+                const mb_p: ?@import("coll.zig").Coll.Pending = if (e.coll_bf16)
+                    try e.comm.gatherBeginF32AsBf16(.at(.draft_moe, j), own, dr.gm, R * d, e.s)
+                else
+                    try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
+                if (mb_p) |p| {
+                    if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
+                        try e.comm.gatherEnd(p, e.s);
+                        try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+                    }
+                    pending = null;
+                } else {
+                    try dr.gatherHidden(e, own, dr.gm, R * d, .at(.draft_moe, j));
+                    pending = dr.gm;
                 }
-                pending = null;
             } else {
-                try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
+                try dr.gatherHidden(e, e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             }

@@ -76,6 +76,15 @@ pub fn prefillChunkFrom(v: ?[]const u8) error{BadSetting}!usize {
     return n;
 }
 
+/// Opt-in TF_DS_COLL_DTYPE: unset, empty or "f32" (default, 100% bit-exact) -> false; "bf16" -> true (halves hidden
+/// attention/MoE wire bytes on decode and prefill, keeps head logits fp32, isolates handshake and sf-disk namespace).
+pub fn collBf16From(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "f32")) return false;
+    if (std.mem.eql(u8, s, "bf16")) return true;
+    return error.BadSetting;
+}
+
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
 pub fn contextCap(pool: usize, context: usize) error{BadPool}!usize {
     if (pool == 0) return error.BadPool;
@@ -209,6 +218,7 @@ pub const Model = struct {
     engram_rows: bool = true,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
+    coll_bf16: bool = false, // TF_DS_COLL_DTYPE=bf16 (opt-in): hidden attn/MoE gathers in bf16 (head stays fp32)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
     window_dir: ?[]const u8 = null,
@@ -354,6 +364,11 @@ pub const Model = struct {
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.prefill_chunk = try prefillChunkFrom(if (std.c.getenv("TF_DS_PREFILL_CHUNK_ROWS")) |v| std.mem.span(v) else null);
+        m.coll_bf16 = try collBf16From(if (std.c.getenv("TF_DS_COLL_DTYPE")) |v| std.mem.span(v) else null);
+        if (m.coll_bf16 and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_COLL_DTYPE=bf16 is supported on TP2 HIP builds only", .{});
+            return error.BadSetting;
+        }
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
@@ -479,6 +494,13 @@ pub const Model = struct {
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
+        if (m.coll_bf16) {
+            if (m.ops.to_bf16 == null) {
+                std.log.err("dsv41: TF_DS_COLL_DTYPE=bf16 requires glue.f32_to_bf16 in the HIP kit", .{});
+                return error.MissingKernel;
+            }
+            std.log.info("dsv41: TF_DS_COLL_DTYPE=bf16: hidden attention/MoE gathers transferred in bf16 (head logits stay fp32)", .{});
+        }
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
@@ -536,7 +558,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .coll_bf16 = m.coll_bf16 };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -742,6 +764,7 @@ pub const Model = struct {
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
+            .coll_bf16 = m.coll_bf16,
         });
         return id;
     }
@@ -771,7 +794,8 @@ pub const Model = struct {
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
-        image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
+        image_rows: usize = image_rows_default, // " image_tokens=N" after hc_inline=, only when not the default
+        coll_bf16: bool = false, // TF_DS_COLL_DTYPE=bf16: " coll_dtype=bf16" last, only when on
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -780,12 +804,13 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
+            if (p.coll_bf16) " coll_dtype=bf16" else "",
         });
     }
 
@@ -1213,12 +1238,36 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        // the one begun gather: the half queued last's
+        // the one begun gather: the half queued last's (plus optional bf16 -> f32 unpack when TF_DS_COLL_DTYPE=bf16)
+        const Unpack = struct { src: u64, dst: u64, count: usize };
         var pend: ?coll.Coll.Pending = null;
+        var pend_unpack: ?Unpack = null;
         const Zip = struct {
-            fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
-                if (p.*) |q| try en.comm.gatherEnd(q, en.s);
+            fn flush(en: *const prompt.Engine, p: *?coll.Coll.Pending, u: *?Unpack) !void {
+                if (p.*) |q| {
+                    try en.comm.gatherEnd(q, en.s);
+                    p.* = null;
+                }
+                if (u.*) |x| {
+                    try en.ops.toF32(en.s, x.src, x.dst, x.count);
+                    u.* = null;
+                }
+            }
+            fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, u: *?Unpack, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
+                try flush(en, p, u);
                 p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
+            }
+            fn nextHidden(en: *const prompt.Engine, ch: *const prompt.Chunk, p: *?coll.Coll.Pending, u: *?Unpack, site: coll.Site, src: u64, dst: u64) !void {
+                const count = ch.n * en.c.hidden;
+                if (en.coll_bf16 and ch.g_bf16 != 0) {
+                    const send = ch.g_bf16 + @as(u64, en.comm.rank) * count * 2;
+                    try en.ops.toBf16(en.s, src, send, count);
+                    try flush(en, p, u);
+                    p.* = try en.comm.gatherBegin(site, send, ch.g_bf16, count, .bf16, en.s);
+                    u.* = .{ .src = ch.g_bf16, .dst = dst, .count = en.world * count };
+                    return;
+                }
+                try next(en, p, u, site, src, dst, count, .f32);
             }
         };
         const cut = c.layers / 2;
@@ -1228,7 +1277,7 @@ pub const Model = struct {
             // halves: a half's Engram rows of layer li (the next layer's: they depend on the tokens only) uploaded and
             // projected, then its phase-0 gather begun (the step before's gather ends); the pending MoE post waits for
             // layer li itself
-            fn rows(mm: *Model, eh: *prompt.EngramHost, ahead_: *?std.Thread, ch: *prompt.Chunk, li: usize, sq: []const i32, t: *u64, p: *?coll.Coll.Pending) !void {
+            fn rows(mm: *Model, eh: *prompt.EngramHost, ahead_: *?std.Thread, ch: *prompt.Chunk, li: usize, sq: []const i32, t: *u64, p: *?coll.Coll.Pending, u: *?Unpack) !void {
                 const en = &mm.eng;
                 if (ahead_.*) |th| {
                     th.join();
@@ -1237,7 +1286,7 @@ pub const Model = struct {
                 if (eh.ahead_err) |err| return err;
                 t.* = try prompt.engramRows(en, ch, eh, li, sq, true, false);
                 const x = prompt.engramXchg(en, ch, li, 0);
-                try Zip.next(en, p, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                try Zip.next(en, p, u, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
             }
         };
         var early_rows: usize = std.math.maxInt(usize); // the Engram layer whose rows the layer before read early
@@ -1262,8 +1311,8 @@ pub const Model = struct {
                         t.* = try prompt.engramRows(e, ch, eh, li, seq, halves, true);
                         if (halves) {
                             const x = prompt.engramXchg(e, ch, li, 0);
-                            try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
-                        } else try Zip.next(e, &pend, .at(.prompt_engram, li), ch.engramOut(e, ew.n), ch.ekg, ch.n * ew.n, .f32);
+                            try Zip.next(e, &pend, &pend_unpack, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                        } else try Zip.next(e, &pend, &pend_unpack, .at(.prompt_engram, li), ch.engramOut(e, ew.n), ch.ekg, ch.n * ew.n, .f32);
                     }
                     try m.engramAheadNext(li, seq, start, n, &ahead);
                 }
@@ -1271,7 +1320,7 @@ pub const Model = struct {
                 if (halves) for (hs) |ch| {
                     try prompt.engramSum(e, ch, li);
                     const x = prompt.engramXchg(e, ch, li, 1);
-                    try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                    try Zip.next(e, &pend, &pend_unpack, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
                 };
             }
             for (hs, &sh, &tq, 0..) |ch, *shh, *t, hi| {
@@ -1283,26 +1332,26 @@ pub const Model = struct {
                 // hs[0] stops at replayCut and never absorbs DSpark taps; skipping it lets hs[1] share ch.taps
                 if (taps and hi == 1) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
                 try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
-                try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_attn, li), ch.attnOut(e), ch.ga);
             }
             if (early) {
-                try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend);
+                try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend, &pend_unpack);
                 early_rows = li + 1;
             }
             for (hs, 0..) |ch, hi| {
                 try prompt.ffnMixes(e, ch, li);
                 try prompt.moe(e, ch, li);
-                try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_moe, li), ch.moeOut(e), ch.gm);
                 prompt.endLayer(ch);
                 if (early and hi == 0) {
-                    try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend);
+                    try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend, &pend_unpack);
                     try m.engramAheadNext(li + 1, seq, start, n, &ahead);
                 }
             }
         }
         // A's cut (its layer-cut mixes and kv source: A's own gathered rows only) while B's last MoE gather moves
         const a_past = try prompt.replayCut(e, hs[0], &m.view, &sh[0], cut, replay, m.host_pos[0..s]);
-        if (pend) |q| try e.comm.gatherEnd(q, e.s);
+        try Zip.flush(e, &pend, &pend_unpack);
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
         if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
@@ -1660,6 +1709,39 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     try std.testing.expect(std.mem.indexOf(u8, id_on, "\nplan.hc_inline=1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, seed_on, "\nplan.hc_inline=1\n") != null);
     // the namespace's directory name (pd.namespaceOf) differs too
+    const pd = @import("core").prompt_disk;
+    try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+test "TF_DS_COLL_DTYPE: default f32 keeps stock plan/namespace; opt-in bf16 isolates both" {
+    try std.testing.expect(!try collBf16From(null));
+    try std.testing.expect(!try collBf16From(""));
+    try std.testing.expect(!try collBf16From("f32"));
+    try std.testing.expect(try collBf16From("bf16"));
+    try std.testing.expectError(error.BadSetting, collBf16From("fp16"));
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
+    var ob: [512]u8 = undefined;
+    var nb: [512]u8 = undefined;
+    const off = try Model.planText(&ob, p);
+    try std.testing.expectEqualStrings(stock, off);
+    p.coll_bf16 = true;
+    const on = try Model.planText(&nb, p);
+    try std.testing.expectEqualStrings(stock ++ " coll_dtype=bf16", on);
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = off, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_off = try di.identityText(a, parts);
+    defer a.free(id_off);
+    parts.plan = on;
+    const id_on = try di.identityText(a, parts);
+    defer a.free(id_on);
+    try std.testing.expect(std.mem.indexOf(u8, id_off, "coll_dtype") == null);
+    try std.testing.expect(std.mem.indexOf(u8, id_on, "\nplan.coll_dtype=bf16\n") != null);
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
 }

@@ -68,6 +68,30 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_f16_to_f32(const __
     }
 }
 
+// `.to(torch.bfloat16)` of fp32 values (round to nearest even; vectorized 4-wide float4 -> uint2 when aligned).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_f32_to_bf16(const float* input, tf_ds_bf16* output, uint64_t count) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 15) == 0) && (((uintptr_t)output & 7) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(input);
+        uint2* out4 = reinterpret_cast<uint2*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 a = in4[i];
+            const uint32_t h0 = __bfloat16_as_ushort(__float2bfloat16(a.x));
+            const uint32_t h1 = __bfloat16_as_ushort(__float2bfloat16(a.y));
+            const uint32_t h2 = __bfloat16_as_ushort(__float2bfloat16(a.z));
+            const uint32_t h3 = __bfloat16_as_ushort(__float2bfloat16(a.w));
+            out4[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __float2bfloat16(input[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __float2bfloat16(input[i]);
+    }
+}
+
 // Comm.sum of two ranks' fp32 partials, then `.to(bf16)`: acc = g0 + g1 (one fp32 add, rank order), rounded to nearest
 // even into bf16 (model.py engram_apply: comm.sum(mm(engram_wkv, e, F32)).to(BF16)). Vectorized 4-wide when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add2_bf16(const float* g0, const float* g1, tf_ds_bf16* output,

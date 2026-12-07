@@ -203,6 +203,7 @@ pub const Round = struct {
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
+    g_bf16: u64 = 0, // bf16 [world, R, D]: host/fallback wire buffer for opt-in TF_DS_COLL_DTYPE=bf16
     // Engram
     e_in: u64, // bf16 [R, cols * engram_head_dim]: the rows read for this rank's hash columns
     ek: u64, // fp32 [R, engram_wkv.n]
@@ -338,6 +339,7 @@ pub const Round = struct {
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
+        rd.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * R * d * 2) else 0;
         rd.pick_r = 0;
         rd.mw_r = 0;
         rd.sh_g = 0;
@@ -487,11 +489,15 @@ pub const Round = struct {
         rd.pf_out = true;
     }
 
-    /// Begins a site's gather and forks any deferred prefetch behind its stage; a failed fork aborts the collectives.
-    fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+    /// Begins a hidden gather (fp32, or bf16 wire when TF_DS_COLL_DTYPE=bf16 and proxy supports it) + deferred L2 prefetch.
+    /// Returns null (leaving pf_pending untouched) if bf16 wire is enabled on a transport without stage_f32_bf16.
+    fn gatherBeginHiddenPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !?coll.Coll.Pending {
         const a = rd.pf_pending;
+        const p = if (e.coll_bf16)
+            (try e.comm.gatherBeginF32AsBf16(site, src, dst, count, e.s)) orelse return null
+        else
+            try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
         rd.pf_pending = null;
-        const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
         if (a) |pf| rd.forkPrefetch(e, pf) catch |err| {
             std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
             e.comm.abort(.device_fault);
@@ -500,10 +506,42 @@ pub const Round = struct {
         return p;
     }
 
+    /// A hidden gather (round_attn / round_moe) with optional TF_DS_COLL_DTYPE=bf16 wire compression + L2 prefetch fork.
+    fn gatherHiddenPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        if (!e.coll_bf16) return rd.gatherPf(e, src, dst, count, site);
+        if (try rd.gatherBeginHiddenPf(e, src, dst, count, site)) |p| {
+            try e.comm.gatherEnd(p, e.s);
+            return;
+        }
+        const a = rd.pf_pending;
+        rd.pf_pending = null;
+        const send = rd.g_bf16 + @as(u64, e.comm.rank) * count * 2;
+        try e.ops.toBf16(e.s, src, send, count);
+        if (a) |pf| {
+            const p = try e.comm.gatherBegin(site, send, rd.g_bf16, count, .bf16, e.s);
+            rd.forkPrefetch(e, pf) catch |err| {
+                std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+                e.comm.abort(.device_fault);
+                return error.CollectiveFailed;
+            };
+            try e.comm.gatherEnd(p, e.s);
+        } else {
+            try e.comm.allGather(site, send, rd.g_bf16, count, .bf16, e.s);
+        }
+        try e.ops.toF32(e.s, rd.g_bf16, dst, e.world * count);
+    }
+
     /// A site's gather, a deferred prefetch forked between its stage and collect; a failed fork aborts the collectives.
     fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
         if (rd.pf_pending == null) return e.gatherF32(src, dst, count, site);
-        const p = try rd.gatherBeginPf(e, src, dst, count, site);
+        const a = rd.pf_pending.?;
+        rd.pf_pending = null;
+        const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        rd.forkPrefetch(e, a) catch |err| {
+            std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
         try e.comm.gatherEnd(p, e.s);
     }
 
@@ -1176,7 +1214,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherHiddenPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
@@ -1190,10 +1228,15 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
         if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
-            pending_fold = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
-            pending = null;
+            if (try rd.gatherBeginHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l))) |p| {
+                pending_fold = p;
+                pending = null;
+            } else {
+                try rd.gatherHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+                pending = rd.gm;
+            }
         } else {
-            if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
             try rd.mark(e, .gather_m);
             if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
             try Probe.check(probe, .moe_gather, l, rd.gm);

@@ -266,7 +266,8 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.to_bf16 orelse return error.NoKernel, s, blocks(count, 256), 256, &a);
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.to_bf16 orelse return error.NoKernel, s, blocks(n, 256), 256, &a);
     }
 
     /// `rows` rows of `bytes` bytes from src (rows `src_ld` bytes apart) to dst (rows `dst_ld` bytes apart).

@@ -118,6 +118,10 @@ pub const Coll = struct {
         gather_end_add2_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) Error!bool = null,
         gather_end_hc_post: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) Error!bool = null,
         gather_end_head_rows: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) Error!bool = null,
+        /// Optional COLL_DTYPE=bf16 endpoint (device-proxy transports only): stages `count` fp32 elements rounded to
+        /// bf16 into a slot (halving wire bytes) and rounds own in place to f32(bf16); finished by gatherEnd or
+        /// gatherEndHcPost. Returns false (leaving no gather pending) if unsupported or past slot_bytes.
+        gather_begin_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, count: usize) Error!bool = null,
         /// The transport's failure, if it has failed (null: it reports failures only from its calls). A transport whose
         /// gathers run without a host call (a device proxy, a captured graph) is checked after the stream synchronizes.
         check: ?*const fn (ptr: *anyopaque) Error!void = null,
@@ -180,6 +184,25 @@ pub const Coll = struct {
 
     pub fn canFold(c: Coll) bool {
         return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_head_rows != null);
+    }
+
+    pub fn canBf16(c: Coll) bool {
+        return c.world == 2 and c.vtable.gather_begin_bf16 != null;
+    }
+
+    /// Begins a BF16-wire gather of `count` fp32 elements when the transport supports it (finished by gatherEnd or
+    /// gatherEndHcPost); returns null (leaving no gather pending) if unsupported.
+    pub fn gatherBeginF32AsBf16(c: Coll, site: Site, send: u64, recv: u64, count: usize, stream: gpu.Stream) Error!?Pending {
+        const f = c.vtable.gather_begin_bf16 orelse return null;
+        const p: Pending = .{ .site = site, .send = send, .recv = recv, .bytes = count * 2 };
+        if (c.timer) |t| {
+            const t0 = try t.start(stream);
+            if (!try f(c.ptr, stream, site, send, recv, count)) return null;
+            try t.stopBegin(stream, t0);
+            return p;
+        }
+        if (!try f(c.ptr, stream, site, send, recv, count)) return null;
+        return p;
     }
 
     /// Folds gatherEnd + glue.add2_bf16 when the transport supports it; returns false (leaving `p` pending) otherwise.
