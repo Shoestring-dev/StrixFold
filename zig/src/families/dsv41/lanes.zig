@@ -38,8 +38,32 @@ const Model = model.Model;
 const max_streams = model.max_streams;
 const max_rows = round.max_rows;
 
-/// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
+/// A window of the pending row and the drafter's block: the default exact width checked row for row.
 pub const window_rows = 6;
+/// Widest single-stream copy window the window and drafter rings can hold without overwriting live keys (ring_extra = 16).
+pub const max_copy_width = @import("prompt.zig").ring_extra;
+
+/// Resolves TF_DS_COPY_WIDTH (unset/empty/invalid: default window_rows), clamped to [window_rows, min(round_rows, max_copy_width)].
+pub fn resolveCopyWidth(round_rows: usize, raw: ?[]const u8) usize {
+    const cap = @max(@as(usize, 1), @min(round_rows, max_copy_width));
+    const lo = @min(window_rows, cap);
+    const s = raw orelse return lo;
+    if (s.len == 0) return lo;
+    const v = std.fmt.parseInt(usize, s, 10) catch return lo;
+    return @max(lo, @min(v, cap));
+}
+
+test "resolveCopyWidth defaults to window_rows and clamps to min(round_rows, ring_extra)" {
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, null));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, ""));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, "bogus"));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, "4"));
+    try std.testing.expectEqual(@as(usize, 12), resolveCopyWidth(16, "12"));
+    try std.testing.expectEqual(@as(usize, 16), resolveCopyWidth(16, "16"));
+    try std.testing.expectEqual(@as(usize, 16), resolveCopyWidth(32, "24"));
+    try std.testing.expectEqual(@as(usize, 8), resolveCopyWidth(8, "12"));
+    try std.testing.expectEqual(@as(usize, 4), resolveCopyWidth(4, null));
+}
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
@@ -122,7 +146,7 @@ fn tracedSource(greedy: bool) Traced {
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + max_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -751,8 +775,9 @@ pub const Lanes = struct {
     step: u64 = 0,
     wire: Wire = .{},
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
-    wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
+    wc: [max_copy_width]lanes.config.Cost = undefined, // the window costs (init)
     sc: [max_rows]lanes.config.Cost = undefined, // the shared forwards' costs (init)
+    copy_width: usize = window_rows, // single-stream SuffixLookup copy window cap (TF_DS_COPY_WIDTH)
     used: [max_streams]bool = @splat(false),
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
     built: Built = .{},
@@ -773,6 +798,7 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        ln.copy_width = resolveCopyWidth(m.eng.round_rows, if (std.c.getenv("TF_DS_COPY_WIDTH")) |v| std.mem.span(v) else null);
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -816,13 +842,14 @@ pub const Lanes = struct {
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
         return .{
-            .exact_width = window_rows,
+            .exact_width = @intCast(self.copy_width),
+            .first_copy_rows = @intCast(@min(window_rows, self.copy_width)),
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
-            .window_costs = self.wc[0..],
+            .window_costs = self.wc[0..self.copy_width],
             .mtp_step_ms = self.m.draft_ms,
             .streams_exact = true,
             .hidden_rows = true,
@@ -1289,7 +1316,7 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > self.copy_width) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;

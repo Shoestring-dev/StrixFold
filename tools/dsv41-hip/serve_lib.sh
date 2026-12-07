@@ -63,6 +63,12 @@ serve_load() {
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = proxy ] || [ "$COLL_KIND" = rdma ] || die "GRAPHS=1 needs COLL_KIND=proxy or TRANSPORT=rdma (tcp_host is not capturable)"
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = host ] || [ $((ROUND_ROWS * 64640 * 4)) -le $((COLL_SLOT_KIB * 1024)) ] ||
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4)) B) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
+  COPY_WIDTH=${COPY_WIDTH:-}
+  if [ -n "$COPY_WIDTH" ] && [ "$COPY_WIDTH" != 0 ]; then
+    local cw_cap=$ROUND_ROWS; [ "$cw_cap" -gt 16 ] && cw_cap=16
+    [[ $COPY_WIDTH =~ ^[0-9]+$ ]] && [ "$COPY_WIDTH" -ge 6 ] && [ "$COPY_WIDTH" -le "$cw_cap" ] ||
+      die "COPY_WIDTH must be empty, 0, or 6..$cw_cap (<= min(ROUND_ROWS, 16)), not $COPY_WIDTH"
+  fi
   # (a configuration written before these settings existed runs with them off)
   SPAWN_UNIT=${SPAWN_UNIT:-0}
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
@@ -225,8 +231,9 @@ serve_env() {
   [ -n "${COLL_TIME:-}" ] && SERVE_ENV+=(TF_DS_COLL_TIME="$COLL_TIME")
   [ -n "$TP_DATA_PORT" ] && SERVE_ENV+=(TF_TP_DATA_PORT="$TP_DATA_PORT")
   [ -n "$TP_STRIPE" ] && SERVE_ENV+=(TF_TP_STRIPE="$TP_STRIPE")
-  [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
-  [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
+  [ -n "${ROUND_MS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
+  [ -n "${DRAFT_MS:-}" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
+  [ -n "${COPY_WIDTH:-}" ] && [ "$COPY_WIDTH" != 0 ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_COPY_WIDTH="$COPY_WIDTH")
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
