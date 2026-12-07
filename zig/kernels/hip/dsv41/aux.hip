@@ -19,15 +19,20 @@
 typedef __hip_bfloat16 tf_ds_bf16;
 #define __float2bfloat16_rn(x) __float2bfloat16(x)
 
-// topk_indices' key of score x at column j as an unsigned integer in the keys' signed order: x's bits (-0 as +0, as
-// score + 0.0 makes it), ordered as signed integers, above the inverted column.
-__device__ __forceinline__ uint64_t tf_ds_score_key(float x, int32_t j) {
+// Upper 32 bits of tf_ds_score_key(x, j): x's bits (-0 as +0, as score + 0.0 makes it), ordered as signed integers,
+// flipped to unsigned order. Combined with (0xFFFFFFFFu - (uint32_t)j) in the low 32 bits, this is tf_ds_score_key.
+__device__ __forceinline__ uint32_t tf_ds_score_hi(float x) {
     unsigned int bits = __float_as_uint(x);
     if (bits == 0x80000000u) bits = 0u;                        // + 0.0
     const int sb = (int)bits;
     const int ordered = sb < 0 ? (sb ^ 0x7FFFFFFF) : sb;
-    const uint64_t key = ((uint64_t)(int64_t)ordered << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)j);
-    return key ^ 0x8000000000000000ull;                       // signed order as unsigned
+    return ((uint32_t)ordered) ^ 0x80000000u;                  // signed order as unsigned
+}
+
+// topk_indices' key of score x at column j as an unsigned integer in the keys' signed order: x's bits (-0 as +0, as
+// score + 0.0 makes it), ordered as signed integers, above the inverted column.
+__device__ __forceinline__ uint64_t tf_ds_score_key(float x, int32_t j) {
+    return ((uint64_t)tf_ds_score_hi(x) << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)j);
 }
 
 // torch's keys.topk(k, sorted=False).values for the indexer's int64 keys, a row a block (1024 threads): the k largest
@@ -175,56 +180,98 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_indices(const 
                                                                               int64_t* out) {
     __shared__ unsigned int hist[256];
     __shared__ uint64_t prefix_s, mask_s;
-    __shared__ int want_s, count_s;
-    __shared__ int64_t cols[2048];
+    __shared__ int want_s, done_s, count_s;
+    __shared__ uint32_t cols[2048];
     const float* row = score + (int64_t)blockIdx.x * ss;
-    if (threadIdx.x == 0) {
+    const int tid = threadIdx.x;
+    // Cache the 32-bit score half in registers for n <= 32768 (32 VGPRs/thread vs 64 in topk_i64); the low 32 bits
+    // are deterministic from the column index (0xFFFFFFFFu - i).
+    const bool regs = n <= TOPK_REG * 1024;
+    uint32_t sr[TOPK_REG];
+    if (regs) {
+#pragma unroll
+        for (int j = 0; j < TOPK_REG; ++j) {
+            const int i = tid + j * 1024;
+            sr[j] = i < n ? tf_ds_score_hi(row[i]) : 0u;
+        }
+    }
+    if (tid == 0) {
         prefix_s = 0;
         mask_s = 0;
         want_s = k;
+        done_s = 0;
         count_s = 0;
     }
-    __syncthreads();
     for (int d = 7; d >= 0; --d) {
-        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+        if (tid < 256) hist[tid] = 0;
         __syncthreads();
+        if (done_s) break;
         const uint64_t prefix = prefix_s, mask = mask_s;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const uint64_t u = tf_ds_score_key(row[i], i);
-            if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+        if (regs) {
+#pragma unroll
+            for (int j = 0; j < TOPK_REG; ++j) {
+                const int i = tid + j * 1024;
+                if (i < n) {
+                    const uint64_t u = ((uint64_t)sr[j] << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+                    if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+                }
+            }
+        } else {
+            for (int i = tid; i < n; i += 1024) {
+                const uint64_t u = tf_ds_score_key(row[i], i);
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+            }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int want = want_s;
-            int b = 255;
-            for (; b > 0; --b) {
-                if ((int)hist[b] >= want) break;
-                want -= (int)hist[b];
+        if (tid < 32) {
+            const int want = want_s;
+            int b, above;
+            topk_bin(hist, want, b, above);
+            if (tid == 0) {
+                const int rest = want - above;                   // keys wanted from bin b
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << (8 * d));
+                mask_s = mask | (0xffull << (8 * d));
+                done_s = (int)hist[b] == rest;                   // bin b holds exactly the keys still wanted
             }
-            want_s = want;
-            prefix_s = prefix | ((uint64_t)b << (8 * d));
-            mask_s = mask | (0xffull << (8 * d));
         }
         __syncthreads();
     }
-    const uint64_t kth = prefix_s;   // the keys are unique: exactly k at or above it
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (tf_ds_score_key(row[i], i) >= kth) {
-            const int at = atomicAdd(&count_s, 1);
-            if (at < k) cols[at] = i;
+    // The 64-bit keys are strictly unique, so whether we stopped early (hist[b] == rest) or finished digit 0
+    // (mask == ~0, hist[b] == 1), the keys with (u & mask) >= prefix are the exact k largest keys.
+    const uint64_t prefix = prefix_s, mask = mask_s;
+    if (regs) {
+#pragma unroll
+        for (int j = 0; j < TOPK_REG; ++j) {
+            const int i = tid + j * 1024;
+            if (i < n) {
+                const uint64_t u = ((uint64_t)sr[j] << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+                if ((u & mask) >= prefix) {
+                    const int at = atomicAdd(&count_s, 1);
+                    if (at < k) cols[at] = (uint32_t)i;
+                }
+            }
+        }
+    } else {
+        for (int i = tid; i < n; i += 1024) {
+            const uint64_t u = tf_ds_score_key(row[i], i);
+            if ((u & mask) >= prefix) {
+                const int at = atomicAdd(&count_s, 1);
+                if (at < k) cols[at] = (uint32_t)i;
+            }
         }
     }
     int p = 1;
     while (p < k) p <<= 1;
-    for (int i = k + threadIdx.x; i < p; i += blockDim.x) cols[i] = 0x7FFFFFFFFFFFFFFFll;
+    for (int i = k + tid; i < p; i += 1024) cols[i] = 0xFFFFFFFFu;
     for (int size = 2; size <= p; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
             __syncthreads();
-            for (int i = threadIdx.x; i < p; i += blockDim.x) {   // (p up to 2048: two elements a thread)
+            for (int i = tid; i < p; i += 1024) {   // (p up to 2048: two elements a thread)
                 const int j = i ^ stride;
                 if (j > i) {
                     const bool up = (i & size) == 0;
-                    const int64_t a = cols[i], b = cols[j];
+                    const uint32_t a = cols[i], b = cols[j];
                     if ((a > b) == up) {
                         cols[i] = b;
                         cols[j] = a;
@@ -236,7 +283,10 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_indices(const 
     __syncthreads();
     const int64_t v = vis[blockIdx.x];
     int64_t* o = out + (int64_t)blockIdx.x * k;
-    for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = cols[i] < v ? cols[i] : -1;
+    for (int i = tid; i < k; i += 1024) {
+        const int64_t c = (int64_t)cols[i];
+        o[i] = c < v ? c : -1;
+    }
 }
 
 // The indexer's selection when its top-k takes every key it scans (nb <= index_topk): kernels.topk_indices of all nb

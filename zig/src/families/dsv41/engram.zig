@@ -127,12 +127,35 @@ pub const Hasher = struct {
 /// One row's FP8 E4M3 values times their E8M0 scale (one a 32) rounded to bf16, as Engram._decode does on the GPU:
 /// the value exactly in fp32, times 2^(scale - 127), then round to nearest even.
 pub fn decodeRow(w: []const u8, s: []const u8, out: []u16) void {
-    // the same products: each byte's value from a table of e4m3, each 32's scale once
+    // the same products: each byte's value from a table of e4m3, each 32's scale once, 8-wide SIMD for full 32-byte blocks
+    const F8 = @Vector(8, f32);
+    const U8 = @Vector(8, u32);
+    const S8 = @Vector(8, u5);
+    const H8 = @Vector(8, u16);
+    const sh16: S8 = @splat(16);
+    const ones: U8 = @splat(1);
+    const bias: U8 = @splat(0x7fff);
+    const qnan: H8 = @splat(0x7fc0);
     var i: usize = 0;
-    while (i < w.len) : (i += 32) {
+    while (i + 32 <= w.len) : (i += 32) {
+        const pv: F8 = @splat(pow2(@as(i32, s[i / 32]) - 127));
+        inline for (0..4) |g| {
+            const base = i + g * 8;
+            const raw: F8 = .{
+                e4m3_table[w[base + 0]], e4m3_table[w[base + 1]], e4m3_table[w[base + 2]], e4m3_table[w[base + 3]],
+                e4m3_table[w[base + 4]], e4m3_table[w[base + 5]], e4m3_table[w[base + 6]], e4m3_table[w[base + 7]],
+            };
+            const prod = raw * pv;
+            const u: U8 = @bitCast(prod);
+            const round = bias + ((u >> sh16) & ones);
+            const rounded: H8 = @truncate((u +% round) >> sh16);
+            const res = @select(u16, prod != prod, qnan, rounded);
+            out[base..][0..8].* = @as([8]u16, res);
+        }
+    }
+    if (i < w.len) {
         const p = pow2(@as(i32, s[i / 32]) - 127);
-        const end = @min(w.len, i + 32);
-        for (w[i..end], out[i..end]) |b, *o| o.* = bf16(e4m3_table[b] * p);
+        for (w[i..], out[i..]) |b, *o| o.* = bf16(e4m3_table[b] * p);
     }
 }
 
