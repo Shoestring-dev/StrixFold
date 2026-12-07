@@ -203,6 +203,8 @@ pub const Drafter = struct {
     pm_: u64,
     pl_: u64,
     po_: u64,
+    wo_suh: [max_stages]u64, // fp16 [hl * hd]: each stage's wo_a suh concatenated (sparse_attn's merge_rot2)
+    xhwo: u64, // fp16 [R, wo_k]: wo_a's rotated input rows written by _sparse_attn_merge_rot2
     u: u64,
     xb: u64, // fp16 [R, wo_b.k]: wo_b's rotated input rows (wo_a's epilogue writes them)
     pa: u64,
@@ -327,6 +329,25 @@ pub const Drafter = struct {
         dr.pm_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         dr.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
+        var wo_k: usize = 0;
+        for (ds.blocks) |lay| {
+            var k: usize = 0;
+            for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
+            wo_k = @max(wo_k, k);
+        }
+        dr.xhwo = try a.take(R * wo_k * 2);
+        dr.wo_suh = @splat(0);
+        for (ds.blocks, 0..) |lay, j| {
+            var k: usize = 0;
+            for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
+            const dst = try a.take(k * 2);
+            var off: usize = 0;
+            for (lay.wo_a[0..lay.groups]) |wo| {
+                try gpu.copyD2DAsync(e.d, e.s.handle, dst + off * 2, wo.suh, wo.k * 2);
+                off += wo.k;
+            }
+            dr.wo_suh[j] = dst;
+        }
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
         dr.xb = try a.take(R * b0.wo_b.k * 2);
         dr.pa = try a.take(R * d * 4);
@@ -697,7 +718,14 @@ pub const Drafter = struct {
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
         try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
-        // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream
+        // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream;
+        // for split attention (R <= decode_rows), fold inverse RoPE + wo_a input rotation into _sparse_attn_merge_rot2
+        const gw = hl * hd / lay.groups;
+        var can_rot = R <= tri.decode_rows and hl == tri_aux.attn_heads and hd == tri_aux.attn_hd and rd == 64 and lay.groups > 0 and (gw / hd) == 8 and (pos & 15) == 0;
+        if (can_rot) for (lay.wo_a[0..lay.groups]) |wo| if (wo.k != gw) {
+            can_rot = false;
+            break;
+        };
         try tri_attn.sparseAttn(t, .{
             .q = dr.q,
             .out = dr.o,
@@ -718,22 +746,31 @@ pub const Drafter = struct {
             .wbase = dr.row(3),
             .cbase = dr.row(4),
             .ring_rows = pool.ring,
+            .rot = if (can_rot) .{ .cos = rope.cos, .sin = rope.sin, .rd = rd, .suh = dr.wo_suh[j], .xh = dr.xhwo, .gh = gw / hd, .pos = pos } else null,
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
         });
-        try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
-        // wo_ab: wo_a's inputs rotated from o's column blocks, its epilogue writing wo_b's rotated rows; wo_b (fp32)
+        // wo_ab: wo_a's inputs rotated from o's column blocks (or already in dr.xhwo), its epilogue writing wo_b's rotated rows; wo_b (fp32)
         var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
         const uw = lay.groups * lay.wo_a[0].n;
-        const gw = hl * hd / lay.groups;
         var col: usize = 0;
         var off: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
-            col += wo.n;
-            off += R * wo.k;
+        if (can_rot) {
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhwo + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
+                col += wo.n;
+                off += R * wo.k;
+            }
+            try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+        } else {
+            try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
+                col += wo.n;
+                off += R * wo.k;
+            }
+            try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
+            try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
         }
-        try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
         var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
         try prompt.groupedRotated(e, ch, R, &cb);

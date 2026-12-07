@@ -25,24 +25,74 @@
 typedef __hip_bfloat16 tf_ds_bf16;
 
 // `.float()` of bf16 values (exact): the high half of the float's bits, as __bfloat162float on CUDA (a NaN's payload
-// is kept bit for bit).
+// is kept bit for bit). Vectorized 4-wide (uint2 -> float4) when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_bf16_to_f32(const uint16_t* input, float* output, uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 7) == 0) && (((uintptr_t)output & 15) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const uint2* in4 = reinterpret_cast<const uint2*>(input);
+        float4* out4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const uint2 u = in4[i];
+            out4[i] = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                                  __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    }
 }
 
 // `.float()` of fp16 values (exact): the MoE gate's weights before torch's fp32 GEMM (model.py moe, prompt rows).
+// Vectorized 4-wide (uint2 -> float4) when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_f16_to_f32(const __half* input, float* output, uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __half2float(input[i]);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 7) == 0) && (((uintptr_t)output & 15) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const uint2* in4 = reinterpret_cast<const uint2*>(input);
+        float4* out4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const uint2 u = in4[i];
+            const __half* h = reinterpret_cast<const __half*>(&u);
+            out4[i] = make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __half2float(input[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __half2float(input[i]);
+    }
 }
 
 // Comm.sum of two ranks' fp32 partials, then `.to(bf16)`: acc = g0 + g1 (one fp32 add, rank order), rounded to nearest
-// even into bf16 (model.py engram_apply: comm.sum(mm(engram_wkv, e, F32)).to(BF16)).
+// even into bf16 (model.py engram_apply: comm.sum(mm(engram_wkv, e, F32)).to(BF16)). Vectorized 4-wide when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add2_bf16(const float* g0, const float* g1, tf_ds_bf16* output,
                                                                        uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __float2bfloat16(g0[i] + g1[i]);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if (((((uintptr_t)g0 | (uintptr_t)g1) & 15) == 0) && (((uintptr_t)output & 7) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(g0);
+        const float4* b4 = reinterpret_cast<const float4*>(g1);
+        uint2* o4 = reinterpret_cast<uint2*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 a = a4[i], b = b4[i];
+            const uint32_t h0 = __bfloat16_as_ushort(__float2bfloat16(a.x + b.x));
+            const uint32_t h1 = __bfloat16_as_ushort(__float2bfloat16(a.y + b.y));
+            const uint32_t h2 = __bfloat16_as_ushort(__float2bfloat16(a.z + b.z));
+            const uint32_t h3 = __bfloat16_as_ushort(__float2bfloat16(a.w + b.w));
+            o4[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __float2bfloat16(g0[i] + g1[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __float2bfloat16(g0[i] + g1[i]);
+    }
 }
 
 // t[idx] = rows of whole rows (index_put_ with distinct indices: the window ring's and the positional store's slots):
