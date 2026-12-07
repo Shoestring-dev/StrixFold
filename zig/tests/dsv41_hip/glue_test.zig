@@ -512,8 +512,11 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     const tri_aux = dsv41.tri_aux;
     const ax = try hip_load.aux(e.kit, tri_aux.Which.triton);
     const f = ax.markov_race orelse return r.expect(false, "the kit has no aux.markov_race", .{});
+    const fpart = ax.markov_race_part orelse return r.expect(false, "the kit has no aux.markov_race_part", .{});
+    const ffin = ax.markov_race_finish orelse return r.expect(false, "the kit has no aux.markov_race_finish", .{});
     const t: dsv41.tri.Tri = .{ .stream = e.s };
     const nc = 64640; // a TP2 rank's vocabulary columns
+    const n_part = (nc + 1023) / 1024;
     const rows = 6;
     const block = 5;
     const ts = block + 1;
@@ -569,19 +572,42 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     defer dkeys.free();
     var dsend = try gpu.DeviceBuffer.alloc(e.d, rows * 4 * 4);
     defer dsend.free();
+    var dpv = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpv.free();
+    var dpi = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpi.free();
+    var dsend2 = try gpu.DeviceBuffer.alloc(e.d, rows * 4 * 4);
+    defer dsend2.free();
     var cases: usize = 0;
     var near: usize = 0;
     var nans: usize = 0;
     for ([_]u32{ 0, nc }) |id0| for (0..block) |i| {
         const sentinel: [rows * 4]f32 = @splat(-7.5);
         try dsend.upload(0, std.mem.sliceAsBytes(sentinel[0..]));
+        try dsend2.upload(0, std.mem.sliceAsBytes(sentinel[0..]));
         const a: tri_aux.MarkovRaceArgs = .{
             .lg = dlg.ptr + 4 * i * nc, .tok = dtok.ptr + 8 * i, .slot = dslot.ptr, .cache = dcache.ptr, .stage = dstage.ptr, .keys = dkeys.ptr, .send = dsend.ptr,
             .l_row = block * nc, .t_stride = ts, .c_row = nc, .s_row = nc, .n_rows = rows, .n_cols = nc, .id0 = @intCast(id0), .step = @intCast(i),
         };
         try tri_markov.race(t, f, a);
+        try tri_markov.racePart(t, fpart, .{
+            .lg = a.lg, .tok = a.tok, .slot = a.slot, .cache = a.cache, .stage = a.stage, .keys = a.keys, .pv = dpv.ptr, .pi = dpi.ptr,
+            .l_row = a.l_row, .t_stride = a.t_stride, .c_row = a.c_row, .s_row = a.s_row, .n_rows = a.n_rows, .n_cols = a.n_cols, .id0 = a.id0, .step = a.step, .n_part = n_part,
+        });
+        try tri_markov.raceFinish(t, ffin, .{ .pv = dpv.ptr, .pi = dpi.ptr, .send = dsend2.ptr, .n_rows = a.n_rows, .n_part = n_part, .id0 = a.id0 });
         var got: [rows * 4]f32 = undefined;
+        var got2: [rows * 4]f32 = undefined;
         try download(e, dsend, 0, got[0..]);
+        try download(e, dsend2, 0, got2[0..]);
+        for (0..rows) |row| {
+            const g1 = got[row * 4 ..][0..4];
+            const g2 = got2[row * 4 ..][0..4];
+            if (std.math.isNan(g1[0])) {
+                try r.expect(std.math.isNan(g2[0]) and g1[1] == g2[1] and g2[2] == 0 and g2[3] == 0, "multi-CTA NaN mismatch id0 {d} step {d} row {d}", .{ id0, i, row });
+            } else {
+                try r.expect(std.mem.eql(u8, std.mem.sliceAsBytes(g1), std.mem.sliceAsBytes(g2)), "multi-CTA mismatch id0 {d} step {d} row {d}: ({d},{d}) vs ({d},{d})", .{ id0, i, row, g1[0], g1[1], g2[0], g2[1] });
+            }
+        }
         for (0..rows) |row| {
             const sl = slot[@intCast(tok[row * ts + i])];
             const bias = if (sl >= 0) cache[@as(usize, @intCast(sl)) * nc ..][0..nc] else stage[row * nc ..][0..nc];
@@ -631,7 +657,24 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     for (0..200) |_| try tri_markov.race(t, f, a4);
     try e.s.synchronize();
     const us = @as(f64, @floatFromInt(nowNs() - t0)) / 200.0 / 1000.0;
-    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; {d:.1} us a four-row launch", .{ cases, nc, block - 1, near, nans, us });
+    const ap: tri_aux.MarkovRacePartArgs = .{
+        .lg = dlg.ptr, .tok = dtok.ptr, .slot = dslot.ptr, .cache = dcache.ptr, .stage = dstage.ptr, .keys = dkeys.ptr, .pv = dpv.ptr, .pi = dpi.ptr,
+        .l_row = block * nc, .t_stride = ts, .c_row = nc, .s_row = nc, .n_rows = 4, .n_cols = nc, .id0 = 0, .step = 0, .n_part = n_part,
+    };
+    const af: tri_aux.MarkovRaceFinishArgs = .{ .pv = dpv.ptr, .pi = dpi.ptr, .send = dsend2.ptr, .n_rows = 4, .n_part = n_part, .id0 = 0 };
+    for (0..20) |_| {
+        try tri_markov.racePart(t, fpart, ap);
+        try tri_markov.raceFinish(t, ffin, af);
+    }
+    try e.s.synchronize();
+    const t1 = nowNs();
+    for (0..200) |_| {
+        try tri_markov.racePart(t, fpart, ap);
+        try tri_markov.raceFinish(t, ffin, af);
+    }
+    try e.s.synchronize();
+    const us_part = @as(f64, @floatFromInt(nowNs() - t1)) / 200.0 / 1000.0;
+    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; multi-CTA part+finish bit-identical ({d:.1} us vs {d:.1} us single-CTA, 4 rows)", .{ cases, nc, block - 1, near, nans, us_part, us });
     try r.expect(nans == 4, "{d} rows with NaNs, 4 placed", .{nans});
 }
 

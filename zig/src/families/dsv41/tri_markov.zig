@@ -42,12 +42,22 @@ pub const Gather = struct {
     run: *const fn (ctx: *anyopaque, send: u64, rows: usize, step: usize) anyerror!u64,
 };
 
-/// A sampled pass's draws (HIP): aux.markov_race and the rows' keys (tri_aux.MarkovKey [rows], on the device).
-pub const Race = struct { f: gpu.Function, keys: u64 };
+/// A sampled pass's draws (HIP): aux.markov_race (or multi-CTA part/finish when present) and the rows' keys.
+pub const Race = struct { f: gpu.Function, keys: u64, part: ?gpu.Function = null, finish: ?gpu.Function = null };
 
 /// aux.markov_race's launch: a row a workgroup.
 pub fn race(t: Tri, f: gpu.Function, a: tri_aux.MarkovRaceArgs) !void {
     return t.runHipBlock("aux.markov_race", f, .{ @intCast(a.n_rows), 1, 1 }, tri_aux.markov_race_block, a);
+}
+
+/// Multi-CTA Markov pass 1 (aux.markov_race_part): 1024 vocab cols per workgroup across all CUs.
+pub fn racePart(t: Tri, f: gpu.Function, a: tri_aux.MarkovRacePartArgs) !void {
+    return t.runHipParams("aux.markov_race_part", f, .{ @intCast(a.n_part), @intCast(a.n_rows), 1 }, tri_aux.markov_race_part_block, a);
+}
+
+/// Multi-CTA Markov pass 2 (aux.markov_race_finish): reduce n_part tile bests per row into send.
+pub fn raceFinish(t: Tri, f: gpu.Function, a: tri_aux.MarkovRaceFinishArgs) !void {
+    return t.runHipParams("aux.markov_race_finish", f, .{ @intCast(a.n_rows), 1, 1 }, tri_aux.markov_race_finish_block, a);
 }
 
 extern "c" fn logf(x: f32) f32;
@@ -160,6 +170,16 @@ pub const Markov = struct {
         const l_seg = if (m.lg_w != 0) nc else n * block * nc; // a segment's offset in them
         const tok = out + 8 * i;
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
+        if (t.aux) |ax| if (ax.markov_greedy_hip and ax.markov_race_part != null and ax.markov_race_finish != null and m.races()) {
+            try racePart(t, ax.markov_race_part.?, .{
+                .lg = lg + 4 * i * nc, .tok = tok, .slot = m.slot, .cache = m.cache, .stage = sc.stage,
+                .keys = 0, .pv = sc.pv, .pi = sc.pi, .l_row = @intCast(block * nc), .t_stride = @intCast(ts),
+                .c_row = @intCast(m.cols), .s_row = @intCast(m.cols), .n_rows = @intCast(n), .n_cols = @intCast(nc),
+                .id0 = @intCast(m.seg0 * nc), .step = @intCast(i), .n_part = @intCast(m.n_part),
+            });
+            try raceFinish(t, ax.markov_race_finish.?, .{ .pv = sc.pv, .pi = sc.pi, .send = sc.send, .n_rows = @intCast(n), .n_part = @intCast(m.n_part), .id0 = @intCast(m.seg0 * nc) });
+            return sc.send;
+        };
         try t.run("_score", .{ u(m.s_tiles), u(m.segs), 1 }, &.{
             p("LG", "*fp32", lg + 4 * i * lw), int("l_seg", l_seg),       int("l_row", block * lw),     p("TOK", "*i64", tok),
             int("t_stride", ts),               p("SLOT", "*i32", m.slot), p("CACHE", "*fp16", m.cache), int("c_row", m.cols),
@@ -185,6 +205,16 @@ pub const Markov = struct {
         const nc = m.n_cols;
         const tok = out + 8 * i;
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
+        if (rc.part != null and rc.finish != null) {
+            try racePart(t, rc.part.?, .{
+                .lg = lg + 4 * i * nc, .tok = tok, .slot = m.slot, .cache = m.cache, .stage = sc.stage,
+                .keys = rc.keys, .pv = sc.pv, .pi = sc.pi, .l_row = @intCast(block * nc), .t_stride = @intCast(ts),
+                .c_row = @intCast(m.cols), .s_row = @intCast(m.cols), .n_rows = @intCast(n), .n_cols = @intCast(nc),
+                .id0 = @intCast(m.seg0 * nc), .step = @intCast(i), .n_part = @intCast(m.n_part),
+            });
+            try raceFinish(t, rc.finish.?, .{ .pv = sc.pv, .pi = sc.pi, .send = sc.send, .n_rows = @intCast(n), .n_part = @intCast(m.n_part), .id0 = @intCast(m.seg0 * nc) });
+            return sc.send;
+        }
         try race(t, rc.f, .{
             .lg = lg + 4 * i * nc,          .tok = tok,                  .slot = m.slot,              .cache = m.cache,
             .stage = sc.stage,              .keys = rc.keys,             .send = sc.send,             .l_row = @intCast(block * nc),
@@ -405,6 +435,42 @@ test "a sampled pass's steps: each step's bias, the race at its position, then t
     // a single rank (no gather to hand the bests to) keeps the Triton steps
     const one = try Markov.init(cfg, .{ .rank = 0, .world = 1 }, elsewhere, elsewhere, elsewhere);
     try std.testing.expect(!one.races());
+}
+
+test "multi-CTA aux.markov_race_part + finish run for sampled and greedy HIP steps" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const cfg = try modelConfig();
+    var m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, elsewhere, elsewhere, 0x7a00_0000_0000);
+    m.cache = 0x7a00_0000_1000;
+    const Ranks = struct {
+        fn run(_: *anyopaque, send: u64, _: usize, _: usize) anyerror!u64 {
+            return send + 0x1000;
+        }
+    };
+    var ranks: Ranks = .{};
+    const out: u64 = 0x7b00_0000_0000;
+    const lg: u64 = 0x7900_0000_0000;
+    const keys: u64 = 0x7800_0000_0000;
+    const sc: Scratch = .{ .pv = 0x7c00_0000_0000, .pi = 0x7c00_0000_0100, .send = 0x7c00_0000_0200, .stage = 0x7c00_0000_0300 };
+    const f: gpu.Function = undefined;
+    try m.steps(.{ .log = &log }, lg, out, 4, 2, cfg.dspark_block, 1, sc, .{ .ctx = &ranks, .run = Ranks.run }, .{ .f = f, .keys = keys, .part = f, .finish = f });
+    try std.testing.expectEqual(@as(usize, 4), log.items.items.len);
+    try std.testing.expectEqualStrings("_bias", log.items.items[0].name);
+    try std.testing.expectEqualStrings("aux.markov_race_part", log.items.items[1].name);
+    try std.testing.expectEqual([3]u32{ @intCast(m.n_part), 2, 1 }, log.items.items[1].grid);
+    try std.testing.expectEqual(@as(u32, tri_aux.markov_race_part_block), log.items.items[1].block);
+    try std.testing.expectEqualStrings("aux.markov_race_finish", log.items.items[2].name);
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, log.items.items[2].grid);
+    try std.testing.expectEqual(@as(u32, tri_aux.markov_race_finish_block), log.items.items[2].block);
+    try std.testing.expectEqualStrings("_pick", log.items.items[3].name);
+    // greedy with markov_greedy_hip uses keys = 0
+    const ax: tri_aux.Aux = .{ .markov_race_part = f, .markov_race_finish = f, .markov_greedy_hip = true };
+    log.items.clearRetainingCapacity();
+    try m.steps(.{ .log = &log, .aux = &ax }, lg, out, 4, 1, cfg.dspark_block, 1, sc, .{ .ctx = &ranks, .run = Ranks.run }, null);
+    try std.testing.expectEqual(@as(usize, 4), log.items.items.len);
+    try std.testing.expectEqualStrings("aux.markov_race_part", log.items.items[1].name);
+    try std.testing.expectEqual(@as(u64, 0), log.hipArgs(tri_aux.MarkovRacePartArgs, 1).keys);
 }
 
 test "raceGumbel is the sampler's draw of the same key bits" {

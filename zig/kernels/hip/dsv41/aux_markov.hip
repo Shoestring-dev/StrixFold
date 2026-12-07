@@ -117,3 +117,146 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_aux_markov_race(tf_ds_a
         send[3] = 0.0f;
     }
 }
+
+// Multi-CTA Markov race pass 1 (64 WGs/row at 64,640 cols): 1024 columns per WG (256 threads x 4 cols),
+// vectorized float4/uint2 loads; keys == nullptr runs pure greedy (_score bit-exact).
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_race_part(
+    const float* lg, const int64_t* tok, const int32_t* slot, const uint16_t* cache, const uint16_t* stage,
+    const tf_ds_markov_key* keys, float* pv, int32_t* pi,
+    int64_t l_row, int64_t t_stride, int64_t c_row, int64_t s_row,
+    int32_t n_rows, int32_t n_cols, int32_t id0, int32_t step, int32_t n_part) {
+    const int tile = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= n_rows || tile >= n_part) return;
+    const float ninf = -__int_as_float(0x7f800000);
+    const int64_t t_id = tok[(int64_t)r * t_stride];
+    const int32_t sl = slot[t_id];
+    const uint16_t* bias = sl >= 0 ? cache + (int64_t)sl * c_row : stage + (int64_t)r * s_row;
+    const float* lgr = lg + (int64_t)r * l_row;
+    float inv_t = 0.0f;
+    uint64_t h = 0;
+    if (keys != nullptr) {
+        const tf_ds_markov_key k = keys[r];
+        inv_t = k.inv_t;
+        if (inv_t > 0.0f) {
+            h = mix64(mix64(k.seed + 0x9E3779B97F4A7C15ull) ^ ((k.position + (uint64_t)step) * 0xD1B54A32D192ED03ull));
+        }
+    }
+    const bool sampled = inv_t > 0.0f;
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    const int c0 = tile * 1024 + (int)threadIdx.x * 4;
+    if (c0 + 3 < n_cols && (((uintptr_t)(lgr + c0) & 15) == 0) && (((uintptr_t)(bias + c0) & 7) == 0)) {
+        const float4 lv = *reinterpret_cast<const float4*>(lgr + c0);
+        const uint2 bv2 = *reinterpret_cast<const uint2*>(bias + c0);
+        const float ls[4] = {lv.x, lv.y, lv.z, lv.w};
+        const uint16_t bs[4] = {
+            (uint16_t)(bv2.x & 0xffffu), (uint16_t)(bv2.x >> 16),
+            (uint16_t)(bv2.y & 0xffffu), (uint16_t)(bv2.y >> 16),
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int id = id0 + c0 + j;
+            const float score = ls[j] + __half2float(__ushort_as_half(bs[j]));
+            const float v = sampled ? score * inv_t + gumbel(mix64(h ^ (uint64_t)id)) : score;
+            if (better(v, id, bv, bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = c0 + j;
+            if (c >= n_cols) break;
+            const int id = id0 + c;
+            const float score = lgr[c] + __half2float(__ushort_as_half(bias[c]));
+            const float v = sampled ? score * inv_t + gumbel(mix64(h ^ (uint64_t)id)) : score;
+            if (better(v, id, bv, bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8 ? sv[lane] : ninf;
+        bi = lane < 8 ? si[lane] : 0x7fffffff;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down(bv, off, 32);
+            const int oi = __shfl_down(bi, off, 32);
+            if (better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            pv[(int64_t)r * n_part + tile] = bv;
+            pi[(int64_t)r * n_part + tile] = bi;
+        }
+    }
+}
+
+// Multi-CTA Markov race pass 2: reduce n_part tile bests per row into send[r] = (bv, bi, 0, 0).
+extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_markov_race_finish(
+    const float* pv, const int32_t* pi, float* send, int32_t n_rows, int32_t n_part, int32_t id0) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const float ninf = -__int_as_float(0x7f800000);
+    const float* pvr = pv + (int64_t)r * n_part;
+    const int32_t* pir = pi + (int64_t)r * n_part;
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int t = threadIdx.x; t < n_part; t += 64) {
+        const float v = pvr[t];
+        const int i = pir[t];
+        if (better(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[2];
+    __shared__ int si[2];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        if (better(sv[1], si[1], bv, bi)) {
+            bv = sv[1];
+            bi = si[1];
+        }
+        float* out = send + 4 * (int64_t)r;
+        out[0] = bv;
+        out[1] = (float)(bi == 0x7fffffff ? id0 : bi);
+        out[2] = 0.0f;
+        out[3] = 0.0f;
+    }
+}
