@@ -22,6 +22,8 @@ namespace wcore {
 typedef __attribute__((__vector_size__(16 * sizeof(__fp16)))) __fp16 f16x16;
 typedef __attribute__((__vector_size__(8 * sizeof(float)))) float f32x8;
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+typedef float f32x4 __attribute__((ext_vector_type(4)));
 
 constexpr float HAD_SCALE = 0.088388347648f;
 
@@ -123,9 +125,10 @@ __device__ __forceinline__ void lds_barrier()
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
-// NM (template): rows per job, 64 or 128 (the launcher picks 128 when experts average >= 48 rows)
+// NM (template): rows per job, 64 or 128 (the launcher picks 128 when experts average >= 48 rows).
+// PF_KC=2 keeps gu64 LDS at ~28.3 KiB (<= 32 KiB) so 2 WGs/CU (8 waves/SIMD) coexist on gfx1151 instead of 1 WG/CU.
 #ifndef PF_KC
-#define PF_KC 4
+#define PF_KC 2
 #endif
 // k-tiles per staged A chunk (2 or 4; 128-row jobs use 2 to stay inside 64 KB of LDS) and halves
 // per staged A row (8 halves of bank padding)
@@ -673,16 +676,29 @@ template <int K, int NM>
 __device__ void gu_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
+    constexpr bool USE_RAWREG = PF_RAWREG && K <= 5 && NM == 64 && !PF_GA_GU;
     constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * aw_of<NM>() * 2, CZ_B = 2 * 16 * CZW * 4;
     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
-    __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
+    __shared__ __attribute__((aligned(16))) uint32_t sts[USE_RAWREG ? 1 : 8][USE_RAWREG ? 1 : Raw2<K>::ST_W];
     __shared__ int s_asg[NMAX];
     float (*cz)[16][CZW] = reinterpret_cast<float (*)[16][CZW]>(smem);   // [proj][row][col]
 
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
     const int strips = (int) (a.I / 128);
-    const int job = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
+    const int ljob = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
+    int job = ljob;
+    if constexpr (K >= 2 && K <= 6)
+    {
+        if (a.E <= 512 && a.maxjobs <= 1000 && a.k2g && a.k2d && gp<const int>(a.meta)[2049] == 1)
+        {
+            const AS1 uint16_t* k2_hdr = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 2038);
+            const int base = (int) k2_hdr[2 * (K - 2)];
+            const int cnt = (int) k2_hdr[2 * (K - 2) + 1];
+            if (ljob >= cnt) return;
+            job = base + ljob;
+        }
+    }
     const Job jb = load_job(a, job);
     if (jb.n == 0) return;
     if (a.k2g && gp<const int>(a.k2g)[jb.e] != 2 * K) return;   // another launch's bits
@@ -700,7 +716,7 @@ __device__ void gu_body(const MoeView& a)
     for (int t = 0; t < 2; ++t)
         #pragma unroll
         for (int rb = 0; rb < RBM; ++rb) acc[t][rb] = (f32x8) {0, 0, 0, 0, 0, 0, 0, 0};
-    if constexpr (PF_RAWREG && K <= 5 && NM == 64 && !PF_GA_GU)
+    if constexpr (USE_RAWREG)
     {
         switch (RB)
         {
@@ -720,6 +736,9 @@ __device__ void gu_body(const MoeView& a)
     const AS1 _Float16* gsv = gp<const _Float16>(ep.gv) + strip * 128;
     const AS1 _Float16* usv = gp<const _Float16>(ep.uv) + strip * 128;
     const AS1 _Float16* dsu = gp<const _Float16>(ep.ds) + strip * 128;
+    const h4 gsv4 = *reinterpret_cast<const AS1 h4*>(gsv + lane * 4);
+    const h4 usv4 = *reinterpret_cast<const AS1 h4*>(usv + lane * 4);
+    const h4 dsu4 = *reinterpret_cast<const AS1 h4*>(dsu + lane * 4);
     const float L = a.limit;
     #pragma unroll
     for (int rb = 0; rb < RBM; ++rb)
@@ -744,16 +763,17 @@ __device__ void gu_body(const MoeView& a)
             #pragma unroll
             for (int q = 0; q < 4; ++q)
             {
-                float gg = gv[q] * (HAD_SCALE * (float) gsv[lane * 4 + q]);
-                float uu = uv[q] * (HAD_SCALE * (float) usv[lane * 4 + q]);
+                float gg = gv[q] * (HAD_SCALE * (float) gsv4[q]);
+                float uu = uv[q] * (HAD_SCALE * (float) usv4[q]);
                 uu = fminf(fmaxf(uu, -L), L);
                 gg = fminf(gg, L);
-                v[q] = (gg / (1.0f + expf(-gg))) * uu * w * (float) dsu[lane * 4 + q];
+                v[q] = (gg / (1.0f + expf(-gg))) * uu * w * (float) dsu4[q];
             }
             fwht128(v, lane);
             AS1 _Float16* out = gp<_Float16>(a.act) + (size_t) (jb.first + row) * a.I + strip * 128 + lane * 4;
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) out[q] = sat_f16(v[q] * HAD_SCALE);
+            *reinterpret_cast<AS1 h4*>(out) = (h4) {
+                sat_f16(v[0] * HAD_SCALE), sat_f16(v[1] * HAD_SCALE), sat_f16(v[2] * HAD_SCALE), sat_f16(v[3] * HAD_SCALE)
+            };
         }
         lds_barrier();
     }
@@ -776,7 +796,20 @@ __device__ void down_body(const MoeView& a)
 
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
     const int pairs = (int) (a.H / 256);
-    const int job = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
+    const int ljob = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
+    int job = ljob;
+    if constexpr (K >= 2 && K <= 6)
+    {
+        if (a.E <= 512 && a.maxjobs <= 1000 && a.k2g && a.k2d && gp<const int>(a.meta)[2049] == 1)
+        {
+            const AS1 uint16_t* k2_hdr = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 2038);
+            const int base = (int) k2_hdr[10 + 2 * (K - 2)];
+            const int cnt = (int) k2_hdr[10 + 2 * (K - 2) + 1];
+            if (ljob >= cnt) return;
+            const AS1 uint16_t* dn_map = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 1538);
+            job = (int) dn_map[base + ljob];
+        }
+    }
     const Job jb = load_job(a, job);
     if (jb.n == 0) return;
     if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
@@ -809,6 +842,8 @@ __device__ void down_body(const MoeView& a)
     if constexpr (GA) lds_barrier();
 
     const AS1 _Float16* dsv = gp<const _Float16>(ep.dv) + sp * 256;
+    const h4 dsv0 = *reinterpret_cast<const AS1 h4*>(dsv + lane * 4);
+    const h4 dsv1 = *reinterpret_cast<const AS1 h4*>(dsv + 128 + lane * 4);
     #pragma unroll
     for (int rb = 0; rb < RBM; ++rb)
     {
@@ -828,9 +863,14 @@ __device__ void down_body(const MoeView& a)
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) v[q] = cz[i][s2][lane * 4 + q];
                 fwht128(v, lane);
+                const h4 dsv4 = s2 ? dsv1 : dsv0;
                 AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) out[q] = v[q] * (HAD_SCALE * (float) dsv[s2 * 128 + lane * 4 + q]);
+                *reinterpret_cast<AS1 f32x4*>(out) = (f32x4) {
+                    v[0] * (HAD_SCALE * (float) dsv4[0]),
+                    v[1] * (HAD_SCALE * (float) dsv4[1]),
+                    v[2] * (HAD_SCALE * (float) dsv4[2]),
+                    v[3] * (HAD_SCALE * (float) dsv4[3]),
+                };
             }
         }
         lds_barrier();
@@ -839,7 +879,9 @@ __device__ void down_body(const MoeView& a)
 
 // Routing: per-expert counts and offsets (one block), then one wave per expert collects its
 // assignments in order (ballot prefix) and emits ceil(n / nmax) jobs of near-equal size.
-// meta: off[E + 1] at 0, job offsets at 1025.
+// meta: off[E + 1] at 0, job offsets at 1025. When E <= 512 and maxjobs <= 1000 (engine mode with k2g/k2d in {4..12}),
+// jobs are bucketed contiguously by gate_k2, meta[1538..2037] holds a uint16 down-job index map grouped by down_k2,
+// meta[2038..2047] holds uint16 (base, count) pairs per K2 bucket for gu and down, and meta[2049] = 1.
 __device__ void count_body(const MoeView& a, int nmax)
 {
     __shared__ int cnt[1024];
@@ -853,9 +895,66 @@ __device__ void count_body(const MoeView& a, int nmax)
     AS1 int* meta = gp<int>(a.meta);
     if (tid == 0)
     {
-        int o = 0, j = 0;
-        for (int e = 0; e < E; ++e) { meta[e] = o; meta[1025 + e] = j; o += cnt[e]; j += (cnt[e] + nmax - 1) / nmax; }
-        meta[E] = o; meta[1025 + E] = j;
+        int o = 0;
+        for (int e = 0; e < E; ++e) { meta[e] = o; o += cnt[e]; }
+        meta[E] = o;
+        bool compact = (E <= 512 && a.maxjobs <= 1000 && a.k2g != 0 && a.k2d != 0);
+        if (compact)
+        {
+            const AS1 int* k2g = gp<const int>(a.k2g);
+            const AS1 int* k2d = gp<const int>(a.k2d);
+            int gu_cnt[5] = {0, 0, 0, 0, 0};
+            int dn_cnt[5] = {0, 0, 0, 0, 0};
+            for (int e = 0; e < E; ++e)
+            {
+                const int nj = (cnt[e] + nmax - 1) / nmax;
+                if (nj == 0) continue;
+                const int kg = k2g[e], kd = k2d[e];
+                if ((kg & 1) || kg < 4 || kg > 12 || (kd & 1) || kd < 4 || kd > 12) { compact = false; break; }
+                gu_cnt[(kg >> 1) - 2] += nj;
+                dn_cnt[(kd >> 1) - 2] += nj;
+            }
+            if (compact)
+            {
+                int gu_cur[5], dn_cur[5];
+                int gpos = 0, dpos = 0;
+                AS1 uint16_t* k2_hdr = reinterpret_cast<AS1 uint16_t*>(meta + 2038);
+                for (int b = 0; b < 5; ++b)
+                {
+                    gu_cur[b] = gpos;
+                    k2_hdr[2 * b] = (uint16_t) gpos;
+                    k2_hdr[2 * b + 1] = (uint16_t) gu_cnt[b];
+                    gpos += gu_cnt[b];
+                    dn_cur[b] = dpos;
+                    k2_hdr[10 + 2 * b] = (uint16_t) dpos;
+                    k2_hdr[10 + 2 * b + 1] = (uint16_t) dn_cnt[b];
+                    dpos += dn_cnt[b];
+                }
+                AS1 uint16_t* dn_map = reinterpret_cast<AS1 uint16_t*>(meta + 1538);
+                for (int e = 0; e < E; ++e)
+                {
+                    const int nj = (cnt[e] + nmax - 1) / nmax;
+                    if (nj == 0) { meta[1025 + e] = 0; continue; }
+                    const int bg = (k2g[e] >> 1) - 2;
+                    const int bd = (k2d[e] >> 1) - 2;
+                    const int j0 = gu_cur[bg];
+                    meta[1025 + e] = j0;
+                    gu_cur[bg] += nj;
+                    const int dp = dn_cur[bd];
+                    for (int k = 0; k < nj; ++k) dn_map[dp + k] = (uint16_t) (j0 + k);
+                    dn_cur[bd] = dp + nj;
+                }
+                meta[1025 + E] = gpos;
+                meta[2049] = 1;
+            }
+        }
+        if (!compact)
+        {
+            int j = 0;
+            for (int e = 0; e < E; ++e) { meta[1025 + e] = j; j += (cnt[e] + nmax - 1) / nmax; }
+            meta[1025 + E] = j;
+            if (E <= 512) meta[2049] = 0;
+        }
     }
     __syncthreads();
     AS1 int* jobs = gp<int>(a.jobs);
@@ -864,25 +963,51 @@ __device__ void count_body(const MoeView& a, int nmax)
 
 __device__ void place_body(const MoeView& a, int nmax)
 {
-    const int lane = threadIdx.x & 31;
-    const int e = blockIdx.x * 8 + (threadIdx.x >> 5);
+    __shared__ __attribute__((aligned(16))) int s_sel[1024];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int e = blockIdx.x * 8 + (tid >> 5);
     const int E = (int) a.E;
-    if (e >= E) return;
     const AS1 int* meta = gp<const int>(a.meta);
-    const int o0 = meta[e], o1 = meta[e + 1];
-    if (o0 == o1) return;
+    const int o0 = e < E ? meta[e] : 0;
+    const int o1 = e < E ? meta[e + 1] : 0;
+    const bool active = (e < E) && (o0 < o1);
     const int nas = (int) (a.rows * a.topk);
     const AS1 int* sel = gp<const int>(a.sel);
     AS1 int* order = gp<int>(a.order);
     int pos = o0;
-    for (int base = 0; base < nas && pos < o1; base += 32)
+    for (int chunk = 0; chunk < nas; chunk += 1024)
     {
-        const int i = base + lane;
-        const bool hit = i < nas && sel[i] == e;
-        const unsigned long long msk = __ballot(hit);
-        if (hit) order[pos + __popcll(msk & ((1ull << lane) - 1))] = i;
-        pos += __popcll(msk);
+        const int rem = nas - chunk;
+        if (rem >= 1024)
+        {
+            reinterpret_cast<int4*>(s_sel)[tid] = *reinterpret_cast<const AS1 int4*>(sel + chunk + tid * 4);
+        }
+        else
+        {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                const int off = tid + k * 256;
+                if (off < rem) s_sel[off] = sel[chunk + off];
+            }
+        }
+        lds_barrier();
+        if (active && pos < o1)
+        {
+            const int lim = rem < 1024 ? rem : 1024;
+            for (int base = 0; base < lim && pos < o1; base += 32)
+            {
+                const int off = base + lane;
+                const bool hit = off < lim && s_sel[off] == e;
+                const unsigned long long msk = __ballot(hit);
+                if (hit) order[pos + __popcll(msk & ((1ull << lane) - 1))] = chunk + off;
+                pos += __popcll(msk);
+            }
+        }
+        lds_barrier();
     }
+    if (!active) return;
     const int n = o1 - o0, nj = (n + nmax - 1) / nmax, j0 = meta[1025 + e];
     AS1 int* jobs = gp<int>(a.jobs);
     for (int j = lane; j < nj; j += 32)
@@ -923,24 +1048,27 @@ __device__ void rot_body(const MoeView& a)
         }
         else
         {
+            const h4 xh4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(a.x) + xrow + k);
             #pragma unroll
-            for (int q = 0; q < 4; ++q) xv4[q] = (float) gp<const _Float16>(a.x)[xrow + k + q];
+            for (int q = 0; q < 4; ++q) xv4[q] = (float) xh4[q];
         }
+        const h4 gs4 = *reinterpret_cast<const AS1 h4*>(gs + k);
+        const h4 us4 = *reinterpret_cast<const AS1 h4*>(us + k);
         #pragma unroll
         for (int q = 0; q < 4; ++q)
         {
             const float xv = xv4[q];
-            vg[q] = xv * (float) gs[k + q];
-            vu[q] = xv * (float) us[k + q];
+            vg[q] = xv * (float) gs4[q];
+            vu[q] = xv * (float) us4[q];
         }
         fwht128(vg, lane);
         fwht128(vu, lane);
-        #pragma unroll
-        for (int q = 0; q < 4; ++q)
-        {
-            og[k + q] = sat_f16(vg[q] * HAD_SCALE);
-            ou[k + q] = sat_f16(vu[q] * HAD_SCALE);
-        }
+        *reinterpret_cast<AS1 h4*>(og + k) = (h4) {
+            sat_f16(vg[0] * HAD_SCALE), sat_f16(vg[1] * HAD_SCALE), sat_f16(vg[2] * HAD_SCALE), sat_f16(vg[3] * HAD_SCALE)
+        };
+        *reinterpret_cast<AS1 h4*>(ou + k) = (h4) {
+            sat_f16(vu[0] * HAD_SCALE), sat_f16(vu[1] * HAD_SCALE), sat_f16(vu[2] * HAD_SCALE), sat_f16(vu[3] * HAD_SCALE)
+        };
     }
 }
 
@@ -949,7 +1077,6 @@ __device__ void rot_body(const MoeView& a)
 // w_moe.hip), engine form y = fma(w, ypart, y). One thread per 4 columns (16-byte accesses).
 __device__ void combine_body(const MoeView& a)
 {
-    typedef float f32x4 __attribute__((ext_vector_type(4)));
     const int H4 = (int) (a.H / 4);
     const size_t total = (size_t) a.rows * H4;
     const AS1 int* sel = gp<const int>(a.sel);

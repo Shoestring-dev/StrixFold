@@ -191,11 +191,21 @@ pub const PfPlan = struct {
     args: PfArgs,
     nm: usize, // 0: 64 rows a job, 1: 128
     k2_gu: [8]u32 = @splat(0),
+    gu_jobs: [8]usize = @splat(0), // tight per-K2 job grid bound (<= maxjobs when compact K2 indexing is active)
     n_gu: usize = 0,
     k2_d: [8]u32 = @splat(0),
+    d_jobs: [8]usize = @splat(0),
     n_d: usize = 0,
-    grids: [4]usize, // count, place, rot, combine (gu and down: maxjobs * (i / 128), maxjobs * (d / 256))
+    grids: [4]usize, // count, place, rot, combine (gu and down: gu_jobs[k] * (i / 128), d_jobs[k] * (d / 256))
 };
+
+/// Upper bound on the number of nm-row jobs for `ne` experts across `r` rows (total picks `p`), given that each row
+/// picks every expert at most once (so those `ne` experts receive at most min(p, ne * r) picks in total).
+fn pfK2JobsBound(maxjobs: usize, p: usize, r: usize, nm: usize, ne: usize) usize {
+    if (ne == 0) return maxjobs;
+    const bound = (@min(p, ne * r) + ne * (nm - 1)) / nm;
+    return @max(@as(usize, 1), @min(maxjobs, bound));
+}
 
 /// The prompt experts on the AMD kit: null when ex's bits are not the kernels' (gate and up of an expert differing:
 /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
@@ -210,6 +220,8 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     const p = r * slots;
     const nm: usize = if (p >= 48 * e) 128 else 64; // 128 rows a job when the experts average 48 rows or more
     const maxjobs = p / nm + e;
+    const compact_mask: u32 = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+    const can_compact = e <= 512 and maxjobs <= 1000 and (masks[0] & ~compact_mask) == 0 and (masks[1] & ~compact_mask) == 0;
     var plan: PfPlan = .{
         .args = .{
             .gate_ptr = ex.gate_ptr, .up_ptr = ex.up_ptr, .down_ptr = ex.down_ptr, .gate_k2 = ex.gate_k2, .up_k2 = ex.up_k2, .down_k2 = ex.down_k2,
@@ -225,11 +237,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
         if (masks[0] >> @intCast(k2) & 1 != 0) {
             if (plan.n_gu == plan.k2_gu.len) return null;
             plan.k2_gu[plan.n_gu] = @intCast(k2);
+            plan.gu_jobs[plan.n_gu] = if (can_compact) (if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs) else maxjobs;
             plan.n_gu += 1;
         }
         if (masks[1] >> @intCast(k2) & 1 != 0) {
             if (plan.n_d == plan.k2_d.len) return null;
             plan.k2_d[plan.n_d] = @intCast(k2);
+            plan.d_jobs[plan.n_d] = if (can_compact) (if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs) else maxjobs;
             plan.n_d += 1;
         }
     }
@@ -240,14 +254,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
-    const mj: usize = plan.args.maxjobs;
     for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
     try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
-    for (plan.k2_gu[0..plan.n_gu]) |k2| try pfLaunch(pf.gu[plan.nm][k2].?, s, mj * (i / 128), 256, plan.args);
-    for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
+    for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
+    for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
     try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
 }
 
@@ -603,6 +616,16 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     try std.testing.expectEqual([4]usize{ 1, 49, 14336, 8192 }, plan.grids);
     try std.testing.expectEqual(@as(u64, 11), plan.args.gate_k2);
     try std.testing.expectEqual(@as(u32, 1), plan.args.x_fmt);
+    // With k2_counts populated (384 routed at K2=6 + 1 shared at K2=8/10), the shared expert's launch tightens to ceil(r/nm) jobs
+    var cnts: [2][17]u16 = .{ @splat(0), @splat(0) };
+    cnts[0][6] = 384;
+    cnts[0][8] = 1;
+    cnts[1][6] = 384;
+    cnts[1][10] = 1;
+    ex.k2_counts = cnts;
+    const tight = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 1024, 10).?;
+    try std.testing.expectEqualSlices(usize, &.{ 490, 16 }, tight.gu_jobs[0..tight.n_gu]);
+    try std.testing.expectEqualSlices(usize, &.{ 490, 16 }, tight.d_jobs[0..tight.n_d]);
     // 4,096 rows: 28,672 picks, 74 a expert: 128-row jobs
     try std.testing.expectEqual(@as(usize, 1), pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 4096, 10).?.nm);
     // scratch: jobs hold maxjobs at 64-row jobs, meta 2 x 1,025 counters, z every slot's row

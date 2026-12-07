@@ -54,6 +54,8 @@ pub const Experts = struct {
     /// The K2 values the experts' gate / up (bit K2 of [0]) and down ([1]) hold, when every expert's gate and up share
     /// one (the AMD kit's prompt experts launch gu and down once a K2: exl3_experts.pfPlan); else null.
     k2_masks: ?[2]u32 = null,
+    /// Number of experts per K2 in gate / up ([0]) and down ([1]) when k2_masks is non-null (tightens pfPlan grids).
+    k2_counts: ?[2][17]u16 = null,
     down_k: u32, // down's K: the rank's whole intermediate (width but on a 2D node)
     down_n: u32, // down's output columns here (dims but on a 2D node)
     shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
@@ -446,11 +448,17 @@ const Loader = struct {
         for (k2s[0 .. 2 * e_count]) |v| x.k2_gu = .{ @min(x.k2_gu[0], @as(u32, @intCast(v))), @max(x.k2_gu[1], @as(u32, @intCast(v))) };
         for (k2s[2 * e_count ..]) |v| x.k2_d = .{ @min(x.k2_d[0], @as(u32, @intCast(v))), @max(x.k2_d[1], @as(u32, @intCast(v))) };
         x.k2_masks = .{ 0, 0 };
+        x.k2_counts = .{ @splat(0), @splat(0) };
         for (0..e_count) |e| {
-            if (k2s[e] != k2s[e_count + e]) x.k2_masks = null;
-            if (x.k2_masks == null) break;
+            if (k2s[e] != k2s[e_count + e]) {
+                x.k2_masks = null;
+                x.k2_counts = null;
+                break;
+            }
             x.k2_masks.?[0] |= @as(u32, 1) << @intCast(k2s[e]);
             x.k2_masks.?[1] |= @as(u32, 1) << @intCast(k2s[2 * e_count + e]);
+            x.k2_counts.?[0][@intCast(k2s[e])] += 1;
+            x.k2_counts.?[1][@intCast(k2s[2 * e_count + e])] += 1;
         }
         // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
         // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
