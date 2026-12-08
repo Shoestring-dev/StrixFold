@@ -228,6 +228,11 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
+    // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE): a compressed layer's kv source work beside q's linears
+    cside: ?gpu.Stream = null,
+    cfork: ?gpu.Event = null,
+    cjoin: ?gpu.Event = null,
+    cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -318,6 +323,11 @@ pub const Round = struct {
             try prompt.upload(e, rd.pbufs.every, &ev, R * 8);
         }
         rd.kvg = try a.take(R * 2 * hd * 4);
+        var cgz: usize = 1;
+        for (w.layers) |lay| if (lay.idx_wk) |iwk| {
+            cgz = @max(cgz, exl3_linear.zFloats(&.{iwk}, R));
+        };
+        rd.cgz = try a.take(cgz * 4);
         rd.sg = try a.take(R * 2 * hd * 4);
         rd.lat2 = try a.take(R * hd * 2);
         rd.lat = try a.take(R * hd * 2);
@@ -405,6 +415,9 @@ pub const Round = struct {
         rd.pf_join = null;
         rd.pf_out = false;
         rd.pf_pending = null;
+        rd.cside = null;
+        rd.cfork = null;
+        rd.cjoin = null;
         rd.timer = null;
         return rd;
     }
@@ -433,6 +446,29 @@ pub const Round = struct {
         rd.join = null;
         rd.side = null;
         rd.sink.s = e.s;
+    }
+
+    /// The attention side stream (TF_DS_ATTN_SIDE): a compressed layer's kv source work (attention's compressKv) and the
+    /// indexer's weights forked behind attn_in's linears onto a stream of its own and joined before the indexer, while
+    /// q's norm and linears run on the main stream. The same kernels on the same inputs, so the bytes are.
+    pub fn useAttnSide(rd: *Round, e: *const Engine) !void {
+        if (rd.cside != null) return;
+        var s = try gpu.Stream.init(e.d, true);
+        errdefer s.deinit();
+        var f = try gpu.Event.init(e.d, false);
+        errdefer f.deinit();
+        rd.cjoin = try gpu.Event.init(e.d, false);
+        rd.cfork = f;
+        rd.cside = s;
+    }
+
+    pub fn dropAttnSide(rd: *Round) void {
+        if (rd.cfork) |*x| x.deinit();
+        if (rd.cjoin) |*x| x.deinit();
+        if (rd.cside) |*s| s.deinit();
+        rd.cfork = null;
+        rd.cjoin = null;
+        rd.cside = null;
     }
 
     /// The paced L2 prefetch, as the served build's trace shows it: three launches a layer on a stream of its own, each
@@ -702,6 +738,22 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
+    // TF_DS_ATTN_SIDE: the compressor's chain (and the indexer's weights) on the attention side stream, forked behind
+    // attn_in's linears and joined before the indexer reads their caches, while q's norm and linears run here: the
+    // same kernels on the same inputs (no buffer of one is touched by the other), only overlapped
+    const comp_side = rd.cside != null and ratio != 0 and lay.comp_wkv != null;
+    if (comp_side) {
+        const side = rd.cside.?;
+        try rd.cfork.?.record(e.s);
+        try side.wait(rd.cfork.?);
+        var es = e.*;
+        es.s = side;
+        es.t.stream = side;
+        try compressKv(&es, rd, ch, cs, rd.cgz, lay, li, rope);
+        sh.kv_layer = li;
+        if (need_iq) try tri_norm.rowmmWts(es.t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, c.index_heads);
+        try rd.cjoin.?.record(side);
+    }
     // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
     // the ring in one launch; wq_b's epilogue applies q's RoPE
     {
@@ -735,33 +787,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (ratio != 0) {
         const cb_k: Glue = if (ratio == 1) .cbase1 else .cbase2;
         cbase = rd.g(cb_k);
-        if (lay.comp_wkv != null) {
-            if (ratio == 1) {
-                try tri_basic.rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
-            } else if (ratio == 2) {
-                // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
-                // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
-                try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
-                try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
-                try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
-                try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
-                try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
-                try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
-                try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
-            } else return notPorted(@src());
+        if (comp_side) {
+            try e.s.wait(rd.cjoin.?);
+        } else if (lay.comp_wkv != null) {
+            try compressKv(e, rd, ch, cs, ch.gz, lay, li, rope);
             sh.kv_layer = li;
-            const ctarget = rd.g(if (ratio == 1) .ctarget1 else .ctarget2);
-            const gpos = rd.g(if (ratio == 1) .gpos1 else .gpos2);
-            if (lay.idx_wk) |iwk| {
-                const id = c.index_head_dim;
-                try prompt.grouped(e, ch, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
-                try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
-                try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
-                try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
-            }
-            // the latent rotated in place (it is not read again), then stored
-            try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
-            try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
         }
         const src = sh.kv_layer orelse return error.NoKvSource;
         const vis = rd.g(if (ratio == 1) .vis1 else .vis2);
@@ -777,7 +807,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
             try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
-            try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
+            if (!comp_side) try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
             const kk = @min(c.index_topk, nb);
             const pow2 = kk & (kk - 1) == 0;
             const after_src = c.candidate_source < li;
@@ -887,6 +917,43 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
     const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
+}
+
+/// A compressed layer's kv source work: the compressor's latent (ratio 1: its RMSNorm; ratio 2: the pair's positional
+/// store, gather, softmax-weighted sum and RMSNorm) rotated and stored into the layer's FP4 caches, and the indexer's
+/// keys likewise; on e's stream (TF_DS_ATTN_SIDE: the attention side stream, with gz its own split-K partials).
+fn compressKv(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, gz: u64, lay: weights.Layer, li: usize, rope: prompt.Rope) !void {
+    const c = e.c;
+    const t = e.t;
+    const R = rd.r;
+    const hd = c.head_dim;
+    const rd_dim = c.rope_dim;
+    const ratio: usize = lay.ratio;
+    if (ratio == 1) {
+        try tri_basic.rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
+    } else if (ratio == 2) {
+        // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
+        // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
+        try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
+        try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
+        try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
+        try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
+        try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
+        try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
+        try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
+    } else return notPorted(@src());
+    const ctarget = rd.g(if (ratio == 1) .ctarget1 else .ctarget2);
+    const gpos = rd.g(if (ratio == 1) .gpos1 else .gpos2);
+    if (lay.idx_wk) |iwk| {
+        const id = c.index_head_dim;
+        try prompt.groupedZ(e, ch, gz, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
+        try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
+        try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
+        try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
+    }
+    // the latent rotated in place (it is not read again), then stored
+    try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
+    try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums

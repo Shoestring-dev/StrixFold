@@ -13,7 +13,7 @@ const gpu = @import("gpu");
 const dsv41 = @import("dsv41");
 const lanes = @import("lanes");
 
-const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--fix-k K] [--round-rows R] [--round-ms MS,...] [--draft-ms MS] [--streams S] [--modalities text|text_image] [--image-tokens N] [--hip-kit DIR] [--aio 0|1] [--side 0|1] [--logits-sha 0|1] [--logits-dump DIR]\n";
+const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--fix-k K] [--round-rows R] [--round-ms MS,...] [--draft-ms MS] [--streams S] [--modalities text|text_image] [--image-tokens N] [--hip-kit DIR] [--aio 0|1] [--side 0|1] [--attn-side 0|1] [--logits-sha 0|1] [--logits-dump DIR]\n";
 
 const Request = struct {
     name: []const u8 = "",
@@ -68,6 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
         .port = try std.fmt.parseInt(u16, args[6], 10),
         .kit_dir = args[7],
         .open_coll = if (gpu.backend == .hip) dsv41.tcp_coll.open else null,
+        .attn_side = gpu.backend == .hip, // --attn-side 0: off (rank 0: TF_DS_ATTN_SIDE)
     };
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
@@ -109,6 +110,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.prefetch = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--side")) {
             o.side = !std.mem.eql(u8, val, "0");
+        } else if (std.mem.eql(u8, key, "--attn-side")) {
+            o.attn_side = gpu.backend == .hip and !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--graphs")) {
             o.graphs = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--serial")) {
