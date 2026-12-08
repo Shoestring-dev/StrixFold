@@ -1551,18 +1551,61 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
         }
     }
     std.debug.print("{s}\n", .{table.items});
-    // the served pacing (ops.zig: 3 us, then 128 chunks of 8 KiB a 4,558 ns): 16 MiB at 230 GB/s is ~73 us
+    // the served pacing (ops.zig: 3 us, then 1 MiB a 4,558 ns: 230 GB/s): 16 MiB is 73 us, the wide sites' 24 MiB 109
+    const paced = [_]Variant{ .{ .mode = 0, .blocks = 40, .name = "plain/40" }, .{ .mode = 2, .blocks = 8, .name = "line/8" }, .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" }, .{ .mode = 0, .blocks = 8, .name = "plain/8" }, .{ .mode = 1, .blocks = 40, .name = "dlc/40" } };
     var paced_table = std.ArrayList(u8).empty;
     defer paced_table.deinit(e.gpa);
-    try paced_table.appendSlice(e.gpa, "l2pf paced (served 230 GB/s, 16 MiB = 73 us + 3):");
-    for ([_]Variant{ .{ .mode = 0, .blocks = 40, .name = "plain/40" }, .{ .mode = 0, .blocks = 8, .name = "plain/8" }, .{ .mode = 1, .blocks = 40, .name = "dlc/40" }, .{ .mode = 2, .blocks = 40, .name = "line/40" }, .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" } }) |v| {
+    try paced_table.appendSlice(e.gpa, "l2pf paced 16 MiB (73 us + 3):");
+    for (paced) |v| {
         try reset(e, pf_flush);
         var pv = pf;
         pv.mode = v.mode;
-        const t = try one(e, &ev0, &ev1, pv, v.blocks, 3000, 4558);
-        try paced_table.print(e.gpa, " {s} {d:.1}", .{ v.name, t });
+        try paced_table.print(e.gpa, " {s} {d:.1}", .{ v.name, try one(e, &ev0, &ev1, pv, v.blocks, 3000, 4558) });
     }
     std.debug.print("{s}\n", .{paced_table.items});
+    // the wide sites' size (wo_a + wo_b, the next layer's attention): 24 MiB, and whether the line touch still keeps up
+    const wide = 24 << 20;
+    var target2 = try gpu.DeviceBuffer.alloc(e.d, wide);
+    defer target2.free();
+    try target2.fill8(0xA5, e.s.handle);
+    var flush2 = try gpu.DeviceBuffer.alloc(e.d, 128 << 20); // four times the MALL
+    defer flush2.free();
+    try flush2.fill8(0x5A, e.s.handle);
+    var pw: ops_mod.Prefetch = .{};  // the wide range; the mode is set per run
+    pw.ptr[0] = target2.ptr;
+    pw.bytes[0] = wide;
+    pw.n = 1;
+    var pw_nt = pw; // the same range read the way the decode kernels read it
+    pw_nt.mode = 9;
+    var pfw: ops_mod.Prefetch = .{}; // the flush
+    pfw.ptr[0] = flush2.ptr;
+    pfw.bytes[0] = 128 << 20;
+    pfw.n = 1;
+    var cold2: f64 = 1e9;
+    var p_plain2: f64 = 1e9;
+    var nt_plain2: f64 = 1e9;
+    var p_line2: f64 = 1e9;
+    var nt_line2: f64 = 1e9;
+    for (0..3) |_| {
+        try reset(e, pfw);
+        cold2 = @min(cold2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+        try reset(e, pfw);
+        pw.mode = 0;
+        p_plain2 = @min(p_plain2, try one(e, &ev0, &ev1, pw, 40, 0, 0));
+        nt_plain2 = @min(nt_plain2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+        try reset(e, pfw);
+        pw.mode = 2;
+        p_line2 = @min(p_line2, try one(e, &ev0, &ev1, pw, 8, 0, 0));
+        nt_line2 = @min(nt_line2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+    }
+    // and at the served pacing (24 MiB = 109 us + 3 us)
+    pw.mode = 2;
+    try reset(e, pfw);
+    const paced_line2 = try one(e, &ev0, &ev1, pw, 8, 3000, 4558);
+    pw.mode = 0;
+    try reset(e, pfw);
+    const paced_plain2 = try one(e, &ev0, &ev1, pw, 40, 3000, 4558);
+    std.debug.print("l2pf 24 MiB: cold nt {d:.1}; plain/40 {d:.1}/{d:.1}; line/8 {d:.1}/{d:.1}; paced plain/40 {d:.1}, line/8 {d:.1} us\n", .{ cold2, p_plain2, nt_plain2, p_line2, nt_line2, paced_plain2, paced_line2 });
     // every flavour only read: the pattern is intact
     const out = try e.gpa.alloc(u32, n / 4);
     defer e.gpa.free(out);
@@ -1573,6 +1616,7 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
     // the property the round relies on: a touch leaves the kernel's nontemporal read much faster than cold
     try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
     try r.expect(line_nt <= 1.05 * plain_nt, "the served line/8 flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ line_nt, plain_nt });
+    try r.expect(nt_line2 <= 1.05 * nt_plain2, "at the wide sites' 24 MiB the served line/8 flavour fills the MALL worse ({d:.1} vs {d:.1} us)", .{ nt_line2, nt_plain2 });
 }
 
 pub fn main(init: std.process.Init) !u8 {
