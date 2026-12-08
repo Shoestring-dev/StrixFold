@@ -1695,38 +1695,33 @@ __device__ __forceinline__ void grouped_rows_body(const __half* X0, const __half
 // ---- exl3.experts.grouped_cp: decode windows ------------------------------------------------------------------------------
 // grouped_cp_kernel's programs: (expert place, 128 columns, matrix x split x 16-row member tile), the last expert place
 // (the shared expert) first, four waves splitting the split's k tiles (strip_tiles_1row / strip_tiles_rows over the
-// expert's checkpoint layout, each wave its own contiguous range); the waves' sums added in wave order through LDS,
-// rows 0-7 then 8-15.
+// expert's trellis, each wave its own contiguous range); the waves' sums added in wave order through LDS, rows 0-7 then
+// 8-15. The trellis is the checkpoint layout [kt, nt] or, with ep.discard bit 1 (weights.Experts.strips), the strips
+// layout [nt / 8, kt, 8] (a 128-column block's tiles contiguous in k order): the same tiles, the same sums.
 // EPI 1 (gate / up): partials to Z [mats, SK, P, N]; the program completing an (expert, column block) runs the gate / up
-// epilogue for the expert's rows there, and the expert's last such program publishes ready[place] = epoch. EPI 2 (down,
-// one split): waits for its expert's ready == epoch, writes its rows' per-slot outputs (H, * svh_d) to y, and the
-// program completing a (row, column block) adds the row's slots with wts in slot order into out. Counters are reset by
-// their last program.
+// epilogue for the expert's rows there, and with ep.ready the expert's last such program publishes ready[place] = epoch.
+// EPI 2 (down, one split): with ep.ready waits for its expert's ready == epoch, writes its rows' per-slot outputs (H,
+// * svh_d) to y, and the program completing a (row, column block) adds the row's slots with wts in slot order into out.
+// Counters are reset by their last program.
+// grouped_cp_task is one program's work at given coordinates with its LDS passed in: grouped_cp_body runs one a block of
+// grouped_cp_kernel's grid, grouped_cp_fused_body runs them as its persistent blocks take them (the same code, the same
+// bits). stage: the wave's trellis staging; xst: the wave's input-row staging (strip_tiles_rows), free until the
+// reduction; red [W][RR][128]; cnt: EPI 1 an (expert, column block)'s finished programs, EPI 2 a (row, column block)'s
+// finished slots; lane: threadIdx.x & 31 (grouped_cp_fused_body's laundered: see there). Every thread returns at the
+// same point.
 template <int LO, int HI, int EPI>
-__device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
+__device__ __forceinline__ void grouped_cp_task(int u, int by, int mtile, int split, int mat, int NY, const __half* X0,
+                                                const __half* X1, const int64_t* TP0, const int64_t* TP1,
                                                 const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
-                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
-                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
+                                                const int32_t* members, float* Z, int K, int N, int P, int SK, int maxm,
+                                                int slots, const tf_ds_exl3_decode_epi& ep, int* cnt, uint32_t* stage,
+                                                uint4* xst, float (*red)[8][128], int* rows_sh, int& last_sh, int lane) {
     constexpr int W = 4, RR = 8;
-    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
-    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
-    __shared__ int rows_sh[16];
-    __shared__ int last_sh;
-    const int MT = (maxm + 15) / 16;
-    const int NY = gridDim.y, NZ = gridDim.z;
-    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
-    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
-    const int nu = ucount[0];
-    if (ur >= nu) return;
-    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
-    const int mtile = bz % MT;
-    const int split = (bz / MT) % SK;
-    const int mat = bz / MT / SK;
     const _Float16* X = reinterpret_cast<const _Float16*>(mat ? X1 : X0);
     const int e = uids[u];
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
     const int k2 = mat ? K2_1[e] : K2_0[e];
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
     const int KT = K >> 4, NTILES = N >> 4;
     const int* pick = reinterpret_cast<const int*>(ep.pick);
 
@@ -1739,15 +1734,20 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
     else __syncthreads();
     if (rows_sh[0] < 0) return;                             // members come first, so this tile is empty
     if constexpr (EPI == 2) {
-        if (ep.ready) {                                     // the expert's Xd rows (the gate / up launch ran before)
+        if (ep.ready) {                                     // the expert's Xd rows (its gate / up ran before or alongside)
+            // polled with relaxed loads (from L2, no cache invalidation a poll: an acquire load's GL0 / GL1
+            // invalidations would hit the blocks streaming weights alongside), then one agent-scope fence a wave
             const int epoch_v = *reinterpret_cast<const int*>(ep.epoch);
-            if (threadIdx.x == 0)
-                while (ld_acquire(reinterpret_cast<const int*>(ep.ready) + u) != epoch_v) __builtin_amdgcn_s_sleep(2);
+            if (threadIdx.x == 0) {
+                const int* rp = reinterpret_cast<const int*>(ep.ready) + u;
+                while (__hip_atomic_load(rp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != epoch_v) __builtin_amdgcn_s_sleep(2);
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   // synchronizes with the publisher's release
+            }
             __syncthreads();
+            __threadfence();                                // every wave's caches see the published rows
         }
     }
-    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert;
-    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
+    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert
     const int nrows = __builtin_popcount((uint32_t)__ballot(lane < 16 && rows_sh[lane & 15] >= 0));
     const int ra = rows_sh[min(lane >> 1, nrows - 1)];
     const int per_split = KT / SK, per_warp = per_split / W;
@@ -1761,8 +1761,8 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
     do {                                                                                                                \
         const uint32_t* T_s = is_strips ? (T + (size_t)by * KT * 8 * (4 * K2_)) : (T + (size_t)nt0 * (4 * K2_));        \
         const int64_t T_st = is_strips ? (int64_t)(8 * (4 * K2_)) : (int64_t)NTILES * (4 * K2_);                        \
-        if (nrows == 1) strip_tiles_1row<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)rows_sh[0] * K, stage[wave], lane, acc); \
-        else strip_tiles_rows<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)ra * K, nrows, stage[wave], reinterpret_cast<uint4*>(&red[wave][0][0]), lane, acc); \
+        if (nrows == 1) strip_tiles_1row<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)rows_sh[0] * K, stage, lane, acc);   \
+        else strip_tiles_rows<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)ra * K, nrows, stage, xst, lane, acc);          \
     } while (0)
     TF_DS_EXL3_K2_SWITCH(k2, LO, HI, TF_DS_EXL3_CP)
 #undef TF_DS_EXL3_CP
@@ -1770,7 +1770,7 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
 #pragma unroll
     for (int hp = 0; hp < 2; ++hp) {
         if (hp > 0 && rows_sh[8] < 0) break;
-        __syncthreads();                                    // red is reused by the second half
+        __syncthreads();                                    // red is reused by the second half (the first: stage, xst)
 #pragma unroll
         for (int t = 0; t < 8; ++t)
 #pragma unroll
@@ -1816,7 +1816,7 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
                         const int pe = pick[r * slots + q];
                         target += pe >= 0 && pe < ep.E;
                     }
-                    int* c = reinterpret_cast<int*>(ep.cnt) + r * NY + by;
+                    int* c = cnt + r * NY + by;
                     const int before = atomicAdd(c, 1);
                     last = before == target - 1;
                     if (last) *c = 0;
@@ -1845,8 +1845,8 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
         __threadfence();
         __syncthreads();
         if (threadIdx.x == 0) {
-            const int target = (NZ / MT) * ((cu + 15) / 16);      // mats x splits programs a live member tile
-            int* c = reinterpret_cast<int*>(ep.cnt) + u * NY + by;
+            const int target = 2 * SK * ((cu + 15) / 16);     // mats x splits programs a live member tile
+            int* c = cnt + u * NY + by;
             const int before = atomicAdd(c, 1);
             last_sh = before == target - 1;
             if (last_sh) *c = 0;
@@ -1888,269 +1888,145 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
     }
 }
 
-// ---- exl3.experts.grouped_cp_fused: persistent 2-phase decode (gate/up + down in one launch) -----------------------
-// Runs all gate/up tasks (phase 0) and down tasks (phase 1) with a fixed resident grid (up to 120 WGs = 3 WGs/CU on
-// gfx1151), stealing tasks from ctl[0] (phase 0) then ctl[1] (phase 1). Both phases visit experts from u = nu - 1 (the
-// shared expert) down to 0, so the first WGs to finish phase 0 immediately start down on already-ready experts while
-// remaining WGs finish gate/up (automatic overlap on HIP without PDL, zero inter-launch drain, zero empty WGs).
-// Aliased LDS (comp{xst, stage} union red) stays at ~16.5 KiB even at HI=16 so 3 WGs/CU coexist. A single K2 switch
-// keeps register pressure identical to grouped_cp (zero spills). ctl[0..2] self-resets when the last WG exits.
-// Arithmetic order matches grouped_cp_body bit-for-bit. ep.discard bit 1 selects [nt/8, kt, 8, w16] strip layout.
+// grouped_cp_kernel's grid (places, N / 128, mats x SK x member tiles): one program a block, the last place first
+template <int LO, int HI, int EPI>
+__device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
+                                                const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
+                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
+                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
+    constexpr int W = 4, RR = 8;
+    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
+    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
+    __shared__ int rows_sh[16];
+    __shared__ int last_sh;
+    const int MT = (maxm + 15) / 16;
+    const int NY = gridDim.y, NZ = gridDim.z;
+    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
+    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
+    const int nu = ucount[0];
+    if (ur >= nu) return;
+    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
+    const int wave = threadIdx.x >> 5;
+    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
+    grouped_cp_task<LO, HI, EPI>(u, by, bz % MT, (bz / MT) % SK, bz / MT / SK, NY, X0, X1, TP0, TP1, K2_0, K2_1, uids,
+                                 members, Z, K, N, P, SK, maxm, slots, ep, reinterpret_cast<int*>(ep.cnt), stage[wave],
+                                 reinterpret_cast<uint4*>(&red[wave][0][0]), red, rows_sh, last_sh, threadIdx.x & 31);
+}
+
+// ---- exl3.experts.grouped_cp_fused: a decode window's gate / up and down in one persistent launch -------------------
+// The two grouped_cp launches' programs as tasks of one counter (ctl[0]): tasks [0, G) are gate / up's grid in its order
+// (the last place first), tasks [G, G + D) down's, each run by grouped_cp_task exactly as grouped_cp_kernel runs it
+// (the same arithmetic, the same bits). A block takes tasks until none are left. Down tasks are taken only after every
+// gate / up task has been taken (one counter), and a gate / up task never waits, so a down task's wait on its place's
+// ready == epoch (ep.ready: the gate / up epilogue publishes it) always ends: the first blocks done with gate / up start
+// down on the shared expert while the rest finish, with no launch boundary between. ep.cnt counts gate / up's (place,
+// column block) programs, cnt_d down's (row, column block) slots. ctl[1] counts the blocks done; the last one resets
+// ctl[0] and ctl[1] to zero for the next launch. LDS: the staging (xst, stage) aliases red (used only after the k loop's
+// barrier), 16.3 KiB at any HI. The grid: at most every block resident (exl3_experts.fused_max_wgs).
+// grouped_cp_fused's parameter list as the kernarg segment holds it (hip_load.zig params.GroupedCpFused)
+struct tf_ds_exl3_cp_fused_args {
+    const __half* Xg;
+    const __half* Xu;
+    const int64_t* gate_ptr;
+    const int64_t* up_ptr;
+    const int64_t* down_ptr;
+    const int32_t* gate_k2;
+    const int32_t* up_k2;
+    const int32_t* down_k2;
+    const int32_t* uids;
+    const int32_t* ucount;
+    const int32_t* members;
+    float* Z;
+    int32_t* cnt_d;
+    int32_t* ctl;
+    int32_t D, I, P, SK_gu, maxm, slots;
+    tf_ds_exl3_decode_epi ep;
+};
+static_assert(offsetof(tf_ds_exl3_cp_fused_args, D) == 112 && offsetof(tf_ds_exl3_cp_fused_args, ep) == 136 &&
+                  sizeof(tf_ds_exl3_cp_fused_args) == 280,
+              "grouped_cp_fused's kernarg layout");
+typedef const __attribute__((address_space(4))) tf_ds_exl3_cp_fused_args* tf_ds_exl3_cp_fused_ka;
+
+// The kernarg segment, its address laundered through an empty asm: the parameters a task reads are loaded (scalar
+// cache hits) inside the task, not hoisted out of the task loop, where both task kinds' parameters (70 dwords) and
+// their addresses held in SGPRs across the loop spill (to VGPR lanes, then to scratch).
+__device__ __forceinline__ tf_ds_exl3_cp_fused_ka cp_fused_args() {
+    uint64_t p = (uint64_t)__builtin_amdgcn_kernarg_segment_ptr();
+    asm volatile("" : "+s"(p));
+    return (tf_ds_exl3_cp_fused_ka)p;
+}
+
+// threadIdx.x & 31 laundered through an empty asm, once a task: what the decode derives from the lane alone (LaneWin's
+// 12 words for each K2 of the range) stays in the task instead of being hoisted out of the task loop and held for every
+// K2 at once (9 or 15 of them: past 256 VGPRs)
+__device__ __forceinline__ int cp_fused_lane() {
+    int lane = threadIdx.x & 31;
+    asm volatile("" : "+v"(lane));
+    return lane;
+}
+
+// The block's next task (thread 0 takes it from ctl[0]; the barrier also ends the last task's LDS reads)
+__device__ __forceinline__ int cp_fused_take(int& task_sh) {
+    if (threadIdx.x == 0) task_sh = atomicAdd(cp_fused_args()->ctl, 1);
+    __syncthreads();
+    return __builtin_amdgcn_readfirstlane(task_sh);
+}
+
 template <int LO, int HI>
-__device__ __forceinline__ void grouped_cp_fused_body(
-    const __half* Xg, const __half* Xu,
-    const int64_t* gate_ptr, const int64_t* up_ptr, const int64_t* down_ptr,
-    const int32_t* gate_k2, const int32_t* up_k2, const int32_t* down_k2,
-    const int32_t* uids, const int32_t* ucount, const int32_t* members,
-    float* Z, int32_t* cnt_d, int32_t* ctl,
-    int D, int I, int P, int SK_gu, int maxm, int slots,
-    const tf_ds_exl3_decode_epi& ep) {
+__device__ __forceinline__ void grouped_cp_fused_body() {
     constexpr int W = 4, RR = 8;
     union Smem {
         struct {
-            uint4 xst[W][32];               // 2,048 B: strip_tiles_rows A staging
-            uint32_t stage[W][8 * 4 * HI];  // 5,120 B (HI=10) or 8,192 B (HI=16)
+            uint4 xst[W][32];
+            uint32_t stage[W][8 * 4 * HI];
         } comp;
-        float red[W][RR][128];              // 16,384 B: wave reduction after strip_tiles_*
+        float red[W][RR][128];
     };
     __shared__ __attribute__((aligned(16))) Smem smem;
     __shared__ int rows_sh[16];
     __shared__ int last_sh;
     __shared__ int task_sh;
-    __shared__ int phase_sh;
-
-    const int nu = ucount[0];
-    if (nu <= 0) return;
-
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int MT = (maxm + 15) / 16;
-    const int NY_gu = I >> 7, NY_dn = D >> 7;
-    const int NZ_gu = 2 * SK_gu * MT;
-    const int N_gu = nu * NY_gu * NZ_gu;
-    const int N_dn = nu * NY_dn * MT;
-    const int epoch_v = *reinterpret_cast<const int*>(ep.epoch);
-    const int* pick = reinterpret_cast<const int*>(ep.pick);
-    const bool is_strips = (ep.discard & 2) != 0;
-
-    if (threadIdx.x == 0) phase_sh = 0;
-    __syncthreads();
-
-    while (true) {
-        if (threadIdx.x == 0) {
-            int ph = phase_sh;
-            int t = -1;
-            if (ph == 0) {
-                t = atomicAdd(ctl, 1);
-                if (t >= N_gu) {
-                    ph = 1;
-                    phase_sh = 1;
-                    t = atomicAdd(ctl + 1, 1);
-                    if (t >= N_dn) t = -1;
-                }
-            } else {
-                t = atomicAdd(ctl + 1, 1);
-                if (t >= N_dn) t = -1;
-            }
-            task_sh = t;
-        }
-        __syncthreads();
-        const int t = task_sh;
-        if (t < 0) break;
-        const int ph = phase_sh;
-
-        int u, by, mtile, split, mat;
-        int K, KT, NTILES;
-        if (ph == 0) {
-            const int ur = t / (NY_gu * NZ_gu), rem = t % (NY_gu * NZ_gu);
-            u = nu - 1 - ur;
-            by = rem % NY_gu;
-            const int bz = rem / NY_gu;
-            mtile = bz % MT;
-            split = (bz / MT) % SK_gu;
-            mat = bz / MT / SK_gu;
-            K = D;
-            KT = D >> 4;
-            NTILES = I >> 4;
-        } else {
-            const int ur = t / (NY_dn * MT), rem = t % (NY_dn * MT);
-            u = nu - 1 - ur;
-            by = rem % NY_dn;
-            mtile = rem / NY_dn;
-            split = 0;
-            mat = 0;
-            K = I;
-            KT = I >> 4;
-            NTILES = D >> 4;
-        }
-        const int e = uids[u];
-        const _Float16* X = reinterpret_cast<const _Float16*>(ph == 0 ? (mat ? Xu : Xg) : reinterpret_cast<const __half*>(ep.xd));
-        const uint32_t* T = reinterpret_cast<const uint32_t*>(ph == 0 ? (mat ? up_ptr[e] : gate_ptr[e]) : down_ptr[e]);
-        const int k2 = ph == 0 ? (mat ? up_k2[e] : gate_k2[e]) : down_k2[e];
-
-        if (threadIdx.x < 16) {
-            const int m = mtile * 16 + threadIdx.x;
-            rows_sh[threadIdx.x] = member_p(m < maxm ? members[u * maxm + m] : -1, slots);
-        }
-        int cu = 0;
-        if (ph == 0) cu = __syncthreads_count(threadIdx.x < maxm && members[u * maxm + threadIdx.x] >= 0);
-        else __syncthreads();
-        if (rows_sh[0] < 0) {
-            __syncthreads();
-            continue;
-        }
-        if (ph == 1) {
-            if (threadIdx.x == 0)
-                while (ld_acquire(reinterpret_cast<const int*>(ep.ready) + u) != epoch_v) __builtin_amdgcn_s_sleep(2);
-            __syncthreads();
-            __threadfence();  // ensure all waves invalidate GL0 before reading ep.xd
-        }
-
-        const int nrows = __builtin_popcount((uint32_t)__ballot(lane < 16 && rows_sh[lane & 15] >= 0));
-        const int ra = rows_sh[min(lane >> 1, nrows - 1)];
-        const int per_split = ph == 0 ? (KT / SK_gu) : KT;
-        const int per_warp = per_split / W;
-        const int kt0 = split * per_split + wave * per_warp;
-        const int nt0 = by * 8;
-        f32x8 acc[8];
-#pragma unroll
-        for (int ti = 0; ti < 8; ++ti) acc[ti] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#define TF_DS_EXL3_CPF(K2_)                                                                                             \
-    do {                                                                                                                \
-        const uint32_t* T_s = is_strips ? (T + (size_t)by * KT * 8 * (4 * K2_)) : (T + (size_t)nt0 * (4 * K2_));        \
-        const int64_t T_st = is_strips ? (int64_t)(8 * (4 * K2_)) : (int64_t)NTILES * (4 * K2_);                        \
-        if (nrows == 1) strip_tiles_1row<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)rows_sh[0] * K, smem.comp.stage[wave], lane, acc); \
-        else strip_tiles_rows<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)ra * K, nrows, smem.comp.stage[wave], smem.comp.xst[wave], lane, acc); \
-    } while (0)
-        TF_DS_EXL3_K2_SWITCH(k2, LO, HI, TF_DS_EXL3_CPF)
-#undef TF_DS_EXL3_CPF
-
-#pragma unroll
-        for (int hp = 0; hp < 2; ++hp) {
-            if (hp > 0 && rows_sh[8] < 0) break;
-            __syncthreads();  // smem.comp done (hp=0) / smem.red reused (hp=1)
-#pragma unroll
-            for (int ti = 0; ti < 8; ++ti)
-#pragma unroll
-                for (int i = 0; i < 4; ++i) smem.red[wave][2 * i + (lane >> 4)][ti * 16 + (lane & 15)] = acc[ti][4 * hp + i];
-            __syncthreads();
-            if (ph == 0) {
-                for (int idx = threadIdx.x; idx < RR * 128; idx += W * 32) {
-                    const int row = idx >> 7, col = idx & 127;
-                    const int r = rows_sh[row + RR * hp];
-                    if (r < 0) continue;
-                    float s = smem.red[0][row][col];
-#pragma unroll
-                    for (int w = 1; w < W; ++w) s += smem.red[w][row][col];
-                    Z[(((size_t)mat * SK_gu + split) * P + r) * I + nt0 * 16 + col] = s;
-                }
-            } else {
-                const int n = by * 128 + 4 * lane;
-                const __half* svh_d = reinterpret_cast<const __half*>(ep.svh_d);
-                float* y = reinterpret_cast<float*>(ep.y);
-                const float* wts = reinterpret_cast<const float*>(ep.wts);
-                for (int row = wave; row < RR; row += W) {
-                    const int p = rows_sh[row + RR * hp];
-                    if (p < 0) continue;
-                    float v[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        float s = smem.red[0][row][4 * lane + j];
-#pragma unroll
-                        for (int w = 1; w < W; ++w) s += smem.red[w][row][4 * lane + j];
-                        v[j] = s;
-                    }
-                    fwht128(v, lane);
-                    float* yo = y + (size_t)p * D + n;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) yo[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
-                    if (wts == nullptr) continue;
-                    __threadfence();
-                    const int r = p / slots;
-                    int last = 0;
-                    if (lane == 0) {
-                        int target = 0;
-                        for (int q = 0; q < slots; ++q) {
-                            const int pe = pick[r * slots + q];
-                            target += pe >= 0 && pe < ep.E;
-                        }
-                        int* c = cnt_d + r * NY_dn + by;
-                        const int before = atomicAdd(c, 1);
-                        last = before == target - 1;
-                        if (last) *c = 0;
-                    }
-                    last = __shfl(last, 0, 32);
-                    if (!last) continue;
-                    __threadfence();
-                    float a4[4] = {0.f, 0.f, 0.f, 0.f};
-                    for (int q = 0; q < slots; ++q) {
-                        const float w = wts[r * slots + q];
-                        const int pq = r * slots + q;
-                        const int pe = pick[pq];
-                        float yv[4] = {0.f, 0.f, 0.f, 0.f};
-                        if ((pe >= 0 && pe < ep.E) || ep.store_y) ld_cg4(y + (size_t)pq * D + n, yv);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) a4[j] = fmaf(w, yv[j], a4[j]);
-                    }
-                    const float* add = reinterpret_cast<const float*>(ep.add);
-                    float* out = reinterpret_cast<float*>(ep.out);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) out[(size_t)r * D + n + j] = add ? a4[j] + add[(size_t)r * D + n + j] : a4[j];
-                }
-            }
-        }
-        if (ph == 0) {
-            __threadfence();
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                const int target = (2 * SK_gu) * ((cu + 15) / 16);
-                int* c = reinterpret_cast<int*>(ep.cnt) + u * NY_gu + by;
-                const int before = atomicAdd(c, 1);
-                last_sh = before == target - 1;
-                if (last_sh) *c = 0;
-            }
-            __syncthreads();
-            if (last_sh) {
-                __threadfence();
-                const int n = by * 128 + 4 * lane;
-                for (int m = wave; m < cu; m += W) {
-                    const int p = member_p(members[u * maxm + m], slots);
-                    float gv[4] = {0.f, 0.f, 0.f, 0.f}, uv[4] = {0.f, 0.f, 0.f, 0.f};
-                    for (int s = 0; s < SK_gu; ++s) {
-                        float tg[4], tu[4];
-                        ld_cg4(Z + ((size_t)(0 * SK_gu + s) * P + p) * I + n, tg);
-                        ld_cg4(Z + ((size_t)(1 * SK_gu + s) * P + p) * I + n, tu);
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            gv[j] += tg[j];
-                            uv[j] += tu[j];
-                        }
-                    }
-                    gateup_act(gv, uv, lane, reinterpret_cast<const __half*>(ep.svh_g), reinterpret_cast<const __half*>(ep.svh_u),
-                               reinterpret_cast<const __half*>(ep.suh_d), e, I, n, ep.limit, ep.act_mode,
-                               reinterpret_cast<__half*>(ep.xd) + (size_t)p * I + n);
-                }
-                __threadfence();
-                __syncthreads();
-                int* ready_cnt = reinterpret_cast<int*>(ep.ready_cnt);
-                if (threadIdx.x == 0)
-                    last_sh = __hip_atomic_fetch_add(ready_cnt + u, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == NY_gu - 1;
-                __syncthreads();
-                if (threadIdx.x == 0 && last_sh) {
-                    ready_cnt[u] = 0;
-                    __threadfence();
-                    st_release(reinterpret_cast<int*>(ep.ready) + u, epoch_v);
-                }
-            }
-        }
-        __syncthreads();  // finish smem / rows_sh / last_sh before next iteration updates task_sh
+    const int wave = threadIdx.x >> 5;
+    int nu, MT, per_gu, per_dn, n_gu, n_all;
+    {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        nu = __builtin_amdgcn_readfirstlane(a->ucount[0]);
+        MT = (a->maxm + 15) / 16;
+        per_gu = (a->I >> 7) * 2 * a->SK_gu * MT;            // tasks a place
+        per_dn = (a->D >> 7) * MT;
+        n_gu = nu * per_gu;
+        n_all = n_gu + nu * per_dn;
     }
-    __syncthreads();
+    if (nu <= 0) return;                                    // every block alike: ctl untouched
+    // gate / up tasks, then down tasks, each kind its own loop (its own registers: one loop's task inlined alone)
+    int t = cp_fused_take(task_sh);
+    for (; t < n_gu; t = cp_fused_take(task_sh)) {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        const tf_ds_exl3_decode_epi ep = a->ep;
+        const int NY = a->I >> 7, SK = a->SK_gu;
+        const int ur = t / per_gu, rem = t % per_gu, by = rem % NY, bz = rem / NY;
+        grouped_cp_task<LO, HI, 1>(nu - 1 - ur, by, bz % MT, (bz / MT) % SK, bz / MT / SK, NY, a->Xg, a->Xu, a->gate_ptr,
+                                   a->up_ptr, a->gate_k2, a->up_k2, a->uids, a->members, a->Z, a->D, a->I, a->P, SK,
+                                   a->maxm, a->slots, ep, reinterpret_cast<int*>(ep.cnt), smem.comp.stage[wave],
+                                   smem.comp.xst[wave], smem.red, rows_sh, last_sh, cp_fused_lane());
+    }
+    for (; t < n_all; t = cp_fused_take(task_sh)) {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        const tf_ds_exl3_decode_epi ep = a->ep;
+        const int NY = a->D >> 7;
+        const int td = t - n_gu, ur = td / per_dn, rem = td % per_dn;
+        const __half* xd = reinterpret_cast<const __half*>(ep.xd);
+        grouped_cp_task<LO, HI, 2>(nu - 1 - ur, rem % NY, rem / NY, 0, 0, NY, xd, xd, a->down_ptr, a->down_ptr, a->down_k2,
+                                   a->down_k2, a->uids, a->members, a->Z, a->I, a->D, a->P, 1, a->maxm, a->slots, ep,
+                                   a->cnt_d, smem.comp.stage[wave], smem.comp.xst[wave], smem.red, rows_sh, last_sh,
+                                   cp_fused_lane());
+    }
     if (threadIdx.x == 0) {
-        const int done = __hip_atomic_fetch_add(ctl + 2, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        int32_t* ctl = cp_fused_args()->ctl;
+        const int done = __hip_atomic_fetch_add(ctl + 1, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (done == (int)gridDim.x - 1) {
-            __hip_atomic_store(ctl + 0, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(ctl + 0, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(ctl + 1, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(ctl + 2, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -2187,8 +2063,10 @@ __device__ __forceinline__ void grouped_cp_fused_body(
         const int32_t* uids, const int32_t* ucount, const int32_t* members,                                             \
         float* Z, int32_t* cnt_d, int32_t* ctl,                                                                         \
         int32_t D, int32_t I, int32_t P, int32_t SK_gu, int32_t maxm, int32_t slots, tf_ds_exl3_decode_epi ep) {        \
-        grouped_cp_fused_body<LO_, HI_>(Xg, Xu, gate_ptr, up_ptr, down_ptr, gate_k2, up_k2, down_k2,                    \
-                                        uids, ucount, members, Z, cnt_d, ctl, D, I, P, SK_gu, maxm, slots, ep);         \
+        (void)Xg, (void)Xu, (void)gate_ptr, (void)up_ptr, (void)down_ptr, (void)gate_k2, (void)up_k2, (void)down_k2;  \
+        (void)uids, (void)ucount, (void)members, (void)Z, (void)cnt_d, (void)ctl, (void)D, (void)I, (void)P;         \
+        (void)SK_gu, (void)maxm, (void)slots, (void)ep;                                                                 \
+        grouped_cp_fused_body<LO_, HI_>(); /* reads them from the kernarg segment (cp_fused_args) */                    \
     }
 TF_DS_EXL3_GROUPED(8, 8)
 TF_DS_EXL3_GROUPED(2, 10)

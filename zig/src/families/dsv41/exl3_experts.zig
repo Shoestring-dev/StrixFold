@@ -479,7 +479,8 @@ pub const DecodeScratch = struct {
     ids: u64, // int32 [maxu], zeros
     count: u64, // int32 [1], zeros
     members: u64, // int32 [maxu * ceil(rows / 128) * 128], -1
-    /// Persistent fused decode work-stealing counters int32 [3] (phase0, phase1, exit), zero-initialized and self-resetting; 0 disables fused path.
+    /// grouped_cp_fused's counters, int32 [4] zeros: [0] the tasks taken, [1] the blocks done (the last block resets
+    /// both); 0: no fused launch (decode takes the two grouped_cp launches).
     fused_ctl: u64 = 0,
 
     /// Bytes of each buffer, in the field order above (xg .. members); maxu = min(rows * slots, E).
@@ -501,7 +502,8 @@ pub const DecodeLaunch = struct {
     args: gpu.Args = .{},
 };
 
-/// Persistent fused decode launch: gate/up + down in one resident grid (up to 120 WGs = 3 WGs/CU on gfx1151).
+/// decode's persistent launch: gate / up's and down's grouped_cp programs as tasks of one counter, on at most
+/// fused_max_wgs blocks (3 a CU on gfx1151's 40: 213-222 VGPRs, 16.3 KiB LDS a block).
 pub const FusedDecodeLaunch = struct {
     range: usize,
     cfg: gpu.Config,
