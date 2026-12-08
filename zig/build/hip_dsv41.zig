@@ -291,6 +291,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     verify.addDirectoryArg(native_kit);
     verify.addArgs(&.{ "--arch", o.arch });
     host_test.dependOn(&verify.step);
+
     const lint = b.addRunArtifact(tool);
     lint.addArg("lint");
     lint.addDirectoryArg(b.path("zig/kernels/hip"));
@@ -379,6 +380,20 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
     }) });
     gpu_test.dependOn(&b.addInstallArtifact(glue_test, .{ .dest_dir = .{ .override = install_test } }).step);
+    // the HIP router against the Triton _route_parts / _route it replaces, both through tri_norm.route (needs the Triton
+    // kit: without -Dhip-triton-kit there is no Triton implementation to compare against, so no such test)
+    if (triton_kit) |_| {
+        const route_kit = buildKit(b, o, tool, "dsv41", &.{.{ "aux.hip", "aux.hsaco" }}, .{ .required = .declared, .triton = triton_kit });
+        gpu_test.dependOn(&b.addInstallDirectory(.{ .source_dir = route_kit, .install_dir = install_test, .install_subdir = "route-kit" }).step);
+        const route_test = b.addExecutable(.{ .name = "tf-dsv41-hip-route-test", .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/tests/dsv41_hip/route_test.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
+        }) });
+        gpu_test.dependOn(&b.addInstallArtifact(route_test, .{ .dest_dir = .{ .override = install_test } }).step);
+    }
     // the vision tower against the host reference, step by step (tools/dsv41-hip/vision-reference's dumps)
     const vision_check = b.addExecutable(.{ .name = "tf-dsv41-vision-check", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/vision_check.zig"),
