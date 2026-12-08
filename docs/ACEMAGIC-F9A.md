@@ -25,7 +25,7 @@ Turn the box on and tap **Del** to open the setup (AMI Aptio). Three items matte
 - **Nothing may suspend.** There is no suspend item in this firmware at all, so this is satisfied by absence. On a
   systemd distribution, mask `sleep.target` anyway.
 
-As found on ours, already correct: IOMMU `Enabled`, AC Power Lose Control `Power On`, Fast Boot `Disabled`,
+As found on the box, already correct: IOMMU `Enabled`, AC Power Lose Control `Power On`, Fast Boot `Disabled`,
 Secure Boot `Disabled`. There is no Above 4G Decoding item and no CSM item, because this firmware is UEFI-only and the
 box has no discrete GPU. Neither appears in the StrixFold docs.
 
@@ -45,7 +45,7 @@ cp /boot/EFI/Void/grubx64.efi /boot/EFI/BOOT/BOOTX64.EFI
 ls -l /boot/EFI/BOOT/BOOTX64.EFI
 ```
 
-Ours booted from that file with no Boot Override, and the firmware listed it as `NVME:UEFI OS` in the fixed boot order.
+The box booted from that file with no Boot Override, and the firmware listed it as `NVME:UEFI OS` in the fixed boot order.
 If a firmware does not start the disk, Boot Override is the fallback path doing its job.
 
 ## 3. The chip and the memory

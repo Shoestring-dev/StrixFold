@@ -70,8 +70,8 @@ ls -l /usr/bin/clevis-encrypt-fido2            # must exist; step 3 needs it on 
 
 `xtools` gives `xchroot` and `xgenfstab`, and Void's own FDE guide uses `xchroot` too.
 
-`/tmp/staging` holds the two files the target needs and nothing produces: `sudoers-enno` (one line,
-`enno ALL=(ALL:ALL) ALL`) and `usb4-link.run` (the script in step 11). Write both with a file tool, not a shell heredoc.
+`/tmp/staging` holds the two files the target needs and nothing produces: `sudoers-<user>` (one line,
+`<user> ALL=(ALL:ALL) ALL`) and `usb4-link.run` (the script in step 11). Write both with a file tool, not a shell heredoc.
 If either is missing, step 8 and step 11 stop rather than installing a broken file.
 
 ## Step 2, partition
@@ -292,10 +292,10 @@ ls /usr/lib/dracut/modules.d/60clevis-pin-fido2/      # module-setup.sh must be 
 
 ```bash
 getent group render || groupadd -r render
-useradd -m -G wheel,audio,video,render -s /bin/bash enno
-passwd enno                                            # you type this
-visudo -c -f /tmp/staging/sudoers-enno || exit 1
-install -m 0440 /tmp/staging/sudoers-enno /etc/sudoers.d/enno
+useradd -m -G wheel,audio,video,render -s /bin/bash <user>
+passwd <user>                                          # you type this
+visudo -c -f /tmp/staging/sudoers-<user> || exit 1
+install -m 0440 /tmp/staging/sudoers-<user> /etc/sudoers.d/<user>
 ```
 
 `render` is not decoration. `strixfold-ct.sh`'s `spec()` exits 1 unless the session's groups include `render`, and

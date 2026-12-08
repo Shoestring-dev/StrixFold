@@ -7,7 +7,7 @@ are in [packaging/podman/](../packaging/podman/). It is a different route to the
 GETTING-STARTED inside the container, with the differences in [section 4](#4-getting-started-inside-the-container).
 
 **This route is not maintained upstream.** StrixFold is built for systemd distributions, and the Fedora route is the
-supported container path. Void works, and nothing here is hard, but the maintainers will not carry it: treat this page
+documented container path. Void works, and nothing here is hard, but the maintainers will not carry it: treat this page
 as a worked example and expect to debug your own box.
 
 ## What runit is, and why this page exists
@@ -217,7 +217,7 @@ Put it in `/usr/local/bin`, not in a shell rc file. Bash reads no rc file at all
 which is exactly how the build scripts run, so an rc-file version works on a zsh box and silently not on a bash one.
 Nothing is shadowed, because Void ships no real `systemd-run`.
 
-**`SPAWN_UNIT=0` in `serve.conf`.** At 1, `serve_lib.sh` starts each rank and its GPU-lock holder as transient user
+**`SPAWN_UNIT=0`, as shipped in `serve.conf`.** At 1, `serve_lib.sh` starts each rank and its GPU-lock holder as transient user
 units through `systemd-run --user`.
 
 ## 5. Limits for builds and input jobs
@@ -248,12 +248,12 @@ three runs; prompt reading is cold, a unique prompt per run so no kept state can
 | | This pair | Published Ryzen AI Halo pair |
 |---|---:|---:|
 | `first_light.sh` code / prose | 69.8 / 40.9 tok/s | 74.5 / 42.4 tok/s |
-| `first_light.sh` prompt reading, 1,838 tokens | 1,282 tok/s | 1,381 tok/s |
+| `first_light.sh` prompt reading, 1,844 tokens | 1,282 tok/s | 1,381 tok/s |
 | Prompt reading, 5,839 tokens | 1,423 tok/s | |
 | Prompt reading, 11,637 tokens | 1,462 tok/s | 1,543 tok/s at 11,594 |
 
 The links trained at Gen 2 (10 Gb/s per lane, two lanes each), which is what the M5 firmware does too. Both cables at
-once carried 19.28 Gb/s with `iperf3`, 9.64 per cable, RTT 0.7 ms. Host tests passed, the kit built 280 of 280 kernels,
+once carried 19.28 Gb/s with `iperf3`, 9.64 per cable, RTT 0.7 ms. Host tests passed, the kit built 280 of 280 variants,
 and the GPU tests passed. From a cold boot `first_light.sh up` was ready in 35 to 51 s.
 
 ## If something goes wrong
