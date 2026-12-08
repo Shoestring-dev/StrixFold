@@ -73,7 +73,7 @@ struct MoeView
     uint64_t experts;                                                         // table form
     uint64_t gptr, uptr, dptr, suh_g, suh_u, svh_g, svh_u, suh_d, svh_d;      // engine form
     uint64_t k2g, k2d;                                                        // engine form: int32 [E] bits x 2
-    uint32_t rows, topk, E, H, I, ldx, ldy, maxjobs, xld, engine, accumulate, xbf16;
+    uint32_t rows, topk, E, H, I, ldx, ldy, maxjobs, xld, engine, accumulate, xbf16, strips;
     float limit;
 };
 
@@ -84,7 +84,7 @@ __device__ __forceinline__ MoeView view_of(const tf_ds_exl3_pf_args& a)
     v.ypart = a.z; v.y = a.out; v.xg = a.xg; v.xu = a.xu;
     v.gptr = a.gate_ptr; v.uptr = a.up_ptr; v.dptr = a.down_ptr; v.suh_g = a.suh_g; v.suh_u = a.suh_u;
     v.svh_g = a.svh_g; v.svh_u = a.svh_u; v.suh_d = a.suh_d; v.svh_d = a.svh_d;
-    v.k2g = a.gate_k2; v.k2d = a.down_k2; v.xbf16 = a.x_fmt == 1;
+    v.k2g = a.gate_k2; v.k2d = a.down_k2; v.xbf16 = (a.x_fmt & 1u) != 0; v.strips = (a.x_fmt & 2u) != 0;
     v.rows = a.r; v.topk = a.slots; v.E = a.e; v.H = a.d; v.I = a.i; v.ldx = a.ldx; v.ldy = a.ldo; v.maxjobs = a.maxjobs;
     v.xld = a.d; v.engine = 1; v.accumulate = a.accumulate; v.limit = a.limit;
     return v;
@@ -708,7 +708,9 @@ __device__ void gu_body(const MoeView& a)
 
     const int m = wave >> 2, wc = wave & 3;
     const int NT = (int) (a.I / 16), KT = (int) (a.H / 16);
-    const AS1 uint32_t* wbase = (m ? gp<const uint32_t>(ep.ut) : gp<const uint32_t>(ep.gt)) + (size_t) (strip * 8 + 2 * wc) * TW;
+    const AS1 uint32_t* wptr = m ? gp<const uint32_t>(ep.ut) : gp<const uint32_t>(ep.gt);
+    const AS1 uint32_t* wbase = a.strips ? (wptr + ((size_t) strip * KT * 8 + 2 * wc) * TW) : (wptr + (size_t) (strip * 8 + 2 * wc) * TW);
+    const size_t kstride = a.strips ? (size_t) 8 * TW : (size_t) NT * TW;
     const AS1 _Float16* xg = gp<const _Float16>(a.xg) + (size_t) jb.first * a.xld;   // rotated rows, sorted order
     const AS1 _Float16* xu = gp<const _Float16>(a.xu) + (size_t) jb.first * a.xld;
     f32x8 acc[2][RBM];
@@ -720,16 +722,16 @@ __device__ void gu_body(const MoeView& a)
     {
         switch (RB)
         {
-            case 1: kloop3<K, 2, 1, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 2: kloop3<K, 2, 2, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            case 3: kloop3<K, 2, 3, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
-            default: kloop3<K, 2, 4, NM>(wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
+            case 1: kloop3<K, 2, 1, NM>(wbase, kstride, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 2: kloop3<K, 2, 2, NM>(wbase, kstride, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            case 3: kloop3<K, 2, 3, NM>(wbase, kstride, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid); break;
+            default: kloop3<K, 2, 4, NM>(wbase, kstride, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, bds[wave], acc, tid);
         }
     }
     else if constexpr (PF_GA_GU)
-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
+        kloop_grb<K, NM>(RB, wbase, kstride, KT, m ? xu : xg, (int) a.xld, n, sts[wave], bds[wave], acc, lane);
     else
-        kloop_rb<K, 2, NM>(RB, wbase, (size_t) NT * TW, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
+        kloop_rb<K, 2, NM>(RB, wbase, kstride, KT, xg, xu, (int) a.xld, n, reinterpret_cast<_Float16*>(smem), m, sts[wave], bds[wave], acc, tid);
     if constexpr (PF_GA_GU) lds_barrier();   // the epilogue's first LDS writes follow every wave's s_asg read
 
     // Epilogue, one row block at a time through LDS (aliases the A buffers; kloop ends on a barrier)
@@ -818,7 +820,10 @@ __device__ void down_body(const MoeView& a)
     if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
 
     const int NT = (int) (a.H / 16), KT = (int) (a.I / 16);
-    const AS1 uint32_t* wbase = gp<const uint32_t>(ep.dt) + (size_t) (sp * 16 + 2 * wave) * TW;
+    const int dstrip = sp * 2 + (wave >> 2);
+    const AS1 uint32_t* wptr = gp<const uint32_t>(ep.dt);
+    const AS1 uint32_t* wbase = a.strips ? (wptr + ((size_t) dstrip * KT * 8 + 2 * (wave & 3)) * TW) : (wptr + (size_t) (sp * 16 + 2 * wave) * TW);
+    const size_t kstride = a.strips ? (size_t) 8 * TW : (size_t) NT * TW;
     const AS1 _Float16* act = gp<const _Float16>(a.act) + (size_t) jb.first * a.I;
     f32x8 acc[2][RBM];
     #pragma unroll
@@ -829,16 +834,16 @@ __device__ void down_body(const MoeView& a)
     {
         switch (RB)
         {
-            case 1: kloop_g3<K, 1, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            case 2: kloop_g3<K, 2, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            case 3: kloop_g3<K, 3, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
-            default: kloop_g3<K, 4, NM>(wbase, (size_t) NT * TW, KT, act, (int) a.I, n, bds[wave], acc, lane);
+            case 1: kloop_g3<K, 1, NM>(wbase, kstride, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            case 2: kloop_g3<K, 2, NM>(wbase, kstride, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            case 3: kloop_g3<K, 3, NM>(wbase, kstride, KT, act, (int) a.I, n, bds[wave], acc, lane); break;
+            default: kloop_g3<K, 4, NM>(wbase, kstride, KT, act, (int) a.I, n, bds[wave], acc, lane);
         }
     }
     else if constexpr (GA)
-        kloop_grb<K, NM>(RB, wbase, (size_t) NT * TW, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
+        kloop_grb<K, NM>(RB, wbase, kstride, KT, act, (int) a.I, n, sts[wave], bds[wave], acc, lane);
     else
-        kloop_rb<K, 1, NM>(RB, wbase, (size_t) NT * TW, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
+        kloop_rb<K, 1, NM>(RB, wbase, kstride, KT, act, act, (int) a.I, n, reinterpret_cast<_Float16*>(smem), 0, sts[wave], bds[wave], acc, tid);
     if constexpr (GA) lds_barrier();
 
     const AS1 _Float16* dsv = gp<const _Float16>(ep.dv) + sp * 256;

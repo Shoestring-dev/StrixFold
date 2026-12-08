@@ -651,7 +651,8 @@ pub fn main(init: std.process.Init) !u8 {
     var cache_file = try cache_dir.openFile(io, cache_name, .{});
     defer cache_file.close(io);
     const sp = try dsv41.prompt2d.split(rank, world); // world 4: the 2D split (prompt2d.zig)
-    var w = try dsv41.weights.load(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null);
+    const expert_strips = if (gpu.backend == .hip) (if (sp.pair == null) try dsv41.weights.expertStripsEnabled(dsv41.hip_load.kitHasExpertStrips(kit)) else false) else false;
+    var w = try dsv41.weights.loadWith(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null, expert_strips);
     defer w.deinit();
     const load_s = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 

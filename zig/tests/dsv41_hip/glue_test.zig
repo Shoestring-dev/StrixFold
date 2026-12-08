@@ -1194,6 +1194,263 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
+/// exl3ExpertPaths' device buffers, freed together.
+const Bufs = struct {
+    gpa: std.mem.Allocator,
+    d: *const gpu.Driver,
+    list: std.ArrayList(gpu.DeviceBuffer) = .empty,
+
+    fn host(b: *Bufs, items: anytype) !u64 {
+        var buf = try gpu.DeviceBuffer.fromHost(b.d, std.mem.sliceAsBytes(items));
+        errdefer buf.free();
+        try b.list.append(b.gpa, buf);
+        return buf.ptr;
+    }
+
+    /// `len` bytes (at least 16) of `byte` in `s`'s order.
+    fn filled(b: *Bufs, s: gpu.Stream, len: usize, byte: u8) !gpu.DeviceBuffer {
+        var buf = try gpu.DeviceBuffer.alloc(b.d, @max(len, 16));
+        errdefer buf.free();
+        try buf.fill8(byte, s.handle);
+        try b.list.append(b.gpa, buf);
+        return buf;
+    }
+
+    fn deinit(b: *Bufs) void {
+        for (b.list.items) |*x| x.free();
+        b.list.deinit(b.gpa);
+    }
+};
+
+/// A random fp16 of magnitude [lo, lo + 1) and random sign.
+fn randHalf(seed: u64, lo: f32) u16 {
+    const m = mix(seed);
+    const u: f32 = @as(f32, @floatFromInt(m >> 40)) / @as(f32, 1 << 24);
+    const v: f32 = if (m & 1 == 0) lo + u else -(lo + u);
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+/// The routed experts' decode and prompt paths on a TP2 rank's shapes (D 5,120, I 1,152, six routed slots and the
+/// shared expert last) over a table of 32 random routed experts at mixed K2 and the shared one (K2 10: range (2, 10),
+/// then K2 12: range (2, 16), the MTP blocks' case): a decode window (1 to 63 rows) through grouped_cp (decode_prep and
+/// two launches) and through grouped_cp_fused (decode_prep and one persistent launch), and a prompt chunk (64 to 300
+/// rows, 64- and 128-row jobs) through pf_experts, each with the trellises in the checkpoint layout [kt, nt] and in
+/// strips [nt / 8, kt, 8] (weights.strips: TF_DS_EXPERT_STRIPS). Every output bit must be the unfused [kt, nt] run's.
+/// Each path's time over repeats that rotate the rows (so the experts' weights come from DRAM) is noted, not graded.
+fn exl3ExpertPaths(r: *Receipt, e: *const Env) !void {
+    const X = dsv41.exl3_experts;
+    const weights = dsv41.weights;
+    const gpa = e.gpa;
+    const d: usize = 5120;
+    const i: usize = 1152;
+    const n_routed: usize = 32;
+    const ne = n_routed + 1;
+    const slots: usize = 7;
+    const rmax: usize = 300;
+    const limit: f32 = 10.0;
+    var xk = try hip_load.exl3Experts(e.kit);
+    defer xk.unload();
+    try r.expect(xk.pf != null, "the kit has no exl3.pf_experts", .{});
+
+    // host inputs shared by both tables: x bf16 [rmax, d], pick int32 and wts fp32 [rmax, slots]
+    const xh = try gpa.alloc(u16, rmax * d);
+    defer gpa.free(xh);
+    for (xh, 0..) |*v, j| {
+        const f: f32 = (@as(f32, @floatFromInt(mix(0xB0 ^ (j << 8)) >> 40)) / @as(f32, 1 << 24)) * 4.0 - 2.0;
+        v.* = bf16Rne(@bitCast(f));
+    }
+    const pick = try gpa.alloc(i32, rmax * slots);
+    defer gpa.free(pick);
+    const wts = try gpa.alloc(f32, rmax * slots);
+    defer gpa.free(wts);
+    for (0..rmax) |row| {
+        var q: usize = 0;
+        var t: u64 = 0;
+        while (q < slots - 1) : (t += 1) {
+            const c: i32 = @intCast(mix((@as(u64, row) << 20) ^ t) % n_routed);
+            if (std.mem.indexOfScalar(i32, pick[row * slots ..][0..q], c) != null) continue;
+            pick[row * slots + q] = c;
+            q += 1;
+        }
+        pick[row * slots + slots - 1] = @intCast(n_routed);
+        for (0..slots) |s| wts[row * slots + s] = @as(f32, @floatFromInt(mix(0xC0FFEE ^ (row * slots + s)) >> 40)) / @as(f32, 1 << 25);
+    }
+
+    var timing = std.ArrayList(u8).empty;
+    defer timing.deinit(gpa);
+    var bad_total: usize = 0;
+    var runs: usize = 0;
+    for ([_]i32{ 10, 12 }, 0..) |shared_k2, variant| {
+        var bs: Bufs = .{ .gpa = gpa, .d = e.d };
+        defer bs.deinit();
+        // K2 by projection (gate, up, down) and expert; gate and up alike (pf_experts' k2_masks)
+        var k2: [3][ne]i32 = undefined;
+        for (0..ne) |x| {
+            const routed = x < n_routed;
+            k2[0][x] = if (!routed) shared_k2 else if (x % 2 == 0) 6 else 8;
+            k2[1][x] = k2[0][x];
+            k2[2][x] = if (!routed) shared_k2 else if (x % 3 == 0) 8 else 6;
+        }
+        var off: [3][ne]usize = undefined;
+        var total: usize = 0;
+        for (0..3) |j| for (0..ne) |x| {
+            off[j][x] = total;
+            total += (if (j < 2) d else i) / 16 * ((if (j < 2) i else d) / 16) * 16 * @as(usize, @intCast(k2[j][x]));
+        };
+        const raw = try gpa.alloc(u8, total);
+        defer gpa.free(raw);
+        {
+            const words = std.mem.bytesAsSlice(u64, raw[0 .. total / 8 * 8]);
+            for (words, 0..) |*w, j| w.* = mix(@as(u64, @intCast(shared_k2)) << 56 ^ j);
+        }
+        const st = try gpa.alloc(u8, total);
+        defer gpa.free(st);
+        for (0..3) |j| for (0..ne) |x| {
+            const kt = (if (j < 2) d else i) / 16;
+            const nt = (if (j < 2) i else d) / 16;
+            const tile = 16 * @as(usize, @intCast(k2[j][x]));
+            weights.strips(raw[off[j][x]..][0 .. kt * nt * tile], st[off[j][x]..][0 .. kt * nt * tile], kt, nt, tile);
+        };
+        const base = [2]u64{ try bs.host(raw), try bs.host(st) };
+        var tab: [2][3]u64 = undefined;
+        for (0..2) |l| for (0..3) |j| {
+            var p: [ne]u64 = undefined;
+            for (0..ne) |x| p[x] = base[l] + off[j][x];
+            tab[l][j] = try bs.host(&p);
+        };
+        var k2t: [3]u64 = undefined;
+        for (0..3) |j| k2t[j] = try bs.host(&k2[j]);
+        var sc_tabs: [6]u64 = undefined; // suh_g, suh_u [ne, d]; svh_g, svh_u, suh_d [ne, i]; svh_d [ne, d]
+        for ([_]usize{ d, d, i, i, i, d }, [_]f32{ 1, 1, 0.5, 0.5, 1, 0.5 }, 0..) |n, lo, j| {
+            const h = try gpa.alloc(u16, ne * n);
+            defer gpa.free(h);
+            for (h, 0..) |*v, q| v.* = if (lo == 1) (if (mix(@as(u64, j) << 48 ^ q) & 1 == 0) 0x3C00 else 0xBC00) else randHalf(@as(u64, j) << 48 ^ q, lo);
+            sc_tabs[j] = try bs.host(h);
+        }
+        var masks: [2]u32 = .{ 0, 0 };
+        var counts: [2][17]u16 = .{ @splat(0), @splat(0) };
+        var k2_gu: [2]u32 = .{ 16, 0 };
+        var k2_d: [2]u32 = .{ 16, 0 };
+        for (0..ne) |x| {
+            const g: u32 = @intCast(k2[0][x]);
+            const dn: u32 = @intCast(k2[2][x]);
+            masks[0] |= @as(u32, 1) << @intCast(g);
+            masks[1] |= @as(u32, 1) << @intCast(dn);
+            counts[0][g] += 1;
+            counts[1][dn] += 1;
+            k2_gu = .{ @min(k2_gu[0], g), @max(k2_gu[1], g) };
+            k2_d = .{ @min(k2_d[0], dn), @max(k2_d[1], dn) };
+        }
+        var ex: [2]weights.Experts = undefined;
+        for (0..2) |l| ex[l] = .{
+            .trellis = base[l], .gate_ptr = tab[l][0], .up_ptr = tab[l][1], .down_ptr = tab[l][2],
+            .gate_k2 = k2t[0], .up_k2 = k2t[1], .down_k2 = k2t[2],
+            .suh_g = sc_tabs[0], .suh_u = sc_tabs[1], .svh_g = sc_tabs[2], .svh_u = sc_tabs[3], .suh_d = sc_tabs[4], .svh_d = sc_tabs[5],
+            .count = ne, .dims = d, .width = i, .k2_gu = k2_gu, .k2_d = k2_d, .k2_masks = masks, .k2_counts = counts,
+            .down_k = i, .down_n = d, .strips = l == 1,
+        };
+        const rg = X.range(@min(k2_gu[0], k2_d[0]), @max(k2_gu[1], k2_d[1]));
+        try r.expect(xk.cp_fused[rg] != null, "no exl3.experts.grouped_cp_fused for K2 range {d}", .{rg});
+
+        const xd = try bs.host(xh);
+        const pickd = try bs.host(pick);
+        const wtsd = try bs.host(wts);
+        const out = [2]gpu.DeviceBuffer{ try bs.filled(e.s, rmax * d * 4, 0), try bs.filled(e.s, rmax * d * 4, 0) };
+        // the decode scratch as prompt.decodeScratch makes it (zeros, members -1), and the fused path's counters
+        const dsz = try X.DecodeScratch.sizes(X.exact_rows, slots, d, i, ne);
+        var dsc: X.DecodeScratch = undefined;
+        dsc.rows = X.exact_rows;
+        dsc.slots = slots;
+        inline for (.{ "xg", "xu", "xd", "z", "y", "cnt_gu", "cnt_d", "epoch", "ready", "ready_cnt", "ids", "count", "members" }, 0..) |f, j|
+            @field(dsc, f) = (try bs.filled(e.s, dsz[j], if (j == 12) 0xff else 0)).ptr;
+        const ctl = (try bs.filled(e.s, 16, 0)).ptr;
+        // the prompt scratch as prompt.zig's Chunk makes it
+        const psz = X.Scratch.sizes(rmax, slots, d, i, ne);
+        var psc: X.Scratch = undefined;
+        psc.rows = rmax;
+        psc.slots = slots;
+        inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j|
+            @field(psc, f) = (try bs.filled(e.s, psz[j], if (j == 8) 0xff else 0)).ptr;
+
+        const Path = struct { name: []const u8, layout: usize, fused: bool };
+        const paths = [_]Path{ .{ .name = "kt_nt", .layout = 0, .fused = false }, .{ .name = "kt_nt fused", .layout = 0, .fused = true }, .{ .name = "strips", .layout = 1, .fused = false }, .{ .name = "strips fused", .layout = 1, .fused = true } };
+        const ref = try gpa.alloc(u32, rmax * d);
+        defer gpa.free(ref);
+        const got = try gpa.alloc(u32, rmax * d);
+        defer gpa.free(got);
+        const R = struct {
+            fn decode(xk_: *const X.Kernels, e_: *const Env, p: Path, exs: [2]weights.Experts, sc0: X.DecodeScratch, ctl_: u64, xd_: u64, pick_: u64, wts_: u64, o: u64, rows: usize, at: usize) !void {
+                var sc = sc0;
+                sc.fused_ctl = if (p.fused) ctl_ else 0;
+                try X.decode(xk_, e_.s, exs[p.layout], sc, xd_ + at * d * 2, d, pick_ + at * slots * 4, wts_ + at * slots * 4, o, rows, limit);
+            }
+        };
+        // decode windows: every path against the unfused checkpoint layout, every output bit
+        for ([_]usize{ 1, 2, 5, 13, 33, 63 }) |rows| {
+            try out[0].fill8(0xA5, e.s.handle);
+            try R.decode(&xk, e, paths[0], ex, dsc, ctl, xd, pickd, wtsd, out[0].ptr, rows, 0);
+            try download(e, out[0], 0, ref[0 .. rows * d]);
+            for (paths[1..]) |p| {
+                try out[1].fill8(0x5A, e.s.handle);
+                try R.decode(&xk, e, p, ex, dsc, ctl, xd, pickd, wtsd, out[1].ptr, rows, 0);
+                try download(e, out[1], 0, got[0 .. rows * d]);
+                const df = diffWords(u32, ref[0 .. rows * d], got[0 .. rows * d], isNan32);
+                runs += 1;
+                if (df.other + df.nan_payload > 0) {
+                    bad_total += 1;
+                    r.note(" K2 {d} decode R {d} {s}: {d} words differ (first {?d});", .{ shared_k2, rows, p.name, df.other + df.nan_payload, df.first });
+                }
+            }
+        }
+        // prompt chunks (pf_experts, 64-row jobs, then 128-row ones at 300 rows): strips against [kt, nt]
+        for ([_]usize{ 64, 130, 300 }) |rows| {
+            for (0..2) |l| {
+                try out[l].fill8(if (l == 0) 0xA5 else 0x5A, e.s.handle);
+                try X.prompt(&xk, e.s, ex[l], psc, xd, d, pickd, wtsd, out[l].ptr, rows, limit);
+                try download(e, out[l], 0, (if (l == 0) ref else got)[0 .. rows * d]);
+            }
+            const df = diffWords(u32, ref[0 .. rows * d], got[0 .. rows * d], isNan32);
+            runs += 1;
+            if (df.other + df.nan_payload > 0) {
+                bad_total += 1;
+                r.note(" K2 {d} prompt R {d} strips: {d} words differ (first {?d});", .{ shared_k2, rows, df.other + df.nan_payload, df.first });
+            }
+        }
+        if (variant != 0) continue;
+        // times (the served K2 range): decode at 1 and 5 rows over eight row sets in turn, prompt at 300 rows
+        var ev0 = try gpu.Event.init(e.d, true);
+        defer ev0.deinit();
+        var ev1 = try gpu.Event.init(e.d, true);
+        defer ev1.deinit();
+        for ([_]usize{ 1, 5 }) |rows| {
+            try timing.print(gpa, " decode R {d}:", .{rows});
+            for (paths) |p| {
+                const reps = 160;
+                for (0..8) |q| try R.decode(&xk, e, p, ex, dsc, ctl, xd, pickd, wtsd, out[1].ptr, rows, q * rows);
+                try ev0.record(e.s);
+                for (0..reps) |q| try R.decode(&xk, e, p, ex, dsc, ctl, xd, pickd, wtsd, out[1].ptr, rows, (q % 8) * rows);
+                try ev1.record(e.s);
+                try ev1.synchronize();
+                try timing.print(gpa, " {s} {d:.1}", .{ p.name, 1000 * try gpu.Event.elapsedMs(ev0, ev1) / reps });
+            }
+            try timing.print(gpa, " us;", .{});
+        }
+        try timing.print(gpa, " prompt R {d}:", .{rmax});
+        for (0..2) |l| {
+            const reps = 12;
+            try X.prompt(&xk, e.s, ex[l], psc, xd, d, pickd, wtsd, out[l].ptr, rmax, limit);
+            try ev0.record(e.s);
+            for (0..reps) |_| try X.prompt(&xk, e.s, ex[l], psc, xd, d, pickd, wtsd, out[l].ptr, rmax, limit);
+            try ev1.record(e.s);
+            try ev1.synchronize();
+            try timing.print(gpa, " {s} {d:.1}", .{ if (l == 0) "kt_nt" else "strips", 1000 * try gpu.Event.elapsedMs(ev0, ev1) / reps });
+        }
+        try timing.print(gpa, " us", .{});
+    }
+    r.note(" {d} comparisons, {d} differ;{s}", .{ runs, bad_total, timing.items });
+    try r.expect(bad_total == 0, "{d} of {d} path / layout runs differ from the unfused [kt, nt] run", .{ bad_total, runs });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1241,6 +1498,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("exl3_expert_paths", exl3ExpertPaths, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

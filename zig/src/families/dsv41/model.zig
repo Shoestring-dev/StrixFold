@@ -417,7 +417,8 @@ pub const Model = struct {
             try edits.?.check(c.layers, c.hidden);
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        const expert_strips = if (gpu.backend == .hip) (if (sp.pair == null) try weights.expertStripsEnabled(hip_load.kitHasExpertStrips(m.kit)) else false) else false;
+        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null, expert_strips);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 

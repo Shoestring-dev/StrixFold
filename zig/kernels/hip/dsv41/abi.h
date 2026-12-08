@@ -164,7 +164,10 @@ TF_DS_ASSERT(sizeof(tf_ds_exl3_rargs) == 392, "tf_ds_exl3_rargs size");
 TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, n) == 384, "n");
 TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, M) == 388, "M");
 
-/* exl3.experts.grouped_cp's epilogue (experts_grouped.cuh DecodeEpi, its defaults: act_mode 1, store_y 1) */
+/* exl3.experts.grouped_cp's epilogue (experts_grouped.cuh DecodeEpi, its defaults: act_mode 1, store_y 1). discard bit 0:
+ * CUDA's L2 discard (no AMD counterpart); bit 1: the trellises in strips [nt / 8, kt, 8] (weights.zig Experts.strips),
+ * else the checkpoint layout [kt, nt]. grouped_cp_fused takes it with ready, ready_cnt and epoch set (its down tasks
+ * wait on their place's gate / up). */
 typedef struct {
     uint64_t pick;
     int32_t E;
@@ -216,7 +219,8 @@ TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pad2) == 140, "pad2");
 /* exl3.pf_experts.* (w-pf's prompt experts, exl3_pf.hip; exl3_experts.zig PfArgs and pfPlan; w-pf's TfDsExl3PfMoeArgs):
  * the experts of one prompt chunk, the shared expert the table's last. Tables as weights.zig Experts: pointer tables
  * int64 [E] to checkpoint-layout trellises, K2 tables int32 [E] (gate's equal up's), suh_g, suh_u [E, d], svh_g,
- * svh_u, suh_d [E, i], svh_d [E, d] fp16 stacked; x [r, ldx] (x_fmt 0 fp16, 1 bf16); ids int32, wts fp32 [r, slots];
+ * svh_u, suh_d [E, i], svh_d [E, d] fp16 stacked; x [r, ldx] (x_fmt bit 0: 0 fp16, 1 bf16; bit 1: the trellises in
+ * strips [nt / 8, kt, 8], weights.zig Experts.strips, else [kt, nt]); ids int32, wts fp32 [r, slots];
  * scratch xg, xu fp16 [r * slots, d], xd fp16 [r * slots, i], z fp32 [r * slots, d], order int32 [r * slots], jobs
  * int32 [3 * maxjobs], meta int32 [2 * 1025]; out fp32 [r, ldo] = (out if accumulate, else 0) then the fma chain over
  * each row's slots in slot order of wts * the slot's output. A gu / down kernel (_k<K2>) runs the jobs of the experts

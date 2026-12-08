@@ -180,7 +180,7 @@ pub const PfArgs = extern struct {
     nmax: u32,
     accumulate: u32, // 0: out = each row's slots, an fma chain from 0 in slot order
     limit: f32,
-    x_fmt: u32, // 0 fp16, 1 bf16
+    x_fmt: u32, // bit 0: 0 fp16 / 1 bf16; bit 1: 0 [kt, nt] / 1 strips [nt/8, kt, 8, w16]
 };
 
 comptime {
@@ -230,7 +230,7 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
             .suh_g = ex.suh_g, .suh_u = ex.suh_u, .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .svh_d = ex.svh_d,
             .x = x, .ids = pick, .wts = wts, .xg = sc.xg, .xu = sc.xu, .xd = sc.xd, .z = sc.z, .order = sc.order, .jobs = sc.jobs, .meta = sc.meta, .out = out,
             .r = @intCast(r), .slots = @intCast(slots), .e = @intCast(e), .d = @intCast(d), .i = @intCast(i), .ldx = @intCast(x_stride), .ldo = @intCast(d),
-            .maxjobs = @intCast(maxjobs), .nmax = @intCast(nm), .accumulate = 0, .limit = limit, .x_fmt = 1,
+            .maxjobs = @intCast(maxjobs), .nmax = @intCast(nm), .accumulate = 0, .limit = limit, .x_fmt = 1 | (@as(u32, @intFromBool(ex.strips)) << 1),
         },
         .nm = if (nm == 128) 1 else 0,
         .grids = .{ 1, (e + 7) / 8, p, @min((r * (d / 4) + 255) / 256, 8192) },
@@ -349,6 +349,7 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
     if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    if (ex.strips) return error.UnsupportedShape; // grouped_mma / grouped_rows expect [kt, nt] layout
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
@@ -587,7 +588,7 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
         .ready = sc.ready,
         .ready_cnt = sc.ready_cnt,
         .epoch = sc.epoch,
-        .discard = @intFromBool(8 * cgu[2] <= 32),
+        .discard = @as(c_int, @intFromBool(8 * cgu[2] <= 32)) | (@as(c_int, @intFromBool(ex.strips)) << 1),
     });
 
     return .{
@@ -633,10 +634,11 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     // 3-stage rings, the last place first; the program completing a (place, 128 columns) sums the splits into the
     // gate / up epilogue (xd); ready/epoch hand-off is needed only when PDL overlaps gate_up and down (CUDA, not HIP)
     const pdl = gpu.features.pdl;
+    const strips_bit: c_int = @as(c_int, @intFromBool(ex.strips)) << 1;
     var gu: gpu.Args = .{};
     for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.z }) |v| gu.add(v);
     for ([_]usize{ d, i, p, cgu[2], r, slots }) |v| i32a(&gu, v);
-    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @intFromBool(8 * cgu[2] <= 32) });
+    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @as(c_int, @intFromBool(8 * cgu[2] <= 32)) | strips_bit });
 
     // down: grid (places, D / 128, member tiles), one split; with PDL waits for its place's ready == epoch, writes
     // its rows' slot outputs to y, and the program completing a (row, 128 columns) combines the row's slots with wts
@@ -644,7 +646,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @as(c_int, @intFromBool(4 * slots <= 32)) | strips_bit });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
@@ -697,6 +699,9 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     try std.testing.expectEqual([4]usize{ 1, 49, 14336, 8192 }, plan.grids);
     try std.testing.expectEqual(@as(u64, 11), plan.args.gate_k2);
     try std.testing.expectEqual(@as(u32, 1), plan.args.x_fmt);
+    var ex_st = ex;
+    ex_st.strips = true;
+    try std.testing.expectEqual(@as(u32, 3), pfPlan(ex_st, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?.args.x_fmt);
     // With k2_counts populated (384 routed at K2=6 + 1 shared at K2=8/10), the shared expert's launch tightens to ceil(r/nm) jobs
     var cnts: [2][17]u16 = .{ @splat(0), @splat(0) };
     cnts[0][6] = 384;
@@ -738,7 +743,10 @@ test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {
     try std.testing.expectEqual(@as(u32, 128), fl.fused.cfg.block.x);
     var ex_mtp = ex;
     ex_mtp.k2_d = .{ 8, 12 };
+    ex_mtp.strips = true;
     const fl_mtp = try decodeFusedLaunches(ex_mtp, small, 0, 5120, 0, 0, 0, 1, 10);
     try std.testing.expectEqual(@as(usize, 2), fl_mtp.fused.range);
     try std.testing.expectEqual(@as(u32, fused_max_wgs), fl_mtp.fused.cfg.grid.x);
+    const ep_ptr = std.mem.bytesAsValue(DecodeEpi, fl_mtp.fused.args.storage[fl_mtp.fused.args.offsets[20]..][0..@sizeOf(DecodeEpi)]);
+    try std.testing.expect((ep_ptr.discard & 2) != 0);
 }

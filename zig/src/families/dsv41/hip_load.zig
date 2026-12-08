@@ -371,6 +371,14 @@ pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
     return k;
 }
 
+/// True when the AMD kit has both prefill prompt experts (exl3.pf_experts.*) and the Batch 4 decode experts
+/// (exl3.experts.grouped_cp_fused), which guarantees strip-layout support in both exl3.hip and exl3_pf.hip.
+pub fn kitHasExpertStrips(kit: *const gpu.Kit) bool {
+    if (kit.find("exl3.pf_experts.count", &.{}) == null) return false;
+    for (kit.entries) |e| if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp_fused")) return true;
+    return false;
+}
+
 /// The routed experts: the seven plain kernels, and the grouped GEMMs by K2 range (exl3_experts.range of {lo, hi}) for
 /// the codebook in use.
 pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {

@@ -61,6 +61,9 @@ pub const Experts = struct {
     shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
     shared_up: [2]u64 = .{ 0, 0 }, // its up and down trellises the same way (the served "moe" fork reads all three)
     shared_down: [2]u64 = .{ 0, 0 },
+    /// True when each expert's gate/up/down trellises were repacked in-memory at load time from [kt, nt, w16] to
+    /// [nt / 8, kt, 8, w16] strips (contiguous 128-column strips in k order; 100% bit-exact).
+    strips: bool = false,
 };
 
 pub const Layer = struct {
@@ -176,6 +179,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    expert_strips: bool = false, // repack eligible expert trellises [kt, nt, w16] -> [nt/8, kt, 8, w16] at load time
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -185,6 +189,9 @@ const Loader = struct {
     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
     span_ns: u64 = 0,
+    repack_layers: usize = 0,
+    repack_bytes: u64 = 0,
+    repack_ns: u64 = 0,
 
     fn deinit(L: *Loader) void {
         L.host.deinit(L.gpa);
@@ -393,36 +400,86 @@ const Loader = struct {
         // the parts below sit together in the cache, expert by expert: read them whole, then visit them in memory
         if (try L.expertSpan(prefixes, pq)) |extent| L.beginSpan(extent[0], extent[1]);
         defer L.endSpan();
-        // sizes first: one buffer, gate trellises of every expert, then up, then down
+        // sizes & shapes first: one buffer, gate trellises of every expert, then up, then down
         const sizes = try L.gpa.alloc(usize, 3 * e_count);
         defer L.gpa.free(sizes);
+        const shapes = try L.gpa.alloc([3]usize, 3 * e_count);
+        defer L.gpa.free(shapes);
         var total: usize = 0;
         for (0..3) |j| for (0..e_count) |e| {
+            const idx = j * e_count + e;
             const key = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr");
-            sizes[j * e_count + e] = try L.src.size(key);
-            total += sizes[j * e_count + e];
+            sizes[idx] = try L.src.size(key);
+            shapes[idx] = try L.shape(key);
+            total += sizes[idx];
         };
+        const k2s = try L.gpa.alloc(i32, 3 * e_count);
+        defer L.gpa.free(k2s);
+        var shapes_ok = true;
+        for (0..3) |j| for (0..e_count) |e| {
+            const idx = j * e_count + e;
+            const t = shapes[idx];
+            k2s[idx] = @intCast(t[2] / 8);
+            if (t[1] % 8 != 0 or t[2] % 8 != 0 or t[0] * t[1] * t[2] * 2 != sizes[idx]) shapes_ok = false;
+        };
+        var k2_masks_ok = true;
+        var mask_gu: u32 = 0;
+        var mask_d: u32 = 0;
+        for (0..e_count) |e| {
+            if (k2s[e] != k2s[e_count + e]) {
+                k2_masks_ok = false;
+                break;
+            }
+            const kg: u32 = @intCast(k2s[e]);
+            const kd: u32 = @intCast(k2s[2 * e_count + e]);
+            if (kg > 16 or kd > 16) {
+                k2_masks_ok = false;
+                break;
+            }
+            mask_gu |= @as(u32, 1) << @intCast(kg);
+            mask_d |= @as(u32, 1) << @intCast(kd);
+        }
+        // Only repack layers that stay exclusively on strip-capable kernels (decode grouped_cp[_fused] and prefill pf_experts).
+        const pf_k2_mask: u32 = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+        const repack_strips = L.expert_strips and shapes_ok and k2_masks_ok and
+            dcols == null and down_k == width and down_n == d and
+            d % 256 == 0 and width % 128 == 0 and (d / 16) % 4 == 0 and (width / 16) % 4 == 0 and
+            e_count <= 1024 and (mask_gu & ~pf_k2_mask) == 0 and (mask_d & ~pf_k2_mask) == 0;
         var buf = try gpu.DeviceBuffer.alloc(L.d, total);
         errdefer buf.free();
         const ptrs = try L.gpa.alloc(u64, 3 * e_count);
         defer L.gpa.free(ptrs);
-        const k2s = try L.gpa.alloc(i32, 3 * e_count);
-        defer L.gpa.free(k2s);
         var at: usize = 0;
         for (0..3) |j| for (0..e_count) |e| {
+            const idx = j * e_count + e;
             const key = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr");
             const tr = try L.entry(key);
-            try buf.upload(at, tr);
-            const t = try L.shape(key);
-            ptrs[j * e_count + e] = buf.ptr + at;
-            k2s[j * e_count + e] = @intCast(t[2] / 8);
-            at += sizes[j * e_count + e];
+            if (repack_strips) {
+                const t = shapes[idx];
+                try L.aux.resize(L.gpa, tr.len);
+                const t0 = switch (L.src) {
+                    .cache => |c| std.Io.Timestamp.now(c.io, .awake),
+                    .shards => null,
+                };
+                strips(tr, L.aux.items, t[0], t[1], t[2] * 2);
+                if (t0) |s0| L.repack_ns += @intCast(s0.durationTo(std.Io.Timestamp.now(L.src.cache.io, .awake)).nanoseconds);
+                try buf.upload(at, L.aux.items);
+            } else {
+                try buf.upload(at, tr);
+            }
+            ptrs[idx] = buf.ptr + at;
+            at += sizes[idx];
         };
+        if (repack_strips) {
+            L.repack_layers += 1;
+            L.repack_bytes += total;
+        }
         try L.w.buffers.append(L.gpa, buf);
         try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.trellis", .{p}), .ptr = buf.ptr, .len = total });
         L.w.bytes += total;
         var x: Experts = undefined;
         x.trellis = buf.ptr;
+        x.strips = repack_strips;
         if (shared_alone) {
             x.shared_gate = .{ 0, 0 };
             x.shared_up = .{ 0, 0 };
@@ -591,11 +648,45 @@ const Loader = struct {
     }
 };
 
+/// TF_DS_EXPERT_STRIPS=1 (opt-in): the experts' trellises repacked at load from the checkpoint layout [kt, nt, w16] to
+/// strips [nt / 8, kt, 8, w16] (strips(); bit-exact: the kernels read the same tiles in the same order). Off unset,
+/// empty or 0: on gfx1151 the strips measured slower in decode (glue_test exl3_expert_paths, TP2 shapes: +3.0% a
+/// 1-row window, +3.5% a 5-row one) and no faster in prompt chunks. `kit_supports`: hip_load.kitHasExpertStrips.
+pub fn expertStripsEnabled(kit_supports: bool) !bool {
+    return expertStripsFrom(if (std.c.getenv("TF_DS_EXPERT_STRIPS")) |v| std.mem.span(v) else null, kit_supports);
+}
+
+fn expertStripsFrom(v: ?[]const u8, kit_supports: bool) !bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    if (!std.mem.eql(u8, s, "1")) {
+        std.log.err("TF_DS_EXPERT_STRIPS must be empty, 0 or 1 (got '{s}')", .{s});
+        return error.BadSetting;
+    }
+    if (!kit_supports) {
+        std.log.err("TF_DS_EXPERT_STRIPS=1 needs a kit with exl3.pf_experts and exl3.experts.grouped_cp_fused", .{});
+        return error.BadSetting;
+    }
+    return true;
+}
+
+test "TF_DS_EXPERT_STRIPS is off unless 1, and 1 needs the kit's strip-aware kernels" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try expertStripsFrom(v, true));
+    try std.testing.expect(try expertStripsFrom("1", true));
+    try std.testing.expectError(error.BadSetting, expertStripsFrom("1", false));
+    try std.testing.expectError(error.BadSetting, expertStripsFrom("yes", true));
+}
+
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadWith(gpa, d, src, c, s, dspark, edits, false);
+}
+
+/// Like load(), with optional load-time in-memory strip repacking for eligible routed/shared experts (`expert_strips`).
+pub fn loadWith(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File, expert_strips: bool) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .expert_strips = expert_strips };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
@@ -627,6 +718,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         };
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+    if (L.repack_layers > 0) std.log.info("dsv41: repacked {d} expert layers ({d:.1} GiB) to strips in {d:.2} s (TF_DS_EXPERT_STRIPS)", .{ L.repack_layers, @as(f64, @floatFromInt(L.repack_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.repack_ns)) / 1e9 });
     return w;
 }
 
@@ -639,6 +731,24 @@ test "strips: each 128-column block's tiles in k order" {
     // block 0: k row 0 tiles 0..7, k row 1 tiles 16..23; block 1: tiles 8..15, then 24..31
     const want = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31 };
     try std.testing.expectEqualSlices(u8, &want, &out);
+    // verify exl3.hip (grouped_cp[_fused]) and exl3_pf.hip (gu_body & down_body) strip addressing match original [kt, nt]
+    const kt = 3;
+    const nt = 32; // 4 strips = 2 pairs of strips (down_body sp=0..1)
+    var s2: [kt * nt]u8 = undefined;
+    for (&s2, 0..) |*x, i| x.* = @intCast(i);
+    var o2: [kt * nt]u8 = undefined;
+    strips(&s2, &o2, kt, nt, 1);
+    for (0..nt / 8) |by| for (0..kt) |k| for (0..8) |u| {
+        const orig = s2[k * nt + by * 8 + u];
+        // grouped_cp / gu_body: base = by * kt * 8 + u, kstride = 8
+        try std.testing.expectEqual(orig, o2[by * kt * 8 + k * 8 + u]);
+    };
+    for (0..nt / 16) |sp| for (0..8) |wave| for (0..kt) |k| for (0..2) |t| {
+        const orig = s2[k * nt + sp * 16 + 2 * wave + t];
+        // down_body: dstrip = sp * 2 + (wave >> 2), wbase = dstrip * kt * 8 + 2 * (wave & 3), kstride = 8
+        const dstrip = sp * 2 + (wave >> 2);
+        try std.testing.expectEqual(orig, o2[dstrip * kt * 8 + 2 * (wave & 3) + t + k * 8]);
+    };
 }
 
 test "rank cache span: entries read whole come back byte for byte, the rest one by one" {
