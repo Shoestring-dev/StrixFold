@@ -15,7 +15,8 @@ usage: $0 COMMAND   (on the host of each box)
   start              start it again after a reboot
   job CMD...         CMD in a throwaway container with CPU and memory limits (builds, input preparation and checks)
                      run from the directory CMD needs; CT_JOB_MEM (16g), CT_JOB_MEM_HIGH (12g; max: no throttle,
-                     a runaway dies at CT_JOB_MEM), CT_JOB_CPUS (8)
+                     a runaway dies at CT_JOB_MEM), CT_JOB_CPUS (8), CT_JOB_LIMITS (auto: limits only where a
+                     delegated cgroup exists, 1: always, 0: never)
   sshd-config ADDR   write node0's sshd configuration, listening on ADDR:2222 (node0: 10.40.0.1)
   sshd ADDR          write it and start that sshd inside the container
   shell              a shell inside the container, in the current directory
@@ -63,10 +64,25 @@ case "${1:-}" in
     shift; [ $# -ge 1 ] || usage
     spec
     tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
-    high=${CT_JOB_MEM_HIGH:-12g}; [ "$high" = max ] || high=$(numfmt --from=iec "$(echo "$high" | tr a-z A-Z)")
-    # --memory is the scopes' MemoryMax and memory.high (bytes) their MemoryHigh; no swap, so the limit stops a runaway.
-    exec podman run --rm "${tty[@]}" "${SPEC[@]}" -w "$PWD" --cpus "${CT_JOB_CPUS:-8}" --memory "${CT_JOB_MEM:-16g}" \
-      --memory-swap "${CT_JOB_MEM:-16g}" --cgroup-conf memory.high="$high" "$IMAGE" "$@" ;;
+    # A limit needs a delegated cgroup: root, or a systemd user manager. Without one crun refuses every limit
+    # ("cannot set limits without cgroups"), so the job runs uncapped rather than failing.
+    want=0
+    case "${CT_JOB_LIMITS:-auto}" in
+      0) ;;
+      1) want=1 ;;
+      *) { [ "$(id -u)" = 0 ] || command -v systemctl >/dev/null 2>&1; } && want=1 ;;
+    esac
+    limits=()
+    if [ "$want" = 1 ]; then
+      high=${CT_JOB_MEM_HIGH:-12g}; [ "$high" = max ] || high=$(numfmt --from=iec "$(echo "$high" | tr a-z A-Z)")
+      # --memory is the scopes' MemoryMax and memory.high (bytes) their MemoryHigh; no swap, so the limit stops a
+      # runaway.
+      limits=(--cpus "${CT_JOB_CPUS:-8}" --memory "${CT_JOB_MEM:-16g}" --memory-swap "${CT_JOB_MEM:-16g}"
+        --cgroup-conf memory.high="$high")
+    else
+      echo "strixfold-ct.sh job: no delegated cgroup here, so no CPU or memory limits (CT_JOB_LIMITS=1 forces them)" >&2
+    fi
+    exec podman run --rm "${tty[@]}" "${SPEC[@]}" -w "$PWD" "${limits[@]}" "$IMAGE" "$@" ;;
   sshd-config) [ $# -ge 2 ] || usage; sshd_config "$2" ;;
   sshd)
     [ $# -ge 2 ] || usage
