@@ -471,7 +471,7 @@ test "multi-CTA aux.markov_race_part + finish run for sampled and greedy HIP ste
     try std.testing.expectEqualStrings("_pick", log.items.items[3].name);
     // greedy with draft_hip uses keys = 0
     const ax: tri_aux.Aux = .{ .markov_race_part = f, .markov_race_finish = f, .draft_hip = true };
-    log.items.clearRetainingCapacity();
+    log.reset();
     try m.steps(.{ .log = &log, .aux = &ax }, lg, out, 4, 1, cfg.dspark_block, 1, sc, .{ .ctx = &ranks, .run = Ranks.run }, null);
     try std.testing.expectEqual(@as(usize, 4), log.items.items.len);
     try std.testing.expectEqualStrings("aux.markov_race_part", log.items.items[1].name);

@@ -270,7 +270,7 @@ pub const RdmaProxy = struct {
         if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
         if (t.status()) |e| return e;
         const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
-        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .row_bytes = row_bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks, .rank = t.rank }) catch {
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .row_bytes = row_bytes, .slot_bytes = t.slot_bytes, .rows = @intCast(rows), .nslot = t.nslot, .deadline = t.deadline_ticks, .rank = t.rank }) catch {
             t.poison(5);
             return error.CollectiveFailed;
         };

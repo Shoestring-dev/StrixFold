@@ -883,9 +883,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit)
-    const sg = if (lay.shared) |sh| linearBytes(sh.w1) else lay.experts.shared_gate;
-    const su = if (lay.shared) |sh| linearBytes(sh.w3) else lay.experts.shared_up;
-    const sd = if (lay.shared) |sh| linearBytes(sh.w2) else lay.experts.shared_down;
+    const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
+    const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
+    const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
 }
 
@@ -1158,7 +1158,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var ntap = cy.ntap;
     var pending: ?u64 = null;
     var pending_fold: ?coll.Coll.Pending = null;
-    const can_fold = probe == null and rd.pt == null and two2d(e) == null and e.ring == null and e.comm.canFold();
+    const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;

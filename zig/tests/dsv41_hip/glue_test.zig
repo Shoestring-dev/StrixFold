@@ -174,6 +174,49 @@ fn f16ToF32(r: *Receipt, e: *const Env) !void {
     try r.expect(bad == 0, "fp16 -> fp32 is not exact", .{});
 }
 
+/// f32_to_bf16 (COLL_DTYPE=bf16's stage) against round to nearest even: every rounding case at the low half's edges, then
+/// random fp32 patterns (denormals, infinities, the largest finite values rounding to infinity), through the 4-wide path
+/// (aligned, with a tail) and the scalar one (input 4 bytes off 16-byte alignment); a NaN must stay a NaN.
+fn f32ToBf16(r: *Receipt, e: *const Env) !void {
+    var vals: std.ArrayList(u32) = .empty;
+    defer vals.deinit(e.gpa);
+    const highs = [_]u16{ 0x0000, 0x0001, 0x007f, 0x0080, 0x3f80, 0x3f81, 0x7f7e, 0x7f7f, 0x7f80, 0x8000, 0x8001, 0xbf80, 0xff7f, 0xff80 };
+    const lows = [_]u16{ 0x0000, 0x0001, 0x7fff, 0x8000, 0x8001, 0xffff };
+    for (highs) |h| for (lows) |l| try vals.append(e.gpa, @as(u32, h) << 16 | l);
+    for (0..1 << 20) |i| try vals.append(e.gpa, @truncate(mix(0xBF16 ^ i)));
+    const n = vals.items.len;
+    var din = try gpu.DeviceBuffer.alloc(e.d, (n + 4) * 4);
+    defer din.free();
+    var dout = try gpu.DeviceBuffer.alloc(e.d, (n + 4) * 2);
+    defer dout.free();
+    const out = try e.gpa.alloc(u16, n);
+    defer e.gpa.free(out);
+    var bad: usize = 0;
+    var nans: usize = 0;
+    for ([_]usize{ 0, 4 }) |off| {
+        try din.upload(off, std.mem.sliceAsBytes(vals.items));
+        try dout.fill8(0xA5, e.s.handle);
+        try e.o.toBf16(e.s, din.ptr + off, dout.ptr, n - 1); // n - 1: the 4-wide path's tail too
+        try download(e, dout, 0, out[0 .. n - 1]);
+        for (vals.items[0 .. n - 1], out[0 .. n - 1], 0..) |v, got, i| {
+            if (isNan32(v)) {
+                nans += 1;
+                if (!isNan16(got)) {
+                    if (bad == 0) r.note(" NaN {x:0>8} gave {x:0>4};", .{ v, got });
+                    bad += 1;
+                }
+                continue;
+            }
+            if (got != bf16Rne(v)) {
+                if (bad == 0) r.note(" {x:0>8} (at {d}, input offset {d}) gave {x:0>4}, want {x:0>4};", .{ v, i, off, got, bf16Rne(v) });
+                bad += 1;
+            }
+        }
+    }
+    r.note("{d} fp32 values through the 4-wide and the scalar path: {d} wrong ({d} NaN inputs stay NaN)", .{ n - 1, bad, nans });
+    try r.expect(bad == 0, "fp32 -> bf16 is not round to nearest even", .{});
+}
+
 /// add2_bf16's inputs: the designed edge cases, then random pairs (raw bit patterns, and partial-sized values).
 fn add2Inputs(gpa: std.mem.Allocator, g0: *std.ArrayList(u32), g1: *std.ArrayList(u32)) !void {
     // round-to-nearest-even at every kind of low half (exact sums: x + 0), both parities, near the top and bottom
@@ -1187,6 +1230,7 @@ pub fn main(init: std.process.Init) !u8 {
     var r: Receipt = .{ .gpa = gpa };
     try r.run("bf16_to_f32", bf16ToF32, &env);
     try r.run("f16_to_f32", f16ToF32, &env);
+    try r.run("f32_to_bf16", f32ToBf16, &env);
     try r.run("add2_bf16", add2Bf16, &env);
     try r.run("scatter_rows", scatterRows, &env);
     try r.run("gather_rows", gatherRows, &env);

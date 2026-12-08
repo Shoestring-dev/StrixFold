@@ -170,6 +170,9 @@ pub const Options = struct {
 };
 
 pub const Model = struct {
+    /// What host readback Model.verify prepares right after round.forward (overlapped with drafter absorbMany).
+    pub const VerifyRead = enum { none, argmax, logits };
+
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
     io: std.Io,
@@ -242,9 +245,6 @@ pub const Model = struct {
     eh: ?prompt.EngramHost = null,
     host_pos: []i64,
     ids64: []i64,
-    /// What host readback Model.verify prepares right after round.forward (overlapped with drafter absorbMany).
-    pub const VerifyRead = enum { none, argmax, logits };
-
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host (backed by pinned logits_buf)
     logits_buf: ?gpu.HostBuffer = null, // pinned host logits buffer for async D2H overlapped with absorbMany

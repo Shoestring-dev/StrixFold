@@ -84,12 +84,18 @@ pub const Log = struct {
         return std.mem.bytesToValue(T, l.items.items[i].hip[0..@sizeOf(T)]);
     }
 
-    pub fn deinit(l: *Log) void {
+    /// Drops the launches kept so far (their copies freed); the list keeps its capacity.
+    pub fn reset(l: *Log) void {
         for (l.items.items) |k| {
             l.gpa.free(k.args);
             l.gpa.free(k.consts);
             l.gpa.free(k.hip);
         }
+        l.items.clearRetainingCapacity();
+    }
+
+    pub fn deinit(l: *Log) void {
+        l.reset();
         l.items.deinit(l.gpa);
     }
 };

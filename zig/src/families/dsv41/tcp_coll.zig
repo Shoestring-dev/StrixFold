@@ -339,8 +339,10 @@ pub const TcpColl = struct {
     }
 
     fn workerLoop(t: *TcpColl) void {
-        const ctx_ok = if (t.ctx.makeCurrent()) |_| true else |_| blk: {
-            _ = t.gpuFail();
+        const ctx_ok = if (t.ctx.makeCurrent()) |_| true else |err| blk: {
+            std.log.warn("tcp_coll: the exchange worker could not make the GPU context current ({s}); collectives fail", .{@errorName(err)});
+            const failed = t.gpuFail();
+            std.debug.assert(failed == error.CollectiveFailed);
             break :blk false;
         };
         var seen: u64 = 0;
