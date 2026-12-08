@@ -17,6 +17,7 @@ for on each.
 | 2 × Minisforum MS-S1 Max | Reported working, with 1M-token context | | |
 | 2 × GMKtec EVO-X2 | Measured by a user, with the links at Gen 2 | | One USB4 port on the front and one on the back: cable front to front and back to back |
 | 2 × Beelink GTR9 Pro | Reported working, two USB4 cables | | |
+| Acemagic F9A + Bosgame M5 | Measured by a user, on Void Linux | [ACEMAGIC-F9A.md](ACEMAGIC-F9A.md) | Links train at Gen 2; UMA frame buffer to its smallest value; ships in Performance power mode, set Balance; no suspend item in the firmware at all; Wi-Fi needs `ieee80211w=2` against a WPA3-SAE-only AP |
 | Minisforum MS-S1 Max + GMKtec EVO-X2 | Reported working | | 40 Gb/s through the MS-S1 Max's USB4 v2 ports, 20 Gb/s through its other USB4 ports |
 
 **Measured** means a run with the bench cases on [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md), where the numbers
