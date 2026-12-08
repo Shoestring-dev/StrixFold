@@ -107,6 +107,14 @@ serve_load() {
   EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   case "$EXPERT_STRIPS" in ""|0|1) ;; *) die "EXPERT_STRIPS must be empty, 0, or 1, not $EXPERT_STRIPS";; esac
+  # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's defaults)
+  L2_PREFETCH_MODE=${L2_PREFETCH_MODE:-} L2_PREFETCH_BLOCKS=${L2_PREFETCH_BLOCKS:-}
+  case "$L2_PREFETCH_MODE" in
+    ""|plain|dlc|line|line_dlc|line256|line256_dlc|slc|glc_slc|glc|nt) ;;
+    *) die "L2_PREFETCH_MODE must be empty or plain, dlc, line, line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt, not $L2_PREFETCH_MODE";;
+  esac
+  [[ $L2_PREFETCH_BLOCKS =~ ^([1-9]|[1-5][0-9]|6[0-4])?$ ]] ||
+    die "L2_PREFETCH_BLOCKS must be empty or 1..64, not $L2_PREFETCH_BLOCKS"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
@@ -268,6 +276,9 @@ serve_env() {
   [ -n "${COLL_DTYPE:-}" ] && [ "$COLL_DTYPE" != f32 ] && SERVE_ENV+=(TF_DS_COLL_DTYPE="$COLL_DTYPE")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   [ -n "${EXPERT_STRIPS:-}" ] && SERVE_ENV+=(TF_DS_EXPERT_STRIPS="$EXPERT_STRIPS")
+  # rank-local, cache state only (the engine reads them in Round.usePrefetch): both ranks' own prefetch streams
+  [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
+  [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
   [ -n "${COPY_CORPUS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TENSORFOLD_COPY_CORPUS="$COPY_CORPUS")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
