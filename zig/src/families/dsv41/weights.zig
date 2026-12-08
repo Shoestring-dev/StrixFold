@@ -653,27 +653,28 @@ const Loader = struct {
 /// empty or 0: on gfx1151 the strips measured slower in decode (glue_test exl3_expert_paths, TP2 shapes: +3.0% a
 /// 1-row window, +3.5% a 5-row one) and no faster in prompt chunks. `kit_supports`: hip_load.kitHasExpertStrips.
 pub fn expertStripsEnabled(kit_supports: bool) !bool {
-    return expertStripsFrom(if (std.c.getenv("TF_DS_EXPERT_STRIPS")) |v| std.mem.span(v) else null, kit_supports);
+    const v: ?[]const u8 = if (std.c.getenv("TF_DS_EXPERT_STRIPS")) |x| std.mem.span(x) else null;
+    return expertStripsFrom(v, kit_supports) catch |err| {
+        switch (err) {
+            error.BadSetting => std.log.err("TF_DS_EXPERT_STRIPS must be empty, 0 or 1 (got '{s}')", .{v.?}),
+            error.NoStripKernels => std.log.err("TF_DS_EXPERT_STRIPS=1 needs a kit with exl3.pf_experts and exl3.experts.grouped_cp_fused", .{}),
+        }
+        return error.BadSetting;
+    };
 }
 
-fn expertStripsFrom(v: ?[]const u8, kit_supports: bool) !bool {
+fn expertStripsFrom(v: ?[]const u8, kit_supports: bool) error{ BadSetting, NoStripKernels }!bool {
     const s = v orelse return false;
     if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
-    if (!std.mem.eql(u8, s, "1")) {
-        std.log.err("TF_DS_EXPERT_STRIPS must be empty, 0 or 1 (got '{s}')", .{s});
-        return error.BadSetting;
-    }
-    if (!kit_supports) {
-        std.log.err("TF_DS_EXPERT_STRIPS=1 needs a kit with exl3.pf_experts and exl3.experts.grouped_cp_fused", .{});
-        return error.BadSetting;
-    }
+    if (!std.mem.eql(u8, s, "1")) return error.BadSetting;
+    if (!kit_supports) return error.NoStripKernels;
     return true;
 }
 
 test "TF_DS_EXPERT_STRIPS is off unless 1, and 1 needs the kit's strip-aware kernels" {
     for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try expertStripsFrom(v, true));
     try std.testing.expect(try expertStripsFrom("1", true));
-    try std.testing.expectError(error.BadSetting, expertStripsFrom("1", false));
+    try std.testing.expectError(error.NoStripKernels, expertStripsFrom("1", false));
     try std.testing.expectError(error.BadSetting, expertStripsFrom("yes", true));
 }
 
