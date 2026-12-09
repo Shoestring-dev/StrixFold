@@ -42,7 +42,12 @@ fresh pair. Tell us where it gets stuck.
 
 New boxes? [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step from two AMD Ryzen AI Halo boxes
 or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Framework Desktops, Minisforum MS-S1 Maxes,
-GMKtec EVO-X2s and Beelink GTR9 Pros: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
+GMKtec EVO-X2s, Beelink GTR9 Pros, and Acemagic F9As paired with Bosgame M5s: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
+
+StrixFold is built for systemd distributions. If you would rather not run systemd, it also works on Void Linux with
+runit: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md) is the container route and [docs/VOID-INSTALL.md](docs/VOID-INSTALL.md)
+is the encrypted install procedure. That route is not maintained upstream, so treat it as a worked example rather than
+a supported platform.
 
 ## Tested on
 
