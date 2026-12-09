@@ -29,6 +29,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const fan_mod = @import("fan.zig");
+const host_wait = @import("host_wait.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
@@ -1488,9 +1489,9 @@ pub const Model = struct {
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
         if (overlap) {
-            try m.ev_head.?.synchronize();
+            try m.syncEvent(m.ev_head.?);
         } else {
-            try m.stream.synchronize();
+            try m.syncStream();
         }
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
@@ -1533,6 +1534,22 @@ pub const Model = struct {
         return @intCast(std.Io.Timestamp.now(m.io, .awake).nanoseconds);
     }
 
+    /// The lanes thread's decode wait for the GPU. With TF_COLL_DECODE_WAIT=mwaitx it polls the stream's (or the head
+    /// event's) completion with an MWAITX timer pause between queries instead of the driver's blocking synchronize; a
+    /// query that succeeds means what synchronize's return means (every queued item finished, its results visible), so
+    /// the work, its order and every value are unchanged. The default (spin) keeps the blocking call exactly as it was.
+    fn syncStream(m: *Model) !void {
+        const p = host_wait.decodePlan();
+        if (!p.mwaitx) return m.stream.synchronize();
+        while (!(try m.stream.done())) host_wait.pauseNs(p, p.poll_ns);
+    }
+
+    fn syncEvent(_: *Model, ev: gpu.Event) !void {
+        const p = host_wait.decodePlan();
+        if (!p.mwaitx) return ev.synchronize();
+        while (!(try ev.done())) host_wait.pauseNs(p, p.poll_ns);
+    }
+
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
@@ -1541,7 +1558,7 @@ pub const Model = struct {
             return m.amax_buf.?.slice(u32)[0..R];
         }
         try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax);
-        try m.stream.synchronize();
+        try m.syncStream();
         return m.amax_buf.?.slice(u32)[0..R];
     }
 
@@ -1551,7 +1568,7 @@ pub const Model = struct {
             return m.logits[0 .. R * m.vocab];
         }
         const d = m.ctx.d;
-        try m.stream.synchronize();
+        try m.syncStream();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
         return m.logits[0 .. R * m.vocab];
     }
@@ -1559,7 +1576,7 @@ pub const Model = struct {
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
         const d = m.ctx.d;
-        try m.stream.synchronize();
+        try m.syncStream();
         const V = m.vocab;
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[r * V ..][0..V]), m.rd.logitsAddr(m.rd.r) + r * V * @sizeOf(f32));
         return m.logits[r * V ..][0..V];

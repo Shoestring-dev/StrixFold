@@ -11,8 +11,9 @@
 //! the peer's call fails promptly too. Deadlines: a call waits up to `arrival_ns` for the peer's first byte, then fails
 //! with Timeout when no byte has moved in either direction for `progress_ns`; a closed peer fails it at once.
 //! The exchange itself always spins on its sockets (that is what makes it fast). The two hand-offs beside it — the
-//! link-1 helper's next half and the caller's wait for it — spin in a decode round and park in a prompt pass, where
-//! there is no round to keep fed (Options.io/wait, host_wait.zig; the site says which).
+//! link-1 helper's next half and the caller's wait for it — spin in a decode round (TF_COLL_DECODE_WAIT=spin, the
+//! default) and use host_wait's primitive in a prompt pass (where there is no round to keep fed) or when the decode
+//! plan asks for it (Options.io/wait/decode; the site says which).
 const std = @import("std");
 const c = std.c;
 const linux = std.os.linux;
@@ -63,10 +64,13 @@ pub const Options = struct {
     stripe_min: usize = 4 << 20,
     /// connect retries for this long while the peer starts listening
     connect_ns: u64 = 300 * std.time.ns_per_s,
-    /// the io a prompt-phase park blocks on (host_wait), and that park's brief spin; null: every wait spins, as the
-    /// tests and a single-link wire do (host_wait.zig; this rank's own, not in the handshake)
+    /// the io the gate waits watch/park on (host_wait), and the plan each phase's wait uses; null: every wait spins,
+    /// as a single-link wire's does (host_wait.zig; this rank's own, not in the handshake)
     io: ?std.Io = null,
-    wait: host_wait.Settings = .{},
+    /// a prompt-phase wait (TF_COLL_PROMPT_WAIT: mwaitx with the CPU's MONITORX/MWAITX, block, or spin)
+    wait: host_wait.Plan = host_wait.spin_plan,
+    /// a decode round's wait (TF_COLL_DECODE_WAIT: spin, the default, or mwaitx)
+    decode: host_wait.Plan = host_wait.spin_plan,
 };
 
 const State = enum(u32) { ok = 0, peer_lost, timeout, mismatch, aborted, socket_failed, closed };
@@ -194,10 +198,17 @@ pub const Wire = struct {
         }
     }
 
-    /// Whether this wire's waits may park: a prompt-phase wait on a wire with an io (host_wait.zig) does; a decode
-    /// round's keeps spinning (it is on the round's critical path), as does a wire with no io (the tests).
+    /// Whether this wire's waits leave their own spin for the gate: a wait with an io and a plan that is not spin does
+    /// (mwaitx watches the gate's count, block parks on it); a decode round's is spin by default and keeps today's
+    /// spinning, as does a wire with no io (the tests).
     fn parks(w: *const Wire) bool {
-        return w.opt.io != null and w.opt.wait.mode == .block;
+        return w.opt.io != null and (w.opt.wait.gated() or w.opt.decode.gated());
+    }
+
+    /// The plan the link-1 helper's idle wait uses: the decode plan when that one is mwaitx (it is shared by both
+    /// phases), else the prompt plan (mwaitx or block), else spin (the old idle window).
+    fn helperPlan(w: *const Wire) host_wait.Plan {
+        return if (w.opt.decode.mwaitx) w.opt.decode else w.opt.wait;
     }
 
     /// Aborts a call in flight, waits up to `ns` for it to leave, stops the link-1 stripe helper, and closes the sockets.
@@ -264,28 +275,30 @@ pub const Wire = struct {
         return w.run(io[0..parts]);
     }
 
-    /// Waits for the helper's half: a bare spin on a decode site (as before), a brief spin then a park on a prompt one.
+    /// Waits for the helper's half: a bare spin on a spin plan (decode's default, as before); otherwise a brief spin,
+    /// then a wait on the gate (a park, or MONITORX/MWAITX on its count) that the helper's completion wakes.
     fn awaitStripe(w: *Wire, gen: u64, prompt: bool) void {
-        if (!(prompt and w.parks())) {
+        const plan = if (prompt) w.opt.wait else w.opt.decode;
+        if (!plan.gated()) {
             while (w.stripe_done.load(.acquire) != gen) std.atomic.spinLoopHint();
             return;
         }
-        var seen = w.gate.seq.load(.acquire);
-        while (w.stripe_done.load(.acquire) != gen) seen = w.gate.wait(w.opt.io.?, seen, w.opt.wait.spin_ns);
+        var seen: u32 = @atomicLoad(u32, &w.gate.seq, .acquire);
+        while (w.stripe_done.load(.acquire) != gen) seen = w.gate.wait(w.opt.io.?, seen, plan);
     }
 
     fn stripeLoop(w: *Wire) void {
         host_wait.nameThread("tf-wire-link1");
         var seen: u64 = 0;
         var idle_since: u64 = 0;
-        var gate_seen: u32 = w.gate.seq.load(.acquire);
+        var gate_seen: u32 = @atomicLoad(u32, &w.gate.seq, .acquire);
         while (w.stripe_stop.load(.acquire) == 0) {
             const gen = w.stripe_gen.load(.acquire);
             if (gen == seen) {
-                // block (default): a brief spin, then park until the next hand-off or the stop (host_wait.zig); spin:
-                // the old 20 ms window, then sleeps
+                // mwaitx: MONITORX/MWAITX on the gate's count (the hand-off's store wakes it at once; a long idle still
+                // parks on the futex); block: parked; spin: the old 20 ms window, then sleeps (host_wait.zig)
                 if (w.parks()) {
-                    gate_seen = w.gate.wait(w.opt.io.?, gate_seen, w.opt.wait.spin_ns);
+                    gate_seen = w.gate.wait(w.opt.io.?, gate_seen, helperPlan(w));
                 } else idleWait(&idle_since);
                 continue;
             }
@@ -738,10 +751,11 @@ fn cpuNs(a: std.posix.rusage, b: std.posix.rusage) u64 {
     return (of(b.utime) + of(b.stime)) - (of(a.utime) + of(a.stime));
 }
 
-test "a prompt-phase exchange parks the link-1 helper: the same bytes, no spinning while it waits, and close joins it" {
+test "a prompt-phase exchange waits on the gate (MONITORX/MWAITX, then a park): the same bytes, no spinning while it waits, and close joins it" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    // an io and block mode: the helper parks after its brief spin, and a hand-off or the stop wakes it (host_wait.zig)
-    const opt: Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 300 * std.time.ns_per_ms, .stripe_min = 64 << 10, .io = std.testing.io, .wait = .{ .mode = .block, .spin_ns = 5 * std.time.ns_per_us } };
+    // an io and a non-spin plan: the helper waits on the gate after its brief spin, and a hand-off, a failure or the
+    // stop wakes it (host_wait.zig); the test's park_after is short so the idle phase below reaches the park
+    const opt: Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 300 * std.time.ns_per_ms, .stripe_min = 64 << 10, .io = std.testing.io, .wait = host_wait.resolve(.{ .mode = .mwaitx, .spin_ns = 5 * std.time.ns_per_us, .park_after_ns = 2 * std.time.ns_per_ms, .fallback = .block }) };
     const fds = try pairs(2);
     var w0 = Wire.fromFds(0, fds[0][0..2], test_epoch, opt);
     var w1 = Wire.fromFds(1, fds[1][0..2], test_epoch, opt);
