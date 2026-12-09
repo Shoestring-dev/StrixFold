@@ -25,6 +25,7 @@ const coll = @import("coll.zig");
 const Fan = @import("fan.zig").Fan;
 const wire = @import("tcp_wire.zig");
 const tcp_coll = @import("tcp_coll.zig");
+const host_wait = @import("host_wait.zig");
 
 const c = std.c;
 pub const max_slots = 16;
@@ -391,6 +392,7 @@ pub const TcpProxy = struct {
     }
 
     fn proxyLoop(t: *TcpProxy) void {
+        host_wait.nameThread("tf-proxy");
         pin(t.proxy_cpu);
         const core: Core = .{
             .shared = t.shared,
@@ -411,6 +413,7 @@ pub const TcpProxy = struct {
     }
 
     fn secondLoop(t: *TcpProxy) void {
+        host_wait.nameThread("tf-proxy2");
         pin(t.proxy_cpu2);
         const code = t.second.run();
         if (code != 0) t.poison(code);
@@ -595,7 +598,6 @@ pub fn envU(name: [:0]const u8, default: u64) !u64 {
 }
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
-    _ = io;
     const d = ctx.d;
     const nslot: u32 = @intCast(try envU("TF_COLL_SLOTS", 8));
     if (nslot < 2 or nslot > max_slots) return error.BadSetting;
@@ -616,7 +618,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     else
         null;
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
-    const host = try tcp_coll.openHost(gpa, ctx, id.rank, se, 0);
+    const host = try tcp_coll.openHost(gpa, io, ctx, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
