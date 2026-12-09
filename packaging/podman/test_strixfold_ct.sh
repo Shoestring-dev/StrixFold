@@ -1,20 +1,23 @@
 #!/bin/bash
 # test_strixfold_ct.sh: the job command's limit decision, without starting a container.
-# Fakes podman so its argv is recorded, then checks the flags per CT_JOB_LIMITS.
+# Fakes podman so its argv is recorded, and id so the render-group gate passes anywhere,
+# then checks the flags per CT_JOB_LIMITS.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CT=$HERE/strixfold-ct.sh
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-id -nG | grep -qw render || { echo "skip: this user is not in the render group"; exit 0; }
-
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/podman" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" > "$PODMAN_ARGS"
 EOF
-chmod +x "$TMP/bin/podman"
+cat > "$TMP/bin/id" <<'EOF'
+#!/bin/sh
+echo "enno render video"
+EOF
+chmod +x "$TMP/bin/podman" "$TMP/bin/id"
 
 run() {  # run CT_JOB_LIMITS=$1, leaving the argv in $TMP/args and stderr in $TMP/err
   PODMAN_ARGS=$TMP/args PATH=$TMP/bin:$PATH CT_JOB_LIMITS=$1 "$CT" job true 2>"$TMP/err"
@@ -34,9 +37,11 @@ grep -qx -- '--cpus' "$TMP/args" || fail "CT_JOB_LIMITS=1 did not pass --cpus"
 grep -qx -- '--memory' "$TMP/args" || fail "CT_JOB_LIMITS=1 did not pass --memory"
 grep -qx -- '--cgroup-conf' "$TMP/args" || fail "CT_JOB_LIMITS=1 did not pass --cgroup-conf"
 
-# auto: limited only where this process's cgroup delegates a subtree.
+# auto: limited only where the user manager's cgroup delegates a subtree, which is where
+# rootless podman creates its scope. The process's own cgroup is not the one that matters.
+um=$(systemctl --user show -p ControlGroup --value 2>/dev/null) || um=
 run auto
-if [ -w "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cgroup.subtree_control" ]; then
+if [ -n "$um" ] && [ -w "/sys/fs/cgroup$um/cgroup.subtree_control" ]; then
   grep -qx -- '--cpus' "$TMP/args" || fail "auto did not limit on a host that delegates a cgroup"
 else
   grep -qx -- '--cpus' "$TMP/args" && fail "auto limited without a delegated cgroup"

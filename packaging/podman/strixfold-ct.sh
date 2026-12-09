@@ -65,12 +65,13 @@ case "${1:-}" in
     spec
     tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
     # A limit needs a delegated cgroup; without one crun refuses it, so the job runs uncapped rather than failing.
-    cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+    # Rootless podman creates its scope under the user manager's cgroup, not this process's, so test that one.
+    um=$(systemctl --user show -p ControlGroup --value 2>/dev/null) || um=
     want=0
     case "${CT_JOB_LIMITS:-auto}" in
       0) ;;
       1) want=1 ;;
-      *) [ -w "/sys/fs/cgroup$cg/cgroup.subtree_control" ] && want=1 ;;
+      *) [ -n "$um" ] && [ -w "/sys/fs/cgroup$um/cgroup.subtree_control" ] && want=1 ;;
     esac
     limits=()
     if [ "$want" = 1 ]; then
