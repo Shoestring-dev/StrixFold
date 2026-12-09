@@ -769,6 +769,7 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        nameThread();
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
@@ -846,6 +847,16 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+/// Names the engine thread "tf-lanes": /proc/<pid>/task/<tid>/comm and top's thread list tell it apart from the
+/// process's own thread and the HTTP threads (PR_SET_NAME, what pthread_setname_np does on Linux; 15 bytes).
+fn nameThread() void {
+    const PR_SET_NAME = 15;
+    var buf: [16]u8 = @splat(0);
+    const name = "tf-lanes";
+    @memcpy(buf[0..name.len], name);
+    _ = std.os.linux.syscall5(.prctl, PR_SET_NAME, @intFromPtr(&buf), 0, 0, 0);
+}
 
 test "a lane host serves the core's own tokens, in order, and cancels between rounds" {
     const gpa = std.testing.allocator;
