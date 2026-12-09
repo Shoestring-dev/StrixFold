@@ -13,7 +13,7 @@ usage: $0 COMMAND   (on the host of each box)
   build              build the image
   create             create and start the serving container; CT_DATA=DIR also mounts DIR (a drive ~/tfp points into)
   start              start it again after a reboot
-  job CMD...         CMD in a throwaway container with CPU and memory limits (builds, input preparation and checks)
+  job CMD...         CMD in a throwaway container with limits where delegated (builds, input preparation and checks)
                      run from the directory CMD needs; CT_JOB_MEM (16g), CT_JOB_MEM_HIGH (12g; max: no throttle,
                      a runaway dies at CT_JOB_MEM), CT_JOB_CPUS (8), CT_JOB_LIMITS (auto: limits only where a
                      delegated cgroup exists, 1: always, 0: never)
@@ -64,23 +64,23 @@ case "${1:-}" in
     shift; [ $# -ge 1 ] || usage
     spec
     tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
-    # A limit needs a delegated cgroup: root, or a systemd user manager. Without one crun refuses every limit
-    # ("cannot set limits without cgroups"), so the job runs uncapped rather than failing.
+    # A limit needs a delegated cgroup; without one crun refuses it, so the job runs uncapped rather than failing.
+    cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
     want=0
     case "${CT_JOB_LIMITS:-auto}" in
       0) ;;
       1) want=1 ;;
-      *) { [ "$(id -u)" = 0 ] || command -v systemctl >/dev/null 2>&1; } && want=1 ;;
+      *) [ -w "/sys/fs/cgroup$cg/cgroup.subtree_control" ] && want=1 ;;
     esac
     limits=()
     if [ "$want" = 1 ]; then
       high=${CT_JOB_MEM_HIGH:-12g}; [ "$high" = max ] || high=$(numfmt --from=iec "$(echo "$high" | tr a-z A-Z)")
-      # --memory is the scopes' MemoryMax and memory.high (bytes) their MemoryHigh; no swap, so the limit stops a
-      # runaway.
+      # --memory is MemoryMax and memory.high (bytes) is MemoryHigh; no swap, so the limit stops a runaway.
       limits=(--cpus "${CT_JOB_CPUS:-8}" --memory "${CT_JOB_MEM:-16g}" --memory-swap "${CT_JOB_MEM:-16g}"
         --cgroup-conf memory.high="$high")
     else
-      echo "strixfold-ct.sh job: no delegated cgroup here, so no CPU or memory limits (CT_JOB_LIMITS=1 forces them)" >&2
+      why="no delegated cgroup here"; [ "${CT_JOB_LIMITS:-auto}" = 0 ] && why="CT_JOB_LIMITS=0"
+      echo "strixfold-ct.sh job: $why; running without CPU or memory limits" >&2
     fi
     exec podman run --rm "${tty[@]}" "${SPEC[@]}" -w "$PWD" "${limits[@]}" "$IMAGE" "$@" ;;
   sshd-config) [ $# -ge 2 ] || usage; sshd_config "$2" ;;

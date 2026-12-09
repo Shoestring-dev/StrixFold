@@ -207,7 +207,9 @@ Open a shell in the container with `strixfold-ct.sh shell` and follow GETTING-ST
 ## 5. Limits for builds and input jobs
 
 `strixfold-ct.sh job CMD` runs CMD from the host in a throwaway container with the same image, devices and mounts as
-the service, limited to 8 CPUs and 16 GiB (throttled from 12 GiB), with no swap. Run it from the directory CMD needs:
+the service, limited to 8 CPUs and 16 GiB (throttled from 12 GiB), with no swap. A limit needs a delegated cgroup,
+which Fedora's systemd user manager provides; where there is none, the job runs uncapped and says so on stderr. Run it
+from the directory CMD needs:
 
 ```bash
 cd ~/tfp/src/TensorFold
@@ -216,7 +218,8 @@ CT_DATA=/data packaging/podman/strixfold-ct.sh job tools/dsv41-hip/zig_build.sh 
 
 `CT_JOB_CPUS`, `CT_JOB_MEM` and `CT_JOB_MEM_HIGH` change the limits; `CT_JOB_MEM_HIGH=max` drops the throttle, so a
 job that runs away is stopped at `CT_JOB_MEM` at once instead of slowing down first. A job over its limit is killed
-(exit 137) and leaves the host's memory alone. The ranks are never limited: they run in the service's container.
+(exit 137) and leaves the host's memory alone. `CT_JOB_LIMITS` overrides the detection: `1` always sets the limits,
+`0` never does. The ranks are never limited: they run in the service's container.
 
 ## Results
 
