@@ -252,6 +252,21 @@ three runs; prompt reading is cold, a unique prompt per run so no kept state can
 | Prompt reading, 5,839 tokens | 1,423 tok/s | |
 | Prompt reading, 11,637 tokens | 1,462 tok/s | 1,543 tok/s at 11,594 |
 
+Cold prefill at the lengths `CONTRIBUTING.md` asks for, with `PROMPT_CACHE_GIB=0` and `PROMPT_DISK_GIB=0` on both
+boxes, exact token arrays, a unique prompt per run, three runs, median. `cached_tokens` was 0 on every run.
+
+| Prompt tokens | Cold prefill |
+|---|---:|
+| 2,048 | 1,239 tok/s |
+| 8,192 | 1,429 tok/s |
+| 32,768 | 1,480 tok/s |
+| 65,536 | 1,473 tok/s |
+| 131,072 | 1,439 tok/s |
+| 1,048,000 | 1,123 tok/s |
+
+The last row is the served window, 1,048,558 tokens, less one reply token. Reading slows at the top of the window,
+which is the bounded replay: the encoder-only chunk stops at the window and the rest is replayed.
+
 The links trained at Gen 2 (10 Gb/s per lane, two lanes each), which is what the M5 firmware does too. Both cables at
 once carried 19.28 Gb/s with `iperf3`, 9.64 per cable, RTT 0.7 ms. Host tests passed, the kit built 280 of 280 variants,
 and the GPU tests passed. From a cold boot `first_light.sh up` was ready in 35 to 51 s.
