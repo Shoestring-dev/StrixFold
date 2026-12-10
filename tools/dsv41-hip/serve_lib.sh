@@ -15,9 +15,11 @@ serve_load() {
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
+  ROCM_PATH=${ROCM_PATH:-}   # optional alternate ROCm install root; empty: the system /opt/rocm
   local v
   # in this order: a path may name one expanded before it ($BUNDLE)
-  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT ROCM_PATH; do eval "$v=\"${!v}\""; done
+  [ -z "$ROCM_PATH" ] || [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
@@ -285,6 +287,8 @@ serve_env() {
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
   [ -n "${PREFILL_CHUNK_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_CHUNK_ROWS="$PREFILL_CHUNK_ROWS")
+  # An alternate ROCm runtime (e.g. 10.1 on a box that has it side by side); empty keeps the system /opt/rocm.
+  [ -n "$ROCM_PATH" ] && SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ROCM_PATH="$ROCM_PATH" HIP_PATH="$ROCM_PATH")
   [ -n "${COLL_DTYPE:-}" ] && [ "$COLL_DTYPE" != f32 ] && SERVE_ENV+=(TF_DS_COLL_DTYPE="$COLL_DTYPE")
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
