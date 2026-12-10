@@ -9,13 +9,14 @@ networking.
 This is a fork of [TensorFold](https://github.com/ashhart/TensorFold) by way of
 [Bertholomus AI's DeepSeek fork](https://github.com/bertholomus/TensorFold). It adds an AMD HIP backend, kernels
 written for Strix Halo (gfx1151), and tensor parallel across two boxes over their USB4 ports. On two Ryzen AI Max+ 395
-machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX Sparks, with the same output quality.
+machines it runs DeepSeek-V4.1-Flash at about 94% of the speed of two NVIDIA DGX Sparks on this fork's six-prompt
+suite (the original StrixFold main benchmark was 72%), with the same output quality.
 
-![One chat: 52.8 tokens per second, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
+![One chat: 68.8 tokens per second for this fork, 52.8 for StrixFold main, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
 
-![Prompt reading: 1,543 tokens per second, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
+![Prompt reading: 1,687 tokens per second for this fork, 1,543 for StrixFold main, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
 
-![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
+![Several chats at once: StrixFold main from 52.8 to 108 tokens per second, this fork from 68.8 to 116.7](docs/img/several-chats.svg)
 
 ## Results
 
@@ -23,10 +24,15 @@ machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX
 |---|---:|---:|---:|
 | DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
 | This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
-| This port now | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
+| StrixFold main, eight-category benchmark (20 Oct 2026) | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
+| **This fork, served 2026-12-10** | **68.8 tok/s** | **1,687 tok/s** | **116.7 tok/s** |
 | 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
 
-- One chat is 72.3% of two DGX Sparks; prompt reading is 70.8%.
+- StrixFold main is 72.3% of two DGX Sparks on one chat and 70.8% on prompt reading; this fork is 94.2% and 77.4%.
+- The StrixFold main row is the original eight-category benchmark. This fork's columns use `hb.py`'s six fixed 400-token
+  prompts for one chat and prompt reading (an 11,667-token prompt), and the same six prompts' concurrency runner for 1–8
+  chats (STREAMS=8 for the eight-chat point; the shipped config is STREAMS=4). The one-chat aggregate is 68.8; the
+  six-prompt category mean is 82.0. The prompt sets differ, so compare rows within their own suite.
 - Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
   about 32 tok/s. Drafting gives exactly the same text either way.
 - Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%

@@ -1,5 +1,11 @@
 # Results
 
+> **This fork (2026-12-10, served build):** one chat **68.8 tok/s** (`hb.py`'s six fixed 400-token prompts; the
+> six-prompt category mean is 82.0), prompt reading **1,687 tok/s** at 11,667 tokens (8K: 1,705; 32K: 1,809), several
+> chats **68.8 / 137.6 / 146.2 / 137.9 / 136.3 / 99.3 / 108.5 / 116.7** for 1–8 (six fixed prompts, 400 tokens,
+> STREAMS=8). The October eight-category tables below are the original StrixFold main benchmarks and are kept for
+> comparison; the prompt sets differ.
+
 Measured on the two boxes described in the README, 18–22 October 2026. Nothing here is projected.
 
 ## How we measure
