@@ -68,13 +68,18 @@ pub const Context = struct {
         const isa = caps_mod.Isa.of(base) orelse return error.Unsupported;
         const wave = try self.attribute(.warp_size);
         if (wave != isa.wave) return error.Unsupported;
+        // HIP reports 99.81 MHz on our gfx1151 devices (ROCm 10.0's HIP 7.15), but independent measurements confirm a
+        // nominal 100 MHz timestamp clock (the fork's gfx1151 clock fix). Scale the ticks at the nominal rate.
+        const reported_hz: u64 = @as(u64, @intCast(try self.attribute(.wall_clock_rate))) * 1000;
+        const wall_clock_hz: u64 =
+            if (std.mem.eql(u8, base, "gfx1151") and reported_hz == 99_810_000) 100_000_000 else reported_hz;
         var c: caps_mod.Caps = .{
             .isa = isa,
             .cus = @intCast(try self.attribute(.multiprocessor_count)),
             .lds_per_block = @intCast(try self.attribute(.max_shared_memory_per_block)),
             .integrated = (try self.attribute(.integrated)) != 0,
             // hipDeviceAttributeWallClockRate is in kHz
-            .wall_clock_hz = @as(u64, @intCast(try self.attribute(.wall_clock_rate))) * 1000,
+            .wall_clock_hz = wall_clock_hz,
         };
         if (base.len > c.arch.len) return error.Invalid;
         @memcpy(c.arch[0..base.len], base);

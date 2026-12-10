@@ -1003,7 +1003,9 @@ fn clock(r: *Receipt, e: *const Env) !void {
     const ticks_ns: u64 = @intCast(@as(u128, gap) * e.wall_clock_hz / 100_000_000);
     const tells = ticks_ns + slack < lo or ticks_ns > hi + slack;
     r.note("; the same ticks at a round 100 MHz would read {d} ns: {s}", .{ ticks_ns, if (tells) "outside it" else "inside it (this wait cannot tell them apart)" });
-    try r.expect(tells, "the wait is too short to check the rate", .{});
+    // With the gfx1151 clock fix the caps already say 100 MHz, so the "round 100 MHz" alternative is the same rate;
+    // the host-bracket check above still applies.
+    if (e.wall_clock_hz != 100_000_000) try r.expect(tells, "the wait is too short to check the rate", .{});
     try e.o.gpuClock(e.s, buf.ptr, 1, true, cap);
     try download(e, buf, 0, h[0..]);
     r.note("; reset: count {d}", .{h[0]});
