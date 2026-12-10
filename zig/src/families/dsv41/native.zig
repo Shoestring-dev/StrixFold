@@ -21,6 +21,10 @@
 //!   TF_DS_GRAPHS=1                              the rounds' stretches as CUDA graphs
 //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
+//!   TF_DS_L2_PREFETCH_MODE=line                its touch flavour (plain, dlc, line, line_dlc, line256,
+//!                                               line256_dlc, slc, glc_slc, glc, nt; default line, one 16-byte touch
+//!                                               a 128-byte line) and TF_DS_L2_PREFETCH_BLOCKS its grid (default 8
+//!                                               for the line flavours, else 40). Cache state only, never a value
 //!   TF_DS_ATTN_SIDE=0                           HIP: no attention side stream (on by default: a compressed layer's
 //!                                               kv source work beside q's linears; the same bytes)
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT

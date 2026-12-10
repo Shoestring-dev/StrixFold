@@ -29,6 +29,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const fan_mod = @import("fan.zig");
+const host_wait = @import("host_wait.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
 const tri_aux = @import("tri_aux.zig");
@@ -36,6 +37,16 @@ const tri_hc = @import("tri_hc.zig");
 const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
+
+/// One startup phase in the rank log: wall seconds, and GiB/s when it moved weights.
+fn logPhase(io: std.Io, t0: std.Io.Timestamp, name: []const u8, bytes: u64) void {
+    const ns: u64 = @intCast(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+    const secs = @as(f64, @floatFromInt(ns)) / 1e9;
+    if (bytes > 0) {
+        const gib = @as(f64, @floatFromInt(bytes)) / (1 << 30);
+        std.log.info("startup: {s}: {d:.2} s ({d:.1} GiB, {d:.1} GiB/s)", .{ name, secs, gib, if (ns > 0) gib / secs else 0 });
+    } else std.log.info("startup: {s}: {d:.2} s", .{ name, secs });
+}
 
 /// What a served request may carry (ADAPTER.md D13): text, or text with images when the vision tower is opened. The
 /// checkpoint's config.json is never changed: a text model keeps its vision_config and simply never opens the tower.
@@ -53,8 +64,10 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 pub const chunk_rows = 2048;
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
-/// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
-pub const frame_protocol = 7;
+/// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
+/// 8 since verify carries the round's head mode (TF_DS_HEAD_ARGMAX); 9 since it also carries the sampled round's
+/// candidate count.
+pub const frame_protocol = 9;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
@@ -82,6 +95,20 @@ pub fn collBf16From(v: ?[]const u8) error{BadSetting}!bool {
     const s = v orelse return false;
     if (s.len == 0 or std.mem.eql(u8, s, "f32")) return false;
     if (std.mem.eql(u8, s, "bf16")) return true;
+    return error.BadSetting;
+}
+
+/// TF_DS_HEAD_ARGMAX (both ranks; the handshake's plan text compares it): 1 or unset = a greedy decode round whose
+/// logits nothing else reads exchanges each rank's vocabulary-half argmax (8 B a row) instead of the full fp32 head
+/// logits; 0 = always the full gather; check = run both and fail the round if the merged ids differ from argmaxRows on
+/// the full logits.
+pub const HeadArgmax = enum { on, off, check };
+
+pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
+    const s = v orelse return .on;
+    if (s.len == 0 or std.mem.eql(u8, s, "1")) return .on;
+    if (std.mem.eql(u8, s, "0")) return .off;
+    if (std.mem.eql(u8, s, "check")) return .check;
     return error.BadSetting;
 }
 
@@ -172,7 +199,7 @@ pub const Options = struct {
 
 pub const Model = struct {
     /// What host readback Model.verify prepares right after round.forward (overlapped with drafter absorbMany).
-    pub const VerifyRead = enum { none, argmax, logits };
+    pub const VerifyRead = enum { none, argmax, logits, candidates };
 
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
@@ -223,6 +250,7 @@ pub const Model = struct {
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     coll_bf16: bool = false, // TF_DS_COLL_DTYPE=bf16 (opt-in): hidden attn/MoE gathers in bf16 (head stays fp32)
+    head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
     window_dir: ?[]const u8 = null,
@@ -249,8 +277,15 @@ pub const Model = struct {
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host (backed by pinned logits_buf)
     logits_buf: ?gpu.HostBuffer = null, // pinned host logits buffer for async D2H overlapped with absorbMany
+    // TF_DS_HEAD_ARGMAX sampled rows: the gathered candidate rows [world, round.max_rows] on the host (pinned), and
+    // whether a rank 0 half held a NaN among topCandidates' first `want` values (the round then ran the full path)
+    cand_buf: ?gpu.HostBuffer = null,
+    cand_fell_back: bool = false,
     amax: u64, // u32 [round.max_rows]: device address of mapped amax_buf (roundArgmax)
     amax_buf: ?gpu.HostBuffer = null, // mapped (HIP: coherent) host buffer written directly by argmaxRows
+    // TF_DS_HEAD_ARGMAX=check: argmaxRows on the full logits, compared with the halves' merge each round
+    amax_ref: u64 = 0,
+    amax_ref_buf: ?gpu.HostBuffer = null,
     ev_head: ?gpu.Event = null, // recorded after round.forward + readback, before absorbMany
     read_ready: VerifyRead = .none, // set by verify when ev_head completed argmax or logits readback
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -299,6 +334,7 @@ pub const Model = struct {
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
+        const t_all = std.Io.Timestamp.now(io, .awake);
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -312,6 +348,8 @@ pub const Model = struct {
         m.img_buf = null;
         m.logits_buf = null;
         m.amax_buf = null;
+        m.amax_ref = 0;
+        m.amax_ref_buf = null;
         m.ev_head = null;
         m.read_ready = .none;
         m.host = std.heap.ArenaAllocator.init(gpa);
@@ -371,6 +409,15 @@ pub const Model = struct {
             return error.BadSetting;
         }
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2 only; elsewhere the full gather is the only path)
+        m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
+        if (gpu.backend != .hip or o.world != 2) {
+            if (m.head_argmax == .check) {
+                std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check needs a TP2 HIP build", .{});
+                return error.BadSetting;
+            }
+            m.head_argmax = .off;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -393,14 +440,17 @@ pub const Model = struct {
         // HIP: the AMD kit first (ADAPTER.md 7.4: every code object checked against its manifest, every kernel this
         // configuration reaches resolved), so a refused kit fails before the weights load, and its manifest's hash is
         // there for the peers' handshake
+        const t_kit = std.Io.Timestamp.now(io, .awake);
         if (gpu.backend == .hip) {
             const caps = try ctx.caps();
             m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
+        logPhase(io, t_kit, "kit and code objects", 0);
 
         // the weights (and the DSpark blocks) from the lane's rank cache
+        const t_cache = std.Io.Timestamp.now(io, .awake);
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
         errdefer m.cache_dir.close(io);
         const cache_name = try rank_cache.find(a, io, m.cache_dir, o.rank, o.world);
@@ -408,6 +458,7 @@ pub const Model = struct {
         errdefer m.ix.deinit();
         m.cache_file = try m.cache_dir.openFile(io, cache_name, .{});
         errdefer m.cache_file.close(io);
+        logPhase(io, t_cache, "rank cache find, open and validate", 0);
         const sp = try fan_mod.split(o.rank, o.world);
         // TF_DS_EDIT: an edit of blocks' wo_b and shared w2 outputs (edit.zig), loaded with the weights; not on 2D
         var edits: ?edit_mod.File = null;
@@ -419,13 +470,16 @@ pub const Model = struct {
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
         const expert_strips = if (gpu.backend == .hip) (if (sp.pair == null) try weights.expertStripsEnabled(hip_load.kitHasExpertStrips(m.kit)) else false) else false;
+        const t_w = std.Io.Timestamp.now(io, .awake);
         m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null, expert_strips);
         errdefer m.w.deinit();
+        logPhase(io, t_w, "weights load", m.w.bytes);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
         // over the links
+        const t_coll = std.Io.Timestamp.now(io, .awake);
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
@@ -438,6 +492,7 @@ pub const Model = struct {
             m.coll = m.nccl.coll();
         } else return error.NoCollective;
         errdefer m.coll.close();
+        logPhase(io, t_coll, "collectives bootstrap and handshake", 0);
         if (o.graphs and !m.coll.capturable) return error.GraphsNeedCapturableCollective;
         // TF_DS_COLL_TIME (coll.Timer): every rank checks the value, rank 0 times its calls (lanes logs them)
         if (try coll.Timer.parseMode(if (std.c.getenv("TF_DS_COLL_TIME")) |v| std.mem.span(v) else null)) |mode| {
@@ -460,6 +515,7 @@ pub const Model = struct {
         errdefer if (gpu.features.verbs_rdma) if (m.ring) |r| r.destroy(gpa);
         errdefer if (m.rdma_mod) |*x| x.unload();
 
+        const t_kern = std.Io.Timestamp.now(io, .awake);
         if (gpu.backend == .cuda) {
             // kernels: the recorded Triton set, the served extension cubins, the torch-op images
             m.set = try gpu.aot.Set.load(gpa, io, d, ctx.device, o.aot_dir orelse try std.fs.path.join(a, &.{ o.kit_dir, "aot" }));
@@ -493,6 +549,7 @@ pub const Model = struct {
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
+        logPhase(io, t_kern, "kernel sets and coverage", 0);
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
@@ -522,6 +579,7 @@ pub const Model = struct {
         if (m.edit_id.len > 0) std.log.info("dsv41: TF_DS_EDIT {s}: {d} projections edited", .{ m.edit_id, n_edits });
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar) for every position a stream reaches
+        const t_rope = std.Io.Timestamp.now(io, .awake);
         const half = c.rope_dim / 2;
         const rope_rows = m.context_cap + round.max_rows + 1;
         m.rope_buf = try gpu.DeviceBuffer.alloc(d, 4 * rope_rows * half * 4);
@@ -540,7 +598,9 @@ pub const Model = struct {
         const tbl = rope_rows * half * 4;
         const rope: prompt.Rope = .{ .cos = m.rope_buf.ptr, .sin = m.rope_buf.ptr + tbl };
         const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 3 * tbl };
+        logPhase(io, t_rope, "rope tables", @intCast(m.rope_buf.len));
 
+        const t_setup = std.Io.Timestamp.now(io, .awake);
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
@@ -599,10 +659,14 @@ pub const Model = struct {
                 m.dr.?.graphs = &m.pgraphs.?;
             }
         }
+        logPhase(io, t_setup, "pool, prompt, round and drafter setup", 0);
+        const t_sync = std.Io.Timestamp.now(io, .awake);
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        logPhase(io, t_sync, "warm-up sync", 0);
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
+        const t_engram = std.Io.Timestamp.now(io, .awake);
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -630,6 +694,7 @@ pub const Model = struct {
                 m.eh.?.paio = m.paio;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
+        logPhase(io, t_engram, "engram tables", 0);
 
         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
         if (gpu.features.vision and c.vision and o.modalities == .text_image) {
@@ -654,6 +719,17 @@ pub const Model = struct {
             m.amax_buf = null;
         };
         m.amax = try m.amax_buf.?.device();
+        if (m.head_argmax == .check) {
+            m.amax_ref_buf = if (comptime gpu.backend == .hip)
+                try gpu.HostBuffer.allocFlags(d, round.max_rows * 4, .{ .mapped = true, .coherent = true })
+            else
+                try gpu.HostBuffer.allocMapped(d, round.max_rows * 4);
+            m.amax_ref = try m.amax_ref_buf.?.device();
+            errdefer if (m.amax_ref_buf) |*b| {
+                b.free();
+                m.amax_ref_buf = null;
+            };
+        }
         m.ev_head = try gpu.Event.init(d, false);
         errdefer if (m.ev_head) |*ev| {
             ev.deinit();
@@ -665,6 +741,13 @@ pub const Model = struct {
             m.logits_buf = null;
         };
         m.logits = m.logits_buf.?.slice(f32);
+        m.cand_buf = try gpu.HostBuffer.alloc(d, round.max_rows * sp.world * round.cand_stride);
+        errdefer if (m.cand_buf) |*b| {
+            b.free();
+            m.cand_buf = null;
+        };
+        m.cand_fell_back = false;
+        logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
 
@@ -673,7 +756,9 @@ pub const Model = struct {
         m.stream.synchronize() catch {};
         if (m.ev_head) |*ev| ev.deinit();
         if (m.amax_buf) |*b| b.free();
+        if (m.amax_ref_buf) |*b| b.free();
         if (m.logits_buf) |*b| b.free();
+        if (m.cand_buf) |*b| b.free();
         if (m.dr) |*dr| dr.deinit();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
@@ -769,6 +854,7 @@ pub const Model = struct {
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
             .coll_bf16 = m.coll_bf16,
+            .head_argmax = m.head_argmax,
         });
         return id;
     }
@@ -800,6 +886,7 @@ pub const Model = struct {
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" after hc_inline=, only when not the default
         coll_bf16: bool = false, // TF_DS_COLL_DTYPE=bf16: " coll_dtype=bf16" last, only when on
+        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -808,13 +895,19 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
+        const ha = switch (p.head_argmax) {
+            .on => "",
+            .off => " head_argmax=0",
+            .check => " head_argmax=check",
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
             if (p.coll_bf16) " coll_dtype=bf16" else "",
+            ha,
         });
     }
 
@@ -1436,14 +1529,26 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts. `read`: when non-profiling and not .none, enqueue
     /// argmax (into mapped amax_buf) or async logits D2H (into pinned logits_buf) before absorbMany and synchronize on
-    /// ev_head so host verification overlaps absorbMany.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead) !void {
+    /// ev_head so host verification overlaps absorbMany. `head`: the round's head mode (round.HeadMode, the caller's
+    /// decision: .full when any row's consumer reads the full logits); TF_DS_HEAD_ARGMAX=off forces .full and =check runs
+    /// the full gather beside the halves' merge and compares the two.
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
+        m.cand_fell_back = false;
+        m.rd.head = if (m.head_argmax == .off) .full else switch (head) {
+            .argmax => if (m.head_argmax == .check) .check else .argmax,
+            .candidates => if (m.head_argmax == .check) .check_candidates else .candidates,
+            else => head,
+        };
+        m.rd.want = @intCast(@min(rows.want, std.math.maxInt(u8)));
+        m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
+        if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1462,11 +1567,17 @@ pub const Model = struct {
                 m.clk_rounds += 1;
             }
         }
-        const overlap = !m.prof and read != .none and m.ev_head != null;
+        const cand = m.rd.head == .candidates or m.rd.head == .check_candidates;
+        const overlap = !m.prof and (read != .none or cand) and m.ev_head != null;
         if (overlap) {
+            if (cand) {
+                const bytes = R * e.world * round.cand_stride;
+                const dev: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.hcr, .len = bytes };
+                try dev.downloadAsync(0, m.cand_buf.?.bytes[0..bytes], m.stream.handle);
+            }
             switch (read) {
-                .none => unreachable,
-                .argmax => try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax),
+                .none, .candidates => {},
+                .argmax => if (m.rd.head == .full) try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax), // (else the round's head wrote it)
                 .logits => {
                     const bytes = R * m.vocab * @sizeOf(f32);
                     const dev: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.logitsAddr(R), .len = bytes };
@@ -1488,15 +1599,66 @@ pub const Model = struct {
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
         if (overlap) {
-            try m.ev_head.?.synchronize();
+            try m.syncEvent(m.ev_head.?);
         } else {
-            try m.stream.synchronize();
+            try m.syncStream();
         }
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
-        if (overlap) m.read_ready = read;
+        if (m.rd.head == .check) try m.checkHeadArgmax(R);
+        if (cand) {
+            // the candidate rows (this rank's and the peer's) are on the host now: rank 0's first `want` values held a
+            // NaN, which today's topCandidates would let contaminate the row, so run the full gather instead
+            if (!overlap) {
+                const bytes = R * e.world * round.cand_stride;
+                try gpu.copyD2H(m.ctx.d, m.cand_buf.?.bytes[0..bytes], m.rd.hcr);
+            }
+            var flagged = false;
+            for (0..e.world) |k| {
+                for (0..R) |r| {
+                    if (round.candFlag(m.cand_buf.?.bytes, k, R, r) != 0) flagged = true;
+                }
+            }
+            if (flagged) {
+                m.cand_fell_back = true;
+                if (m.rd.head == .candidates) {
+                    try m.fullHeadGather(R);
+                } else if (!(overlap and read == .logits)) {
+                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logitsAddr(R));
+                }
+            }
+        }
+        if (overlap and read != .none) m.read_ready = read else if (m.cand_fell_back) m.read_ready = .logits;
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    /// TF_DS_HEAD_ARGMAX's sampled rows when rank 0's half held a NaN in topCandidates' first `want` values (the rare
+    /// path that keeps today's sampler exact): the full head gather of this round's still-live half `rd.hl` into the
+    /// usual buffers, then its rows on the host.
+    fn fullHeadGather(m: *Model, R: usize) !void {
+        const e = &m.eng;
+        if (e.world != 2) return error.NotPortedYet;
+        const hn = e.w.head.n;
+        const hl = e.sendOf(m.rd.hl, m.rd.hg, R * hn * @sizeOf(f32));
+        try e.gatherF32(hl, m.rd.hg, R * hn, .at(.round_head, e.w.layers.len));
+        if (R > 1) {
+            for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
+        }
+        try m.syncStream();
+        try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
+    }
+
+    /// TF_DS_HEAD_ARGMAX=check: the halves' merged tokens against argmaxRows on the full logits (both written before
+    /// the stream synchronized); a difference fails the round loudly.
+    fn checkHeadArgmax(m: *Model, R: usize) !void {
+        const got = m.amax_buf.?.slice(u32)[0..R];
+        const want = m.amax_ref_buf.?.slice(u32)[0..R];
+        for (got, want, 0..) |g, w, r| {
+            if (g == w) continue;
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: row {d}: the halves' merge gives {d}, argmaxRows on the full logits {d}", .{ r, g, w });
+            return error.HeadArgmaxMismatch;
+        }
     }
 
     /// The scheduler's cost profile (lane admission and draft depth): the measured one when TF_DS_ROUND_MS /
@@ -1533,6 +1695,22 @@ pub const Model = struct {
         return @intCast(std.Io.Timestamp.now(m.io, .awake).nanoseconds);
     }
 
+    /// The lanes thread's decode wait for the GPU. With TF_COLL_DECODE_WAIT=mwaitx it polls the stream's (or the head
+    /// event's) completion with an MWAITX timer pause between queries instead of the driver's blocking synchronize; a
+    /// query that succeeds means what synchronize's return means (every queued item finished, its results visible), so
+    /// the work, its order and every value are unchanged. The default (spin) keeps the blocking call exactly as it was.
+    fn syncStream(m: *Model) !void {
+        const p = host_wait.decodePlan();
+        if (!p.mwaitx) return m.stream.synchronize();
+        while (!(try m.stream.done())) host_wait.pauseNs(p, p.poll_ns);
+    }
+
+    fn syncEvent(_: *Model, ev: gpu.Event) !void {
+        const p = host_wait.decodePlan();
+        if (!p.mwaitx) return ev.synchronize();
+        while (!(try ev.done())) host_wait.pauseNs(p, p.poll_ns);
+    }
+
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
@@ -1540,26 +1718,50 @@ pub const Model = struct {
             m.read_ready = .none;
             return m.amax_buf.?.slice(u32)[0..R];
         }
+        if (m.rd.head != .full) { // TF_DS_HEAD_ARGMAX: the round's head merged the halves' argmax into amax
+            try m.syncStream();
+            return m.amax_buf.?.slice(u32)[0..R];
+        }
         try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax);
-        try m.stream.synchronize();
+        try m.syncStream();
         return m.amax_buf.?.slice(u32)[0..R];
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+        if (m.rd.head != .full and m.rd.head != .check_candidates and !m.cand_fell_back) return error.NoFullLogits; // (a greedy round nothing else reads took the halves' argmax)
         if (m.read_ready == .logits) {
             m.read_ready = .none;
             return m.logits[0 .. R * m.vocab];
         }
         const d = m.ctx.d;
-        try m.stream.synchronize();
+        try m.syncStream();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
         return m.logits[0 .. R * m.vocab];
     }
 
+    /// TF_DS_HEAD_ARGMAX's sampled round candidates on the host (after verify): the recv buffer [world, R] rows of
+    /// round.cand_stride bytes, each rank's `want` (value, local id) pairs merging with round.mergeCandidates.
+    pub fn roundCandidates(m: *Model, R: usize) ![]const u8 {
+        if (m.rd.head != .candidates and m.rd.head != .check_candidates) return error.NoCandidates;
+        return m.cand_buf.?.bytes[0 .. R * m.eng.world * round.cand_stride];
+    }
+
+    /// The round's effective head mode (TF_DS_HEAD_ARGMAX=off forces .full; =check runs both paths).
+    pub fn headMode(m: *const Model) round.HeadMode {
+        return m.rd.head;
+    }
+
+    /// Whether a candidate round's rank 0 half held a NaN in topCandidates' first `want` values: verify then ran the
+    /// full gather, and the round's draws come from roundLogits.
+    pub fn headFellBack(m: *const Model) bool {
+        return m.cand_fell_back;
+    }
+
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
+        if (m.rd.head != .full and m.rd.head != .check_candidates and !m.cand_fell_back) return error.NoFullLogits;
         const d = m.ctx.d;
-        try m.stream.synchronize();
+        try m.syncStream();
         const V = m.vocab;
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[r * V ..][0..V]), m.rd.logitsAddr(m.rd.r) + r * V * @sizeOf(f32));
         return m.logits[r * V ..][0..V];
@@ -1715,6 +1917,42 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(null));
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(""));
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom("1"));
+    try std.testing.expectEqual(HeadArgmax.off, try headArgmaxFrom("0"));
+    try std.testing.expectEqual(HeadArgmax.check, try headArgmaxFrom("check"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("2"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("on"));
+    const di = @import("disk_identity.zig");
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
+    var ob: [512]u8 = undefined;
+    const on = try Model.planText(&ob, p);
+    try std.testing.expectEqualStrings(stock, on); // the default: today's text, byte for byte
+    var nb: [512]u8 = undefined;
+    p.head_argmax = .off;
+    const off = try Model.planText(&nb, p);
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=0", off);
+    p.head_argmax = .check;
+    const chk = try Model.planText(&nb, p);
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=check", chk);
+    // the two ranks must agree: each mode names a different plan, and so a different sf-disk namespace
+    const a = std.testing.allocator;
+    var parts: di.Parts = .{ .rank = 0, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "k", .hip_runtime = 1, .arch = "gfx1151", .plan = on, .engram = "none", .token_map = "none", .ds_kit = "d", .window = 128, .snap_bytes = 1, .planes = "" };
+    const id_on = try di.identityText(a, parts);
+    defer a.free(id_on);
+    parts.plan = chk;
+    const id_chk = try di.identityText(a, parts);
+    defer a.free(id_chk);
+    try std.testing.expect(!std.mem.eql(u8, id_on, id_chk));
 }
 
 test "TF_DS_COLL_DTYPE: default f32 keeps stock plan/namespace; opt-in bf16 isolates both" {

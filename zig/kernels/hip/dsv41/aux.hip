@@ -289,6 +289,127 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_indices(const 
     }
 }
 
+// A sampled row's head-half candidates (HEAD_ARGMAX sampled rows): this half's `want` largest non-NaN logits, as
+// (value, local id) pairs in no particular order (the host merges the two ranks' lists and orders them). The set is
+// torch.topk's for a total key whose high half is the logit's ordered bits (-0 as +0, as tf_ds_score_hi) and whose low
+// half is the inverted local id: equal values go to the lower id, exactly sampling.topCandidates' `before` order. NaN
+// values are skipped (topCandidates never takes one from a half after its first `want` indices); `first` marks the half
+// holding vocabulary index 0, whose first `want` values' NaNs can contaminate topCandidates: those set the row's flag
+// and the host runs the full path instead. out is a [rows] row stride `stride` bytes: a u64 flag at offset 0, then
+// `want` pairs (an unused pair is (-inf, 0xffffffff)). One block of 1024 threads a row; the set is found by
+// topk_i64's radix select over the 64-bit keys, computed from the row here instead of read from a key buffer.
+struct tf_ds_aux_cand {
+    float v;
+    uint32_t id;
+};
+
+__device__ __forceinline__ uint32_t tf_ds_head_key_hi(float x) {
+    unsigned int bits = __float_as_uint(x);
+    if (bits == 0x80000000u) bits = 0u;                        // + 0.0
+    const int sb = (int)bits;
+    const int ordered = sb < 0 ? (sb ^ 0x7FFFFFFF) : sb;
+    return ((uint32_t)ordered) ^ 0x80000000u;
+}
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_head_topk(const float* logits, uint64_t ld, int32_t n,
+                                                                       int32_t first, int32_t want, uint8_t* out,
+                                                                       uint64_t stride) {
+    __shared__ unsigned int hist[256];
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s, count_s, avail_s;
+    __shared__ unsigned int flag_s;
+    const float* row = logits + (uint64_t)blockIdx.x * ld;
+    uint8_t* orow = out + (uint64_t)blockIdx.x * stride;
+    tf_ds_aux_cand* cand = reinterpret_cast<tf_ds_aux_cand*>(orow + 8);
+    const float ninf = -__int_as_float(0x7f800000);
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        avail_s = 0;
+        flag_s = 0u;
+        count_s = 0;
+    }
+    __syncthreads();
+    int lc = 0, lf = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v != v) {
+            if (first && i < want) lf = 1;                    // topCandidates' first `want` indices, rank 0's half
+        } else {
+            lc++;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        lc += __shfl_down(lc, off, 32);
+        lf |= __shfl_down(lf, off, 32);
+    }
+    if ((tid & 31) == 0) {
+        atomicAdd(&avail_s, lc);
+        if (lf) atomicOr(&flag_s, 1u);
+    }
+    __syncthreads();
+    const int avail = avail_s;
+    const int k = want < avail ? want : avail;
+    if (tid == 0) *reinterpret_cast<uint64_t*>(orow) = (uint64_t)flag_s;
+    for (int j = k + tid; j < want; j += blockDim.x) {
+        cand[j].v = ninf;
+        cand[j].id = 0xFFFFFFFFu;
+    }
+    if (k <= 0) return;
+    if (tid == 0) {
+        prefix_s = 0;
+        mask_s = 0;
+        want_s = k;
+        done_s = 0;
+        count_s = 0;
+    }
+    __syncthreads();
+    for (int d = 7; d >= 0; --d) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        if (done_s) break;
+        const uint64_t prefix = prefix_s, mask = mask_s;
+        for (int i = tid; i < n; i += blockDim.x) {
+            const float v = row[i];
+            if (v != v) continue;
+            const uint64_t u = ((uint64_t)tf_ds_head_key_hi(v) << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int w = want_s;
+            int b, above;
+            topk_bin(hist, w, b, above);
+            if (tid == 0) {
+                const int rest = w - above;                    // keys wanted from bin b
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << (8 * d));
+                mask_s = mask | (0xffull << (8 * d));
+                done_s = (int)hist[b] == rest;                 // bin b holds exactly the keys still wanted
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t prefix = prefix_s, mask = mask_s;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v != v) continue;
+        const uint64_t u = ((uint64_t)tf_ds_head_key_hi(v) << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+        if ((u & mask) >= prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) {
+                cand[at].v = v;
+                cand[at].id = (uint32_t)i;
+            }
+        }
+    }
+    __syncthreads();
+    const int got = count_s;
+    for (int j = got + tid; j < k; j += blockDim.x) {          // (a half with fewer non-NaN values than `want`)
+        cand[j].v = ninf;
+        cand[j].id = 0xFFFFFFFFu;
+    }
+}
+
 // The indexer's selection when its top-k takes every key it scans (nb <= index_topk): kernels.topk_indices of all nb
 // keys is 0 .. nb - 1 whatever the scores, then the visible mask: out[r, j] = j if j < vis[r] else -1. vis [rows] int64,
 // out [rows, nb] int64; grid (blocks, rows).
@@ -507,13 +628,16 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_aux_hc_mean4(const tf_ds
 }
 
 // Cody-Waite exp(x) matching tri_kernels.py _exp_rr bit-for-bit: NaN-preserving clamp [-150, 100], degree-7 Horner
-// polynomial on r = x - n*ln2, scaled by ldexpf(p, (int)n) (same OCML ldexpf as Triton libdevice.ldexp).
+// polynomial on r = x - n*ln2, scaled by ldexpf(p, (int)n) (same OCML ldexpf as Triton libdevice.ldexp). Triton's
+// backend fuses x * log2(e) + 0.5 into one fma (AllowFPOpFusion::Fast: an fmul feeding an fadd contracts, the kit's
+// disassembly is v_fma_f32 log2e, x, 0.5), so n comes from a single-rounded fma here too: rounding the product first
+// moves n by one for about one logit in 10^6 and doubles that expert's score.
 __device__ __forceinline__ float tf_ds_exp_rr(float x) {
     if (x == x) {
         if (x < -150.0f) x = -150.0f;
         else if (x > 100.0f) x = 100.0f;
     }
-    const float n = floorf(__fadd_rn(__fmul_rn(x, (float)1.4426950408889634), 0.5f));
+    const float n = floorf(__fmaf_rn(x, (float)1.4426950408889634, 0.5f));
     float r = fmaf(n, -0.693145751953125f, x);
     r = fmaf(n, -1.4286068203094172e-06f, r);
     float p = fmaf(r, (float)(1.0 / 5040.0), (float)(1.0 / 720.0));
@@ -526,11 +650,144 @@ __device__ __forceinline__ float tf_ds_exp_rr(float x) {
     return ldexpf(p, (int)n);
 }
 
-// MoE router score sqrt(softplus(lg)) matching tri_kernels.py _sqrt_softplus bit-for-bit (OCML log1pf + IEEE sqrtf).
+// The hardware reciprocal, as llvm.amdgcn.rcp.f32 lowers.
+__device__ __forceinline__ float tf_ds_rcp(float x) {
+    float r;
+    asm("v_rcp_f32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+// libdevice's log1pf (Triton's libdevice.log1p) as the kit's LLVM IR has it: frexp of s = x + 1 (the exponent from a
+// double widening, the mantissa in f32), a double-float argument reduction, a compensated division by a hardware
+// reciprocal, the atanh polynomial in r^2 and a final double-float addition -- every operation, constant and order the
+// IR's, with the explicit fma's it has. The plain multiply-adds are left for the compiler to fuse, with the same
+// contract(fast) policy Triton compiles with (AllowFPOpFusion::Fast): the kit's disassembly shows the backend fusing
+// even the multiply of a same-valued operand, e.g. q0 + rcp * rest becomes one v_fmac, and fusing only some of them by
+// hand would round differently. HIP's log1pf is OCML's own implementation of the same algorithm with -ffp-contract=off,
+// so the two disagree in the last bit for about a third of the inputs.
+__device__ __forceinline__ float tf_ds_log1p(float x) {
+#pragma clang fp contract(fast)
+    const float ln2hi = __uint_as_float(0x3F317218u);
+    const float ln2lo = __uint_as_float(0xB102E308u);
+    const float s = x + 1.0f;
+    const float b = s - 1.0f;
+    const float c0 = b - s;
+    const float c1 = c0 + 1.0f;
+    const float d0 = x - b;
+    const float d1 = d0 + c1;
+    int e64 = 0;
+    const double sd = frexp((double)s, &e64); // only the exponent is used
+    (void)sd;
+    int e32 = 0;
+    const float m = frexpf(s, &e32); // only the mantissa is used
+    // the reduced argument lands in [2/3, 4/3): minus one from frexp's exponent when the mantissa is below 2/3 (the
+    // kit's code is v_frexp_exp_i32_f64, then v_subrev_co_ci with that comparison as the carry)
+    const int e = e64 - ((m < __uint_as_float(0x3F2AAAABu)) ? 1 : 0);
+    const float ef = (float)e;
+    const float h = ef * ln2hi;
+    const float l0 = __fmaf_rn(ef, ln2hi, -h);
+    const float l1 = __fmaf_rn(ef, ln2lo, l0);
+    const int ne = -e;
+    const float y = ldexpf(s, ne);
+    const float t1 = y - 1.0f;
+    const float dy = ldexpf(d1, ne);
+    const float t2 = t1 + 1.0f;
+    const float t3 = y - t2;
+    const float t4 = dy + t3;
+    const float t5 = t1 + t4;
+    const float u0 = y + 1.0f;
+    const float u1 = u0 - 1.0f;
+    const float u2 = y - u1;
+    const float u3 = dy + u2;
+    const float dn = u0 + u3;
+    const float d2 = dn - u0;
+    const float d3 = u3 - d2;
+    const float rc = tf_ds_rcp(dn);
+    const float q0 = t5 * rc;
+    const float p0 = dn * q0;
+    const float e1 = __fmaf_rn(q0, dn, -p0);
+    const float e2 = __fmaf_rn(q0, d3, e1);
+    const float p1 = p0 + e2;
+    const float f0 = t5 - p1;
+    const float f1 = t5 - t1;
+    const float f2 = t4 - f1;
+    const float f3 = t5 - f0;
+    const float f4 = f3 - p1;
+    const float f5 = f2 + f4;
+    const float f6 = p1 - p0;
+    const float f7 = f6 - e2;
+    const float f8 = f7 + f5;
+    const float f9 = f0 + f8;
+    const float q1 = rc * f9;
+    const float g0 = q0 + q1;
+    const float g1 = g0 - q0;
+    const float g2 = q1 - g1;
+    const float p2 = dn * q1;
+    const float e3 = __fmaf_rn(q1, dn, -p2);
+    const float e4 = __fmaf_rn(q1, d3, e3);
+    const float p3 = p2 + e4;
+    const float h0 = f9 - p3;
+    const float h1 = f0 - f9;
+    const float h2 = f8 + h1;
+    const float h3 = f9 - h0;
+    const float h4 = h3 - p3;
+    const float h5 = h2 + h4;
+    const float h6 = p3 - p2;
+    const float h7 = h6 - e4;
+    const float h8 = h7 + h5;
+    const float r20 = h0 + h8;
+    const float w1 = g2 + rc * r20;
+    const float r21 = g0 + w1;
+    const float r2 = r21 * r21;
+    const float pa = fmaf(r2, __uint_as_float(0x3E9B6DACu), __uint_as_float(0x3ECC95A3u));
+    const float pb = fmaf(r2, pa, __uint_as_float(0x3F2AAADAu));
+    const float r22 = r21 - g0;
+    const float r23 = w1 - r22;
+    const float m1 = h + l1;
+    const float m2 = m1 - h;
+    const float m3 = l1 - m2;
+    const float r3 = r21 * r2;
+    const float q3 = r3 * pb;
+    const float a0 = r21 * 2.0f + q3;
+    const float a1 = a0 - r21 * 2.0f;
+    const float a2 = q3 - a1;
+    const float a3 = r23 * 2.0f + a2;
+    const float a4 = a0 + a3;
+    const float a5 = a4 - a0;
+    const float a6 = a3 - a5;
+    const float b0 = m1 + a4;
+    const float b1 = b0 - m1;
+    const float b2 = b0 - b1;
+    const float b3 = m1 - b2;
+    const float b4 = a4 - b1;
+    const float b5 = b4 + b3;
+    const float b6 = m3 + a6;
+    const float b7 = b6 - m3;
+    const float b8 = b6 - b7;
+    const float b9 = m3 - b8;
+    const float b10 = a6 - b7;
+    const float b11 = b10 + b9;
+    const float b12 = b6 + b5;
+    const float b13 = b0 + b12;
+    const float b14 = b13 - b0;
+    const float b15 = b12 - b14;
+    const float b16 = b11 + b15;
+    float res = b13 + b16;
+    if (x == __uint_as_float(0x7F800000u)) res = __uint_as_float(0x7F800000u);
+    if (x < -1.0f) res = __uint_as_float(0x7FC00000u);
+    if (x == -1.0f) res = __uint_as_float(0xFF800000u);
+    if (fabsf(x) < __uint_as_float(0x33800000u)) res = x;
+    return res;
+}
+
+// MoE router score sqrt(softplus(lg)) matching tri_kernels.py _sqrt_softplus bit-for-bit. The square root is OCML's
+// sqrtf: Triton's tl.sqrt_rn is LLVM's correctly rounded expansion of llvm.sqrt.f32, and on this target that is
+// v_sqrt_f32 followed by a +-1 ulp fixup (the kit's disassembly has v_mul by 2^32 for denormals, v_sqrt_f32, then the
+// two v_fma residual tests and cndmasks) -- the same fixup sqrtf applies. sqrtf/OCML's bare v_sqrt_f32 would not.
 __device__ __forceinline__ float tf_ds_sqrt_softplus(float lg) {
     if (lg < -16.0f) return tf_ds_exp_rr(__fmul_rn(0.5f, lg));
     if (lg > 20.0f) return sqrtf(lg);
-    return sqrtf(log1pf(tf_ds_exp_rr(lg)));
+    return sqrtf(tf_ds_log1p(tf_ds_exp_rr(lg)));
 }
 
 // Fast bit-exact MoE router replacing Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512, slots <= 256.

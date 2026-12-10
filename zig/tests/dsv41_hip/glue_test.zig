@@ -547,6 +547,186 @@ fn argmaxRows(r: *Receipt, e: *const Env) !void {
     r.note("{d} rows (n {any}, row stride n + 37; ties, NaN first/inside/everywhere, all -inf, +inf twice, +0 before -0, ends): each equals sampling.argmax", .{ cases, lens });
 }
 
+// ---- TF_DS_HEAD_ARGMAX: the halves' argmax and their merge
+
+fn headArgmax(r: *Receipt, e: *const Env) !void {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const half = 64640; // a TP2 rank's vocabulary columns
+    const vocab = 2 * half;
+    var rows: usize = 1;
+    var cases: usize = 0;
+    while (rows <= 16) : (rows += 1) {
+        const x = try e.gpa.alloc(f32, rows * vocab);
+        defer e.gpa.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i) % 2_000_001)) - 1_000_000)) / 64.0;
+        for (0..rows) |ri| {
+            const row = x[ri * vocab ..][0..vocab];
+            switch (ri % 13) {
+                0 => {}, // random
+                1 => { // many equal maxima: the first
+                    for ([_]usize{ vocab * 3 / 5, vocab / 7, vocab - 1 }) |i| row[i] = 1e9;
+                },
+                2 => row[0] = nan, // a leading NaN: 0, whatever the rest of the row
+                3 => {
+                    for ([_]usize{ vocab / 3, half + 7, vocab - 1 }) |i| row[i] = nan; // NaNs never win
+                },
+                4 => @memset(row, -inf),
+                5 => @memset(row, nan),
+                6 => {
+                    row[vocab / 2] = inf;
+                    row[vocab / 4] = inf;
+                },
+                7 => {
+                    @memset(row, -1);
+                    row[half / 2] = -0.0;
+                    row[half / 3] = 0.0;
+                },
+                8 => @memset(row, 3.5),
+                9 => { // equal maxima at the boundary: the lower id
+                    row[half - 1] = 2e9;
+                    row[half] = 2e9;
+                },
+                10 => { // the maximum in rank 1's first column
+                    row[half - 1] = 5.0;
+                    row[half] = 6.0;
+                },
+                11 => @memset(row[half..], nan), // rank 1's half all NaN: nothing from it can win
+                else => { // ties on each side and across them
+                    row[vocab / 5] = 9.0;
+                    row[vocab / 3] = 9.0;
+                    row[half + half / 5] = 9.0;
+                },
+            }
+        }
+        var dx = try upload(e, x);
+        defer dx.free();
+        var dpairs = try gpu.DeviceBuffer.alloc(e.d, 2 * rows * 8); // [rank, rows] (value, local id)
+        defer dpairs.free();
+        var dout = try gpu.DeviceBuffer.alloc(e.d, rows * 4);
+        defer dout.free();
+        var dref = try gpu.DeviceBuffer.alloc(e.d, rows * 4);
+        defer dref.free();
+        // each rank's own half from the same rows, then the merge, then the full row's argmaxRows as the reference
+        try e.o.argmaxHalf(e.s, dx.ptr, vocab, half, rows, dpairs.ptr, true);
+        try e.o.argmaxHalf(e.s, dx.ptr + @as(u64, half) * @sizeOf(f32), vocab, half, rows, dpairs.ptr + @as(u64, rows) * 8, false);
+        try e.o.headMerge(e.s, dpairs.ptr, rows, 2, half, dout.ptr);
+        try e.o.argmaxRows(e.s, dx.ptr, vocab, vocab, rows, dref.ptr);
+        const got = try e.gpa.alloc(u32, rows);
+        defer e.gpa.free(got);
+        const want = try e.gpa.alloc(u32, rows);
+        defer e.gpa.free(want);
+        try download(e, dout, 0, got);
+        try download(e, dref, 0, want);
+        for (0..rows) |ri| {
+            cases += 1;
+            try r.expect(got[ri] == want[ri], "R {d} row {d} (case {d}): halves' merge {d}, argmaxRows {d}", .{ rows, ri, ri % 13, got[ri], want[ri] });
+        }
+    }
+    r.note("{d} rows (R = 1..16, {d}-column halves; random, ties across and at the boundary, all equal, leading/inside/everywhere NaN, all -inf, +inf twice, +0/-0, one half all NaN): each equals argmaxRows", .{ cases, @as(usize, half) });
+}
+
+
+// ---- TF_DS_HEAD_ARGMAX sampled rows: a half's top candidates and the host merge
+
+fn headSample(r: *Receipt, e: *const Env) !void {
+    const round = dsv41.round;
+    const nan = std.math.nan(f32);
+    const half = 64640; // a TP2 rank's vocabulary columns
+    const vocab = 2 * half;
+    const rows = 10;
+    const wants = [_]usize{ 9, 28, 64 }; // top_k 1, 20, 56 + MARGIN 8
+    var cases: usize = 0;
+    var rows_checked: usize = 0;
+    var flagged_rows: usize = 0;
+    for (wants) |want| {
+        const x = try e.gpa.alloc(f32, rows * vocab);
+        defer e.gpa.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i + want) % 2_000_001)) - 1_000_000)) / 64.0;
+        for (0..rows) |ri| {
+            const row = x[ri * vocab ..][0..vocab];
+            switch (ri) {
+                0 => {}, // random
+                1 => { // equal maxima within a half
+                    for ([_]usize{ vocab / 5, vocab / 3, vocab - 1 }) |i| row[i] = 1e9;
+                },
+                2 => { // equal at the boundary: the lower global id
+                    row[half - 1] = 2e9;
+                    row[half] = 2e9;
+                },
+                3 => { // the top candidate on rank 1
+                    row[half - 1] = 5.0;
+                    row[half] = 6.0;
+                },
+                4 => { // -0.0 and +0.0 compare equal: the lower id, both values' bits kept
+                    @memset(row, -1);
+                    row[half / 2] = -0.0;
+                    row[half / 3] = 0.0;
+                },
+                5 => row[2] = nan, // in rank 0's first values: the flag (the host runs the full path)
+                6 => row[20] = nan, // inside topCandidates' first `want` only for the wider wants
+                7 => @memset(row[half..], nan), // rank 1's half all NaN: nothing from it can win
+                8 => @memset(row, 3.5), // all equal
+                9 => { // equal values at the cut, spread over both halves
+                    row[want] = 9.0;
+                    row[want + 1] = 9.0;
+                    row[half + want] = 9.0;
+                    row[half + want + 1] = 9.0;
+                },
+                else => unreachable,
+            }
+        }
+        var dx = try upload(e, x);
+        defer dx.free();
+        const stride = round.cand_stride;
+        var dout = try gpu.DeviceBuffer.alloc(e.d, 2 * rows * stride);
+        defer dout.free();
+        try dout.fill8(0xA5, null);
+        if (e.o.head_topk == null) return r.expect(false, "the kit has no aux.head_topk", .{});
+        try e.o.headTopk(e.s, dx.ptr, vocab, half, rows, true, want, dout.ptr, stride);
+        try e.o.headTopk(e.s, dx.ptr + @as(u64, half) * @sizeOf(f32), vocab, half, rows, false, want, dout.ptr + @as(u64, rows) * stride, stride);
+        const got = try e.gpa.alloc(u8, 2 * rows * stride);
+        defer e.gpa.free(got);
+        try download(e, dout, 0, got);
+        for (0..rows) |ri| {
+            const full_row = x[ri * vocab ..][0..vocab];
+            var want_flag = false;
+            for (0..want) |j| {
+                if (full_row[j] != full_row[j]) want_flag = true;
+            }
+            const flag = round.candFlag(got, 0, rows, ri) != 0;
+            cases += 1;
+            try r.expect(flag == want_flag, "want {d} row {d} (case {d}): NaN flag {any}, expected {any}", .{ want, ri, ri, flag, want_flag });
+            if (flag) {
+                flagged_rows += 1;
+                continue; // the host runs the full path: its topCandidates is the contaminated one
+            }
+            var values: [sampling.max_candidates]f32 = undefined;
+            var ids: [sampling.max_candidates]i64 = undefined;
+            const n = round.mergeCandidates(got, rows, ri, 2, half, want, &values, &ids);
+            var ev: [sampling.max_candidates]f32 = undefined;
+            var ei: [sampling.max_candidates]i64 = undefined;
+            const ew = sampling.topCandidates(full_row, want, &ev, &ei);
+            try r.expect(n == ew, "want {d} row {d}: merge has {d} candidates, topCandidates {d}", .{ want, ri, n, ew });
+            for (0..@min(n, ew)) |j| {
+                try r.expect(ids[j] == ei[j], "want {d} row {d} candidate {d}: id {d}, topCandidates {d}", .{ want, ri, j, ids[j], ei[j] });
+                try r.expect(@as(u32, @bitCast(values[j])) == @as(u32, @bitCast(ev[j])), "want {d} row {d} candidate {d}: value differs", .{ want, ri, j });
+            }
+            for ([_]usize{ 1, 20, 56 }) |top_k| {
+                if (top_k + sampling.margin > want) continue; // production sends max(top_k + margin) a round
+                const sm: sampling.Sampling = .{ .seed = 0x5eed + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
+                const pos: u64 = 1000 + 37 * ri;
+                const ct = sampling.chooseCandidates(values[0..n], ids[0..n], pos, sm);
+                const ft = try sampling.sampleRow(full_row, pos, sm);
+                try r.expect(ct == ft, "want {d} row {d} top_k {d}: candidates draw {d}, sampleRow {d}", .{ want, ri, top_k, ct, ft });
+            }
+            rows_checked += 1;
+        }
+    }
+    // the kernel's wide case: a full half with a tie at the last wanted slot (all values equal)
+    r.note("{d} rows ({d} checked, {d} NaN-flag fallbacks; wants 9/28/64, {d}-column halves; random, ties inside and across the boundary, equal at the cut, -0/+0, NaN inside/outside the first want, rank 1 all NaN, all equal): merged candidates equal topCandidates and chooseCandidates draws as sampleRow", .{ cases, rows_checked, flagged_rows, @as(usize, half) });
+}
+
 // ---- the drafter's sampled Markov step
 
 /// aux.markov_race against tri_markov.raceRow: greedy rows exactly, sampled rows outside the fp32 draw's error.
@@ -1451,6 +1631,174 @@ fn exl3ExpertPaths(r: *Receipt, e: *const Env) !void {
     try r.expect(bad_total == 0, "{d} of {d} path / layout runs differ from the unfused [kt, nt] run", .{ bad_total, runs });
 }
 
+/// exl3.l2_prefetch's touch flavours (exl3.hip a.mode, round.zig TF_DS_L2_PREFETCH_MODE) on the GPU, as the decode round
+/// launches it: a 16 MiB range, the 32 MiB MALL flushed by a plain 48 MiB touch, then the flavour unpaced (its own work,
+/// no pacing wait) and, right after it, a nontemporal read of the same range — the load flavour the decode kernels use,
+/// so its time is what the touch left resident. Every flavour runs over a pattern-filled buffer and every byte must come
+/// back the same: the kernel only reads. Nothing here is graded on time; the numbers go to the log.
+fn l2Prefetch(r: *Receipt, e: *const Env) !void {
+    const mb: usize = 16;
+    const n = mb << 20;
+    if (e.o.l2_prefetch == null) return error.NoL2Prefetch;
+    var target = try gpu.DeviceBuffer.alloc(e.d, n);
+    defer target.free();
+    var flush = try gpu.DeviceBuffer.alloc(e.d, 48 << 20);
+    defer flush.free();
+    const pat = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(pat);
+    for (pat, 0..) |*v, i| v.* = @truncate(mix(0x9E3779B9 ^ i));
+    try target.upload(0, std.mem.sliceAsBytes(pat));
+    try flush.fill8(0x5A, e.s.handle);
+    var pf: ops_mod.Prefetch = .{};
+    pf.ptr[0] = target.ptr;
+    pf.bytes[0] = n;
+    pf.n = 1;
+    var pf_flush: ops_mod.Prefetch = .{};
+    pf_flush.ptr[0] = flush.ptr;
+    pf_flush.bytes[0] = 48 << 20;
+    pf_flush.n = 1;
+
+    var ev0 = try gpu.Event.init(e.d, true);
+    defer ev0.deinit();
+    var ev1 = try gpu.Event.init(e.d, true);
+    defer ev1.deinit();
+    const one = struct {
+        fn f(e_: *const Env, a: *gpu.Event, b: *gpu.Event, p: ops_mod.Prefetch, blocks: u32, delay: c_longlong, wave: c_longlong) !f64 {
+            try a.record(e_.s);
+            try e_.o.l2PrefetchSel(e_.s, p, blocks, delay, wave);
+            try b.record(e_.s);
+            try b.synchronize();
+            return 1000 * try gpu.Event.elapsedMs(a.*, b.*);
+        }
+    }.f;
+    // the MALL's 32 MiB overwritten with another buffer's plain lines: the target starts cold again
+    const reset = struct {
+        fn f(e_: *const Env, p: ops_mod.Prefetch) !void {
+            try e_.o.l2PrefetchSel(e_.s, p, 40, 0, 0);
+            try e_.s.synchronize();
+        }
+    }.f;
+
+    // a nontemporal read with nothing touched first: what a cold weight costs
+    var cold: f64 = 1e9;
+    var pf_nt = pf;
+    pf_nt.mode = 9; // nt
+    for (0..3) |_| {
+        try reset(e, pf_flush);
+        cold = @min(cold, try one(e, &ev0, &ev1, pf_nt, 40, 0, 0));
+    }
+    const Variant = struct { mode: c_int, blocks: u32, name: []const u8 };
+    const variants = [_]Variant{
+        .{ .mode = 0, .blocks = 40, .name = "plain/40" }, // the old read (TF_DS_L2_PREFETCH_MODE=plain)
+        .{ .mode = 0, .blocks = 8, .name = "plain/8" },  // fewer blocks: fewer of the 40 CUs held
+        .{ .mode = 1, .blocks = 40, .name = "dlc/40" }, // raw buffer loads, DLC policy only
+        .{ .mode = 1, .blocks = 8, .name = "dlc/8" },
+        .{ .mode = 2, .blocks = 40, .name = "line/40" }, // one 16-byte touch a 128-byte line: the served flavour
+        .{ .mode = 2, .blocks = 8, .name = "line/8" },   // and the served grid
+        .{ .mode = 3, .blocks = 40, .name = "line_dlc/40" },
+        .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" },
+        .{ .mode = 4, .blocks = 40, .name = "line256/40" }, // one a 256-byte pair of lines
+        .{ .mode = 4, .blocks = 8, .name = "line256/8" },
+        .{ .mode = 5, .blocks = 40, .name = "line256_dlc/40" },
+        .{ .mode = 6, .blocks = 40, .name = "slc/40" },
+        .{ .mode = 7, .blocks = 40, .name = "glc_slc/40" },
+        .{ .mode = 8, .blocks = 40, .name = "glc/40" },
+        .{ .mode = 9, .blocks = 40, .name = "nt/40" }, // the decode kernels' flavour: cold after itself
+    };
+    var plain_nt: f64 = 0;
+    var line_nt: f64 = 0;
+    var best_name: []const u8 = "";
+    var best_nt: f64 = 1e9;
+    var table = std.ArrayList(u8).empty;
+    defer table.deinit(e.gpa);
+    try table.print(e.gpa, "l2pf 16MiB, MALL flushed: cold nt {d:.1} us;", .{cold});
+    for (variants) |v| {
+        var tp: f64 = 1e9;
+        var tnt: f64 = 1e9;
+        for (0..3) |_| {
+            try reset(e, pf_flush);
+            var pv = pf;
+            pv.mode = v.mode;
+            tp = @min(tp, try one(e, &ev0, &ev1, pv, v.blocks, 0, 0));
+            tnt = @min(tnt, try one(e, &ev0, &ev1, pf_nt, 40, 0, 0));
+        }
+        try table.print(e.gpa, " {s} {d:.1}/{d:.1}", .{ v.name, tp, tnt });
+        if (v.mode == 0 and v.blocks == 40) plain_nt = tnt;
+        if (v.mode == 2 and v.blocks == 8) line_nt = tnt;
+        if (tnt < best_nt) {
+            best_nt = tnt;
+            best_name = v.name;
+        }
+    }
+    std.debug.print("{s}\n", .{table.items});
+    // the served pacing (ops.zig: 3 us, then 1 MiB a 4,558 ns: 230 GB/s): 16 MiB is 73 us, the wide sites' 24 MiB 109
+    const paced = [_]Variant{ .{ .mode = 0, .blocks = 40, .name = "plain/40" }, .{ .mode = 2, .blocks = 8, .name = "line/8" }, .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" }, .{ .mode = 0, .blocks = 8, .name = "plain/8" }, .{ .mode = 1, .blocks = 40, .name = "dlc/40" } };
+    var paced_table = std.ArrayList(u8).empty;
+    defer paced_table.deinit(e.gpa);
+    try paced_table.appendSlice(e.gpa, "l2pf paced 16 MiB (73 us + 3):");
+    for (paced) |v| {
+        try reset(e, pf_flush);
+        var pv = pf;
+        pv.mode = v.mode;
+        try paced_table.print(e.gpa, " {s} {d:.1}", .{ v.name, try one(e, &ev0, &ev1, pv, v.blocks, 3000, 4558) });
+    }
+    std.debug.print("{s}\n", .{paced_table.items});
+    // the wide sites' size (wo_a + wo_b, the next layer's attention): 24 MiB, and whether the line touch still keeps up
+    const wide = 24 << 20;
+    var target2 = try gpu.DeviceBuffer.alloc(e.d, wide);
+    defer target2.free();
+    try target2.fill8(0xA5, e.s.handle);
+    var flush2 = try gpu.DeviceBuffer.alloc(e.d, 128 << 20); // four times the MALL
+    defer flush2.free();
+    try flush2.fill8(0x5A, e.s.handle);
+    var pw: ops_mod.Prefetch = .{};  // the wide range; the mode is set per run
+    pw.ptr[0] = target2.ptr;
+    pw.bytes[0] = wide;
+    pw.n = 1;
+    var pw_nt = pw; // the same range read the way the decode kernels read it
+    pw_nt.mode = 9;
+    var pfw: ops_mod.Prefetch = .{}; // the flush
+    pfw.ptr[0] = flush2.ptr;
+    pfw.bytes[0] = 128 << 20;
+    pfw.n = 1;
+    var cold2: f64 = 1e9;
+    var p_plain2: f64 = 1e9;
+    var nt_plain2: f64 = 1e9;
+    var p_line2: f64 = 1e9;
+    var nt_line2: f64 = 1e9;
+    for (0..3) |_| {
+        try reset(e, pfw);
+        cold2 = @min(cold2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+        try reset(e, pfw);
+        pw.mode = 0;
+        p_plain2 = @min(p_plain2, try one(e, &ev0, &ev1, pw, 40, 0, 0));
+        nt_plain2 = @min(nt_plain2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+        try reset(e, pfw);
+        pw.mode = 2;
+        p_line2 = @min(p_line2, try one(e, &ev0, &ev1, pw, 8, 0, 0));
+        nt_line2 = @min(nt_line2, try one(e, &ev0, &ev1, pw_nt, 40, 0, 0));
+    }
+    // and at the served pacing (24 MiB = 109 us + 3 us)
+    pw.mode = 2;
+    try reset(e, pfw);
+    const paced_line2 = try one(e, &ev0, &ev1, pw, 8, 3000, 4558);
+    pw.mode = 0;
+    try reset(e, pfw);
+    const paced_plain2 = try one(e, &ev0, &ev1, pw, 40, 3000, 4558);
+    std.debug.print("l2pf 24 MiB: cold nt {d:.1}; plain/40 {d:.1}/{d:.1}; line/8 {d:.1}/{d:.1}; paced plain/40 {d:.1}, line/8 {d:.1} us\n", .{ cold2, p_plain2, nt_plain2, p_line2, nt_line2, paced_plain2, paced_line2 });
+    // every flavour only read: the pattern is intact
+    const out = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(out);
+    try download(e, target, 0, out);
+    const same = std.mem.eql(u32, pat, out);
+    r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, line/8 (served) {d:.1} us, best {s} {d:.1} us; bytes {}", .{ variants.len, mb, cold, plain_nt, line_nt, best_name, best_nt, @intFromBool(same) });
+    try r.expect(same, "a prefetch flavour changed the bytes it read", .{});
+    // the property the round relies on: a touch leaves the kernel's nontemporal read much faster than cold
+    try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
+    try r.expect(line_nt <= 1.05 * plain_nt, "the served line/8 flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ line_nt, plain_nt });
+    try r.expect(nt_line2 <= 1.05 * nt_plain2, "at the wide sites' 24 MiB the served line/8 flavour fills the MALL worse ({d:.1} vs {d:.1} us)", .{ nt_line2, nt_plain2 });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1493,11 +1841,14 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("gather_rows", gatherRows, &env);
     try r.run("copy_rows_strided_copy", copyRows, &env);
     try r.run("argmax_rows", argmaxRows, &env);
+    try r.run("head_argmax", headArgmax, &env);
+    try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
     try r.run("draft_conf", draftConf, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("l2_prefetch", l2Prefetch, &env);
     try r.run("exl3_expert_paths", exl3ExpertPaths, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR

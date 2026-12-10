@@ -29,6 +29,7 @@ const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 const coll = @import("coll.zig");
+const sampling = @import("sampling.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -100,6 +101,9 @@ pub const Rows = struct {
     bases: ?[]const i64 = null,
     ends: ?[]const i64 = null,
     windows: ?[]const Window = null,
+    /// TF_DS_HEAD_ARGMAX sampled rounds: the candidates a rank's half sends a row (the largest top_k + margin of the
+    /// round's rows; 0: the round's head mode is not .candidates).
+    want: u32 = 0,
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -114,6 +118,102 @@ pub const Rows = struct {
 
 /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+
+/// TF_DS_HEAD_ARGMAX: how a round's head ends. full = the ranks all-gather the [R, vocab] fp32 logits (every consumer
+/// that reads them); argmax = each rank's own vocabulary half's argmax is all-gathered (8 B a row) and merged into the
+/// round's amax buffer with argmaxRows' choice; check = both, and Model.verify compares the merged ids with argmaxRows
+/// on the full logits (a mismatch fails the round); candidates = each rank's half's top `Rows.want` (value, local id)
+/// candidates are all-gathered (a small fixed stride a row) and merged on the host, which then samples exactly the
+/// candidates sampleRow would have read; check_candidates = both, and the host compares the two paths' draws and sets.
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2, candidates = 3, check_candidates = 4 };
+
+/// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input. A sampled
+/// round's candidate pair has the same layout.
+pub const HeadPair = extern struct { v: f32, id: u32 };
+
+/// A sampled round's candidate row: a u64 flag (rank 0's first `want` values held a NaN), then `sampling.max_candidates`
+/// (value, local id) pairs, then padding to a 16-byte multiple (the collective's stage/collect copy the whole stride).
+pub const cand_slots = sampling.max_candidates;
+pub const cand_stride = 8 + cand_slots * @sizeOf(HeadPair) + 8;
+
+/// The host's copy of tf_ds_glue_argmax_half's choice on one half of a row: the first largest, a NaN never larger;
+/// `first` (the half holds vocabulary index 0) reports a NaN value with id 0 when row[0] is NaN.
+pub fn halfArgmax(row: []const f32, first: bool) HeadPair {
+    var bv: f32 = -std.math.inf(f32);
+    var bi: u32 = 0x7fffffff;
+    for (row, 0..) |v, i| {
+        if (v == v and (v > bv or (v == bv and i < bi))) {
+            bv = v;
+            bi = @intCast(i);
+        }
+    }
+    if (first and row.len > 0 and row[0] != row[0]) return .{ .v = row[0], .id = 0 };
+    return .{ .v = bv, .id = bi };
+}
+
+/// The host's copy of tf_ds_glue_head_merge: out[0..rows] from pairs [world, rows] (a rank's (value, local id) a row),
+/// argmaxRows' answer over [rank 0 half | rank 1 half] (the larger value, the lower global id on a tie, NaN never
+/// larger, 0 when rank 0's row[0] was NaN).
+pub fn mergeHalfArgmax(pairs: []const HeadPair, rows: usize, world: usize, half: usize, out: []u32) void {
+    for (0..rows) |r| {
+        const v0 = pairs[r].v;
+        if (v0 != v0) {
+            out[r] = 0;
+            continue;
+        }
+        var bv = v0;
+        var bi: u32 = pairs[r].id;
+        for (1..world) |k| {
+            const p = pairs[k * rows + r];
+            const id: u32 = @intCast(k * half + @as(usize, p.id));
+            if (p.v > bv or (p.v == bv and id < bi)) {
+                bv = p.v;
+                bi = id;
+            }
+        }
+        out[r] = bi;
+    }
+}
+
+/// A candidate row's flag: nonzero when rank 0's half of the row held a NaN among topCandidates' first `want` values
+/// (today's sampler then sees a contaminated list; the host runs the full path).
+pub fn candFlag(recv: []const u8, rank: usize, rows: usize, r: usize) u64 {
+    const off = (rank * rows + r) * cand_stride;
+    return std.mem.readInt(u64, recv[off..][0..8], .little);
+}
+
+/// A candidate row's j-th (value, local id) pair.
+pub fn candPair(recv: []const u8, rank: usize, rows: usize, r: usize, j: usize) HeadPair {
+    const off = (rank * rows + r) * cand_stride + 8 + j * @sizeOf(HeadPair);
+    const bits = std.mem.readInt(u32, recv[off..][0..4], .little);
+    const id = std.mem.readInt(u32, recv[off + 4 ..][0..4], .little);
+    return .{ .v = @bitCast(bits), .id = id };
+}
+
+/// The host's merge of the two ranks' per-half candidate lists (each [world, rows] rows of cand_stride bytes): the
+/// `want` largest by sampling.before (the larger value, the lower global id), exactly the candidates topCandidates
+/// would take over [rank 0 half | rank 1 half]. Fills values[0..want] and ids[0..want] (global ids); returns the count.
+pub fn mergeCandidates(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, values: []f32, ids: []i64) usize {
+    std.debug.assert(values.len >= want and ids.len >= want and want <= cand_slots);
+    var n: usize = 0;
+    for (0..world) |rank| {
+        for (0..want) |j| {
+            const p = candPair(recv, rank, rows, r, j);
+            if (p.id == std.math.maxInt(u32)) continue; // an unused pair
+            const gid: i64 = @intCast(rank * half + p.id);
+            if (n == want and !sampling.before(p.v, gid, values[want - 1], ids[want - 1])) continue;
+            var pos: usize = if (n < want) n else want - 1;
+            while (pos > 0 and sampling.before(p.v, gid, values[pos - 1], ids[pos - 1])) : (pos -= 1) {
+                values[pos] = values[pos - 1];
+                ids[pos] = ids[pos - 1];
+            }
+            values[pos] = p.v;
+            ids[pos] = gid;
+            if (n < want) n += 1;
+        }
+    }
+    return n;
+}
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
@@ -214,6 +314,17 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    // TF_DS_HEAD_ARGMAX (Model.verify sets head per round): the half-argmax pairs' gather [world, R] (8 B a row,
+    // in-place on HIP: this rank's block is its send) and its send buffer; `amax` is the u32 [R] the merge writes
+    hp: u64,
+    hpair: u64,
+    // TF_DS_HEAD_ARGMAX sampled rounds: the half candidates' send buffer (a row cand_stride bytes) and their gather
+    // [world, R] rows; `want` is the row length (each half's top `want` pairs)
+    hc: u64,
+    hcr: u64,
+    want: u8,
+    head: HeadMode,
+    amax: u64,
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -228,6 +339,8 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
+    pf_mode: c_int = 0, // the touch flavour of the prefetch kernel (exl3.hip; TF_DS_L2_PREFETCH_MODE: default line)
+    pf_blocks: u32 = 40, // its launch's blocks (TF_DS_L2_PREFETCH_BLOCKS: default 8 for the line flavours, else 40)
     // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE): a compressed layer's kv source work beside q's linears
     cside: ?gpu.Stream = null,
     cfork: ?gpu.Event = null,
@@ -388,6 +501,13 @@ pub const Round = struct {
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
+        rd.hp = try a.take(R * 8);
+        rd.hpair = try a.take(e.world * R * 8);
+        rd.hc = try a.take(R * cand_stride);
+        rd.hcr = try a.take(e.world * R * cand_stride);
+        rd.want = 0;
+        rd.head = .full;
+        rd.amax = 0;
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
@@ -415,6 +535,8 @@ pub const Round = struct {
         rd.pf_join = null;
         rd.pf_out = false;
         rd.pf_pending = null;
+        rd.pf_mode = 0;
+        rd.pf_blocks = 40;
         rd.cside = null;
         rd.cfork = null;
         rd.cjoin = null;
@@ -481,6 +603,29 @@ pub const Round = struct {
         rd.pf_fork = try gpu.Event.init(e.d, false);
         rd.pf_join = try gpu.Event.init(e.d, false);
         rd.pf = s;
+        rd.pf_mode = prefetchModeFromEnv();
+        rd.pf_blocks = prefetchBlocksFromEnv(rd.pf_mode);
+    }
+
+    /// TF_DS_L2_PREFETCH_MODE: the prefetch kernel's touch flavour, by name or number (exl3.hip: plain, dlc, line,
+    /// line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt). Only cache state changes. Default line: the glue test
+    /// (l2_prefetch) measures one 16-byte touch a 128-byte line filling the MALL exactly as the old every-16-bytes read
+    /// does (a nontemporal read of 16 MiB after it 30.1 vs 30.2 us) with an eighth of the load instructions.
+    fn prefetchModeFromEnv() c_int {
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_MODE") orelse return 2;
+        const s = std.mem.span(v);
+        const names = [_][]const u8{ "plain", "dlc", "line", "line_dlc", "line256", "line256_dlc", "slc", "glc_slc", "glc", "nt" };
+        for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(s, n)) return @intCast(i);
+        return std.fmt.parseInt(c_int, s, 10) catch 2;
+    }
+
+    /// TF_DS_L2_PREFETCH_BLOCKS: the launch's blocks. Unset, a line flavour takes 8 — the test's `line/8` touch runs at
+    /// the 230 GB/s pace with 8 of the 40 CUs held (the old byte read needs 40) — and the byte flavours 40, their shape.
+    fn prefetchBlocksFromEnv(mode: c_int) u32 {
+        const line = mode == 2 or mode == 3 or mode == 4 or mode == 5;
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS") orelse return if (line) 8 else 40;
+        const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 40;
+        return @min(@max(n, 1), 64);
     }
 
     pub fn dropPrefetch(rd: *Round) void {
@@ -494,10 +639,10 @@ pub const Round = struct {
 
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
-    /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
+    /// bytes (the served launches move at most 24 MiB, 20 MiB behind wo_b).
     fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
         if (rd.pf == null) return;
-        var a: ops_mod.Prefetch = .{};
+        var a: ops_mod.Prefetch = .{ .mode = rd.pf_mode };
         var left = budget;
         for (ranges) |r| {
             if (r[1] == 0 or a.n == 16 or left == 0) continue;
@@ -520,7 +665,7 @@ pub const Round = struct {
         const s = rd.pf.?;
         try rd.pf_fork.?.record(e.s);
         try s.wait(rd.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
+        try e.ops.l2Prefetch(s, a, rd.pf_blocks);
         try rd.pf_join.?.record(s);
         rd.pf_out = true;
     }
@@ -1000,8 +1145,11 @@ fn linearBytes(l: weights.Linear) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
-/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL (16 MiB behind wo_b/pre-Engram, 24 MiB wide).
-const prefetch_budget: u64 = 16 << 20;
+/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL. After wo_b the window reads hc_ffn (24 * hc *
+/// hidden * 4 = 2.0 MB), the router (experts * hidden * 2 = 3.9 MB) and the shared expert (13.3 MB: gate, up, down):
+/// 19.2 MB, so 20 MiB covers the down projection the old 16 MiB cap cut; it was the only range the caps clipped (the
+/// wide sites' ranges total 23-24 MB).
+const prefetch_budget: u64 = 20 << 20;
 const prefetch_budget_wide: u64 = 24 << 20;
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
@@ -1094,7 +1242,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1152,6 +1300,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
     rd.r = R;
+    rd.want = @intCast(@min(rows.want, std.math.maxInt(u8)));
     // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
     const bound = tri.decode_rows;
     tri.decode_rows = e.round_rows;
@@ -1188,7 +1337,12 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
+            // stretches are different graphs (the key), never one replayed for the other
+            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
+            // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
+            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1332,27 +1486,51 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| {
-        try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
-        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-        if (R > 1) {
-            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
-        }
-    } else if (R > 1 and can_fold) {
-        const p = try e.comm.gatherBegin(.at(.round_head, w.layers.len), hl, rd.hg, R * hn, .f32, e.s);
-        if (!try e.comm.gatherEndHeadRows(p, hl, rd.logits, R, hh * 4, e.s)) {
-            try e.comm.gatherEnd(p, e.s);
-            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
-        }
-    } else {
-        try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-        try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-        if (R > 1) {
-            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    // a probe or the 2D split reads (or writes) the full logits: they keep the full gather whatever the round's mode
+    const head_mode: HeadMode = if (probe != null or two2d(e) != null) .full else rd.head;
+    if (head_mode == .full or head_mode == .check or head_mode == .check_candidates) {
+        if (two2d(e)) |tw| {
+            try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
+            try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+            if (R > 1) {
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
+        } else if (R > 1 and can_fold) {
+            const p = try e.comm.gatherBegin(.at(.round_head, w.layers.len), hl, rd.hg, R * hn, .f32, e.s);
+            if (!try e.comm.gatherEndHeadRows(p, hl, rd.logits, R, hh * 4, e.s)) {
+                try e.comm.gatherEnd(p, e.s);
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
+        } else {
+            try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+            try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+            if (R > 1) {
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
         }
     }
+    if (head_mode == .argmax or head_mode == .check) {
+        // TF_DS_HEAD_ARGMAX: this rank's own half (hl, its vocabulary columns) as a (value, id) pair a row, the ranks'
+        // pairs all-gathered (8 B a row), and the merge into the round's amax with argmaxRows' choice over
+        // [rank 0 half | rank 1 half]. The head GEMM and hl are the full path's; no logit is computed differently.
+        if (e.world != 2) return notPorted(@src());
+        const pair = e.sendOf(rd.hp, rd.hpair, R * 8);
+        try e.ops.argmaxHalf(e.s, hl, hn, hn, R, pair, e.comm.rank == 0);
+        try e.comm.allGather(.at(.round_head_amax, w.layers.len), pair, rd.hpair, R, .u64, e.s);
+        try e.ops.headMerge(e.s, rd.hpair, R, e.world, hh, rd.amax);
+    }
+    if (head_mode == .candidates or head_mode == .check_candidates) {
+        // TF_DS_HEAD_ARGMAX sampled rows: this rank's own half's top `want` (value, local id) candidates, all-gathered
+        // (a cand_stride-byte row; 528 B at want 64, instead of the half's 258 KiB of fp32 a row). Merging the two
+        // ranks' lists on the host with sampling.before yields exactly topCandidates' first `want` over the full row;
+        // the logits themselves and hl are the full path's, no value is computed differently.
+        if (e.world != 2 or rd.want == 0) return notPorted(@src());
+        const send = e.sendOf(rd.hc, rd.hcr, R * cand_stride);
+        try e.ops.headTopk(e.s, hl, hn, hn, R, e.comm.rank == 0, rd.want, send, cand_stride);
+        try e.comm.allGather(.at(.round_head_cand, w.layers.len), send, rd.hcr, R * cand_stride / 8, .u64, e.s);
+    }
     try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
+    if (head_mode == .full or head_mode == .check or head_mode == .check_candidates) try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
@@ -1484,6 +1662,98 @@ test "logitsAddr skips the transpose buffer at R == 1" {
     try std.testing.expectEqual(@as(u64, 0x2000), rd.logitsAddr(6));
 }
 
+test "TF_DS_HEAD_ARGMAX: the halves' argmax and their merge take argmaxRows' choice" {
+    const half = 41;
+    const world = 2;
+    const vocab = world * half;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const rows = 11;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261210);
+    for (&x) |*r| {
+        for (r) |*v| v.* = rng.random().floatNorm(f32) * 8;
+    }
+    x[1][5] = 7.0;
+    x[1][half + 9] = 7.0; // equal maxima across the halves: the lower id
+    x[2][half - 1] = -3.0;
+    x[2][half] = -3.0; // equal at the boundary
+    @memset(&x[3], -1.0);
+    x[3][3] = -0.0;
+    x[3][7] = 0.0; // -0.0 before +0.0: equal, the first
+    x[4][0] = nan;
+    x[4][half + 1] = 1e9; // a leading NaN: 0, whatever the rest
+    x[5][11] = nan;
+    x[5][half + 4] = nan; // NaNs never win
+    @memset(&x[6], -inf); // all -inf: 0
+    @memset(&x[7], nan); // all NaN: 0
+    x[8][12] = inf;
+    x[8][half + 2] = inf; // +inf twice: the lower id
+    @memset(&x[9], 3.5); // all equal: 0
+    @memset(x[10][half..], nan); // rank 1's half all NaN: nothing from it can win
+    var pairs: [world * rows]HeadPair = undefined; // [rank, rows]
+    for (0..rows) |r| {
+        pairs[r] = halfArgmax(x[r][0..half], true);
+        pairs[rows + r] = halfArgmax(x[r][half..], false);
+    }
+    var got: [rows]u32 = undefined;
+    mergeHalfArgmax(&pairs, rows, world, half, &got);
+    for (0..rows) |r| try std.testing.expectEqual(@as(u32, @intCast(sampling.argmax(&x[r]))), got[r]);
+}
+
+test "candidate merge: the per-half top lists' union is topCandidates' first want, and draws as sampleRow" {
+    const half = 97;
+    const world = 2;
+    const vocab = world * half;
+    const want = 64; // >= every top_k + margin the test draws with
+    const rows = 5;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261210);
+    for (&x) |*row| {
+        for (row) |*v| v.* = rng.random().floatNorm(f32) * 8;
+    }
+    x[1][3] = 7.0;
+    x[1][4] = 7.0; // ties inside a half
+    x[2][half - 1] = -3.0;
+    x[2][half] = -3.0; // equal at the boundary: the lower global id
+    x[3][half + 2] = 9.0; // the top on rank 1
+    @memset(&x[4], -1.0);
+    x[4][5] = -0.0;
+    x[4][6] = 0.0; // -0.0 == +0.0: the lower id
+    var recv: [world * rows * cand_stride]u8 = @splat(0);
+    for (0..rows) |r| {
+        for (0..world) |rank| {
+            var cv: [sampling.max_candidates]f32 = undefined;
+            var ci: [sampling.max_candidates]i64 = undefined;
+            const n = sampling.topCandidates(x[r][rank * half ..][0..half], want, &cv, &ci);
+            const base = (rank * rows + r) * cand_stride;
+            for (0..want) |j| {
+                const off = base + 8 + j * @sizeOf(HeadPair);
+                const v: f32 = if (j < n) cv[j] else -std.math.inf(f32);
+                const id: u32 = if (j < n) @intCast(ci[j]) else std.math.maxInt(u32);
+                std.mem.writeInt(u32, recv[off..][0..4], @bitCast(v), .little);
+                std.mem.writeInt(u32, recv[off + 4 ..][0..4], id, .little);
+            }
+        }
+        var values: [sampling.max_candidates]f32 = undefined;
+        var ids: [sampling.max_candidates]i64 = undefined;
+        const n = mergeCandidates(&recv, rows, r, world, half, want, &values, &ids);
+        var ev: [sampling.max_candidates]f32 = undefined;
+        var ei: [sampling.max_candidates]i64 = undefined;
+        const en = sampling.topCandidates(&x[r], want, &ev, &ei);
+        try std.testing.expectEqual(en, n);
+        for (0..n) |j| {
+            try std.testing.expectEqual(ei[j], ids[j]);
+            try std.testing.expectEqual(@as(u32, @bitCast(ev[j])), @as(u32, @bitCast(values[j])));
+        }
+        for ([_]usize{ 1, 5, 20, 56 }) |top_k| {
+            const s: sampling.Sampling = .{ .seed = 0xabc + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
+            const pos: u64 = 400 + 3 * r;
+            try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
+        }
+    }
+}
+
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
     // refused before it reads the engine or the prefetch stream
     var rd: Round = undefined;
@@ -1564,6 +1834,8 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
     rd.pf_out = false;
     rd.pf_pending = null;
+    rd.pf_mode = 0;
+    rd.pf_blocks = 40;
     const ranges = [_][2]u64{ .{ 0x1000, 6 << 20 }, .{ 0x2000, 4 << 20 }, .{ 0, 0 }, .{ 0x3000, 1 << 20 } };
 
     // a gather site: nothing launched yet, the ranges packed (the budget cuts the second); a second one refused

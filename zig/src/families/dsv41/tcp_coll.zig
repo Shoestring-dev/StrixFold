@@ -26,13 +26,18 @@
 //!                     host waits (this rank's block reaching pinned memory, the previous upload) and tcp_proxy's
 //!                     device waits (a free slot, the peer's block); plus TF_COLL_PROGRESS_MS: a late peer's limit
 //! and one that is this rank's own (not compared): TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
-//! than this many seconds is logged when it ends, one line (rank, operation, site, bytes, chunk, ms, outcome)
+//! than this many seconds is logged when it ends, one line (rank, operation, site, bytes, chunk, ms, outcome);
+//! TF_COLL_PROMPT_WAIT (mwaitx, the default: a prompt-phase wait spins 20 us, then waits on its word with AMD's
+//! MONITORX/MWAITX, or parks after a long quiet; block: parks; spin: the old spinning) and TF_COLL_DECODE_WAIT (spin,
+//! the default, or mwaitx) — those are this rank's own host scheduling too, so the peer's value is neither compared nor
+//! needed: the same calls move the same bytes at the same points either way (host_wait.zig)
 const std = @import("std");
 const gpu = @import("gpu");
 const coll = @import("coll.zig");
 const Fan = @import("fan.zig").Fan;
 const Link = @import("link.zig").Link;
 const wire = @import("tcp_wire.zig");
+const host_wait = @import("host_wait.zig");
 
 const c = std.c;
 const hello_magic: u32 = 0x31484354; // "TCH1"
@@ -52,6 +57,10 @@ pub const Settings = struct {
     gpu_wait_ns: u64 = 10 * std.time.ns_per_s,
     /// a GPU wait longer than this is logged when it ends (TF_COLL_GPU_WARN_S; 0: never); not in the handshake
     gpu_warn_ns: u64 = 2 * std.time.ns_per_s,
+    /// a prompt-phase wait's spinning and parking (TF_COLL_PROMPT_WAIT); this rank's own, not in the handshake
+    wait: host_wait.Settings = .{},
+    /// a decode round's wait (TF_COLL_DECODE_WAIT: spin, the default, or mwaitx); this rank's own too
+    decode: host_wait.Settings = .{ .mode = .spin, .fallback = .spin },
 };
 
 /// One GPU wait's clock, GPU-free (the host tests drive it): past `limit_ns` it has expired; `slow` once it is past
@@ -80,6 +89,13 @@ pub const TcpColl = struct {
     d: *const gpu.Driver,
     rank: u32,
     w: wire.Wire,
+    /// for the gate's waits (a prompt-phase wait watches or parks on this rank's gate/io)
+    io: std.Io,
+    /// what a prompt-phase wait does (TF_COLL_PROMPT_WAIT), and what a decode round's does (TF_COLL_DECODE_WAIT)
+    wait: host_wait.Plan,
+    decode: host_wait.Plan,
+    /// prompt-phase waiters wait here: the worker's hand-off, completion and stop bump and wake it
+    gate: host_wait.Gate = .{},
     tx: ?gpu.HostBuffer = null,
     rx: ?gpu.HostBuffer = null,
     staged: gpu.Event,
@@ -177,11 +193,27 @@ pub const TcpColl = struct {
     /// gather's chunk k + 1 of n reaching it (chunk), or the previous gather's upload out of rx finishing (upload).
     const Wait = struct { op: []const u8, site: coll.Site, bytes: usize, chunk: usize = 0, chunks: usize = 1 };
 
-    /// Spins on `ev` (no sleeps: these waits sit on the decode critical path) until it completes, the wire fails
-    /// (abort, or the peer's failure seen earlier), or the GPU wait deadline passes. A wait that ends past the warn
-    /// threshold, fails or passes the deadline logs one line as it ends.
+    /// The plan a wait at `site` uses: a prompt pass's (TF_COLL_PROMPT_WAIT) or a decode round's (TF_COLL_DECODE_WAIT).
+    fn planAt(t: *const TcpColl, site: coll.Site) host_wait.Plan {
+        return if (coll.promptPhase(site.phase)) t.wait else t.decode;
+    }
+
+    /// Whether a wait at `site` leaves its own spin for the gate/primitive: a decode round's not by default (its waits
+    /// sit on the round's critical path), a prompt pass's by default (host_wait.zig).
+    fn quiet(t: *const TcpColl, site: coll.Site) bool {
+        return t.planAt(site).gated();
+    }
+
+    /// Spins on `ev` until it completes, the wire fails (abort, or the peer's failure seen earlier), or the GPU wait
+    /// deadline passes. With a spin plan this is the old spinning throughout; with block or mwaitx the wait spins
+    /// `p.spin_ns` and then polls with a pause (host_wait.pollPause: a sleep, or an MWAITX with the timer — a GPU event
+    /// exposes no word to monitor) after checking the status and the deadline every poll. A wait that ends past the
+    /// warn threshold, fails or passes the deadline logs one line as it ends.
     fn spinEvent(t: *TcpColl, ev: gpu.Event, what: Wait) coll.Error!void {
         const clock: WaitClock = .{ .t0 = wire.monotonicNs(), .limit_ns = t.gpu_wait_ns, .warn_ns = t.gpu_warn_ns };
+        const plan = t.planAt(what.site);
+        const parking = plan.gated();
+        const spin_until = clock.t0 + plan.spin_ns;
         var spins: u32 = 0;
         while (true) {
             const ok = ev.done() catch return t.gpuFail();
@@ -193,19 +225,37 @@ pub const TcpColl = struct {
                 return;
             }
             spins +%= 1;
-            if (spins % 256 == 0) {
-                const now = wire.monotonicNs();
-                if (t.status()) |e| {
-                    t.logWait(what, clock.ms(now), @errorName(e));
-                    return e;
+            if (!parking) {
+                if (spins % 256 == 0) {
+                    const now = wire.monotonicNs();
+                    if (t.status()) |e| {
+                        t.logWait(what, clock.ms(now), @errorName(e));
+                        return e;
+                    }
+                    if (clock.expired(now)) {
+                        t.logWait(what, clock.ms(now), "past TF_COLL_GPU_WAIT_S, aborting the collective (Timeout)");
+                        t.w.abort();
+                        return error.Timeout;
+                    }
                 }
-                if (clock.expired(now)) {
-                    t.logWait(what, clock.ms(now), "past TF_COLL_GPU_WAIT_S, aborting the collective (Timeout)");
-                    t.w.abort();
-                    return error.Timeout;
-                }
+                std.atomic.spinLoopHint();
+                continue;
             }
-            std.atomic.spinLoopHint();
+            const now = wire.monotonicNs();
+            if (now < spin_until) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (t.status()) |e| {
+                t.logWait(what, clock.ms(now), @errorName(e));
+                return e;
+            }
+            if (clock.expired(now)) {
+                t.logWait(what, clock.ms(now), "past TF_COLL_GPU_WAIT_S, aborting the collective (Timeout)");
+                t.w.abort();
+                return error.Timeout;
+            }
+            host_wait.pollPause(plan);
         }
     }
 
@@ -314,6 +364,7 @@ pub const TcpColl = struct {
             t.worker_err = null;
             t.begun = b;
             t.worker_gen.store(gen, .release);
+            if (t.wait.gated()) t.gate.wake(t.io); // a waiting worker takes the hand-off (a parked or a monitoring one)
         } else {
             t.begun = b;
         }
@@ -339,6 +390,7 @@ pub const TcpColl = struct {
     }
 
     fn workerLoop(t: *TcpColl) void {
+        host_wait.nameThread("tf-coll-worker");
         const ctx_ok = if (t.ctx.makeCurrent()) |_| true else |err| blk: {
             std.log.warn("tcp_coll: the exchange worker could not make the GPU context current ({s}); collectives fail", .{@errorName(err)});
             const failed = t.gpuFail();
@@ -347,16 +399,24 @@ pub const TcpColl = struct {
         };
         var seen: u64 = 0;
         var idle_since: u64 = 0;
+        var gate_seen: u32 = @atomicLoad(u32, &t.gate.seq, .acquire);
         while (t.worker_stop.load(.acquire) == 0) {
             const gen = t.worker_gen.load(.acquire);
             if (gen == seen) {
-                workerIdleWait(&idle_since);
+                // mwaitx (the default): MONITORX/MWAITX on the gate's count, so the hand-off's store wakes it at once
+                // (and a long idle still parks on the futex); block: the same, parked; spin: the old 20 ms window, then
+                // sleeps (host_wait.zig)
+                if (t.wait.gated()) {
+                    gate_seen = t.gate.wait(t.io, gate_seen, t.wait);
+                } else workerIdleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
             seen = gen;
             t.worker_err = if (!ctx_ok) error.CollectiveFailed else if (t.runBegun(t.worker_job)) |_| null else |e| e;
             t.worker_done.store(gen, .release);
+            // a waiter at this gather's site wakes on the completion (a parked one's broadcast, a monitor's store)
+            if (t.quiet(t.worker_job.site)) t.gate.wake(t.io);
         }
     }
 
@@ -370,6 +430,21 @@ pub const TcpColl = struct {
         _ = c.nanosleep(&ts, null);
     }
 
+    /// Waits for the worker's completion of the gather it was handed: a bare spin on a spin plan (decode's default, as
+    /// before); otherwise a brief spin, then a wait on the gate (a park, or MONITORX/MWAITX on its count) that the
+    /// worker's completion wakes. The worker always publishes the completion, a failed gather's too, so this is
+    /// bounded without a stop.
+    fn awaitWorker(t: *TcpColl, b: Begun) coll.Error!void {
+        const gen = b.async_gen;
+        const plan = t.planAt(b.site);
+        if (!plan.gated()) {
+            while (t.worker_done.load(.acquire) != gen) std.atomic.spinLoopHint();
+            return;
+        }
+        var seen: u32 = @atomicLoad(u32, &t.gate.seq, .acquire);
+        while (t.worker_done.load(.acquire) != gen) seen = t.gate.wait(t.io, seen, plan);
+    }
+
     /// The second half: awaits the async worker (or runs synchronously if no worker), then orders the caller's stream
     /// after the last chunk's upload (and the own block's copy before it).
     fn gatherEnd(ptr: *anyopaque, stream: gpu.Stream) coll.Error!void {
@@ -381,7 +456,7 @@ pub const TcpColl = struct {
             return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
         }
         if (b.async_gen != 0) {
-            while (t.worker_done.load(.acquire) != b.async_gen) std.atomic.spinLoopHint();
+            try t.awaitWorker(b);
             if (t.worker_err) |e| return e;
             if (t.status()) |e| return e;
         } else {
@@ -401,6 +476,7 @@ pub const TcpColl = struct {
         // Abort first so an in-flight async gather worker exits spinEvent / exchange before teardown.
         t.w.abort();
         t.worker_stop.store(1, .release);
+        if (t.wait.gated()) t.gate.wake(t.io); // a waiting worker takes the stop (a parked or a monitoring one)
         var worker_idle = true;
         if (t.worker) |th| {
             const want = t.worker_gen.load(.acquire);
@@ -466,6 +542,14 @@ pub fn settingsFromEnv(control_port: u16) !Settings {
     s.gpu_wait_ns = try envSeconds("TF_COLL_GPU_WAIT_S", 10, 1, 600);
     s.opt.arrival_ns = s.gpu_wait_ns + s.opt.progress_ns; // a late peer's own GPU wait expires before this
     s.gpu_warn_ns = try envSeconds("TF_COLL_GPU_WARN_S", 2, 0, 600);
+    s.wait = host_wait.settingsFromEnv() catch |e| {
+        if (c.getenv("TF_COLL_PROMPT_WAIT")) |v| std.log.err("collectives: TF_COLL_PROMPT_WAIT={s}: mwaitx, block or spin (unset: mwaitx)", .{std.mem.span(v)});
+        return e;
+    };
+    s.decode = host_wait.decodeSettingsFromEnv() catch |e| {
+        if (c.getenv("TF_COLL_DECODE_WAIT")) |v| std.log.err("collectives: TF_COLL_DECODE_WAIT={s}: spin or mwaitx (unset: spin; a park is for prompt waits)", .{std.mem.span(v)});
+        return e;
+    };
     return s;
 }
 
@@ -584,10 +668,14 @@ pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !
 }
 
 /// tcp_host over the session's data links (`port_offset` past the data port: the proxy keeps its own wire).
-pub fn openHost(gpa: std.mem.Allocator, ctx: *const gpu.Context, rank: u32, se: Session, port_offset: u16) !*TcpColl {
+pub fn openHost(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, rank: u32, se: Session, port_offset: u16) !*TcpColl {
     const d = ctx.d;
     const s = se.settings;
-    var w = try wire.Wire.open(@intCast(rank), se.addrs[0..se.links], s.data_port + port_offset, se.epoch, s.opt);
+    var opt = s.opt;
+    opt.io = io;
+    opt.wait = host_wait.resolve(s.wait);
+    opt.decode = host_wait.resolve(s.decode);
+    var w = try wire.Wire.open(@intCast(rank), se.addrs[0..se.links], s.data_port + port_offset, se.epoch, opt);
     errdefer w.close(std.time.ns_per_s);
     const t = try gpa.create(TcpColl);
     errdefer gpa.destroy(t);
@@ -603,9 +691,9 @@ pub fn openHost(gpa: std.mem.Allocator, ctx: *const gpu.Context, rank: u32, se: 
     var made: usize = 0;
     errdefer for (ready[0..made]) |*e| e.deinit();
     while (made < ready.len) : (made += 1) ready[made] = try gpu.Event.init(d, false);
-    t.* = .{ .gpa = gpa, .ctx = ctx, .d = d, .rank = rank, .w = w, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
+    t.* = .{ .gpa = gpa, .ctx = ctx, .d = d, .rank = rank, .w = w, .io = io, .wait = opt.wait, .decode = opt.decode, .staged = staged, .uploaded = uploaded, .gpu_wait_ns = s.gpu_wait_ns, .gpu_warn_ns = s.gpu_warn_ns, .staging = s.staging, .copy = copy, .start = start, .chunk_ready = ready, .pipe_min = s.pipe_min, .chunk = s.chunk };
     t.worker = std.Thread.spawn(.{}, TcpColl.workerLoop, .{t}) catch null;
-    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks, async_worker={}", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20, t.worker != null });
+    std.log.info("collectives: tcp_host over {d} data link(s) from port {d}, stripe >= {d} MiB, RTO floor {d} us, progress deadline {d} ms (a peer's arrival: {d} ms), GPU waits fail after {d} s (logged past {d} s), {s} staging, gathers >= {d} MiB pipelined in {d} MiB chunks, async_worker={}, prompt-phase waits {s}, decode-phase waits {s}", .{ se.links, s.data_port + port_offset, s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.opt.arrival_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, s.gpu_warn_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20, t.worker != null, @tagName(t.wait.mode), @tagName(t.decode.mode) });
     return t;
 }
 
@@ -619,7 +707,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: ?*
     }
     if (!std.mem.eql(u8, kind, "host")) return error.BadSetting;
     const se = try handshake(fan, id, "kind=host");
-    const t = try openHost(gpa, ctx, id.rank, se, 0);
+    const t = try openHost(gpa, io, ctx, id.rank, se, 0);
     return t.coll_();
 }
 
@@ -672,4 +760,10 @@ test "the GPU wait deadline is in the handshake, the warn threshold is not" {
     var loud = base;
     loud.gpu_warn_ns = 0;
     try std.testing.expect(compareText(ten, try identityText(&b1, &id, loud, 1)));
+    // TF_COLL_PROMPT_WAIT and TF_COLL_DECODE_WAIT are this rank's own host scheduling: they move the same bytes in the
+    // same order, so the handshake neither prints nor compares them (like the warn threshold above)
+    var parked = base;
+    parked.wait = .{ .mode = .spin };
+    parked.decode = .{ .mode = .mwaitx, .fallback = .spin };
+    try std.testing.expect(compareText(ten, try identityText(&b1, &id, parked, 1)));
 }

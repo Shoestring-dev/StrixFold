@@ -5,6 +5,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const kit = @import("smoke_kernels");
+const host_wait = @import("host_wait");
 
 const Fail = error{CheckFailed};
 
@@ -88,7 +89,7 @@ fn deviceCaps(r: *Receipt, e: *const Env) !void {
 
 fn imageAndSymbols(r: *Receipt, e: *const Env) !void {
     try gpu.checkImage(&kit.image, kit.arch);
-    for ([_][:0]const u8{ "tf_smoke_probe", "tf_smoke_step", "tf_smoke_wait_write", "tf_smoke_wave", "tf_smoke_xor", "tf_smoke_read_table", "tf_smoke_f16x2_lanes" }) |n| _ = try e.f(n);
+    for ([_][:0]const u8{ "tf_smoke_probe", "tf_smoke_step", "tf_smoke_wait_write", "tf_smoke_store_word", "tf_smoke_wave", "tf_smoke_xor", "tf_smoke_read_table", "tf_smoke_f16x2_lanes" }) |n| _ = try e.f(n);
     const g = try e.m.global("tf_smoke_table");
     r.note("raw ELF gfx1151 {d} bytes, 7 kernels found, global {d} bytes", .{ kit.image.len, g.len });
     try r.expect(g.len == 16, "global size {d}", .{g.len});
@@ -318,6 +319,40 @@ fn graphs(r: *Receipt, e: *const Env) !void {
     try r.expect(nodes == 4 and after_replay == 30 and verdict == .success and after_update == 130 and v[0] == 1220, "graph values", .{});
 }
 
+/// MONITORX/MWAITX on a device write: a kernel stores to a host-mapped coherent word after 20 ms, the host arrives a
+/// little before that and waits on the word with the primitive. The wait's own duration is then the device store's
+/// wake (plus the small remainder of the delay), not the timer budget, and every store must be seen.
+fn mwaitxGpuWriteWake(r: *Receipt, e: *const Env) !void {
+    if (!host_wait.hasMwaitx()) {
+        r.note("this CPU reports no MONITORX/MWAITX (CPUID 0x80000001 ECX bit 29), so no device write can wake one; the engine's waits keep their fallbacks", .{});
+        return;
+    }
+    const plan = host_wait.resolve(.{ .mode = .mwaitx });
+    try r.expect(plan.mwaitx, "a requested mwaitx plan is not mwaitx", .{});
+    var h = try gpu.HostBuffer.allocFlags(e.d, 4096, .{ .mapped = true, .coherent = true });
+    defer h.free();
+    const words = h.slice(u64);
+    const word: *u64 = &words[0];
+    const dev = try h.device();
+    const k = try e.f("tf_smoke_store_word");
+    const n = 16;
+    var lat: [n]u64 = undefined;
+    const delay_ms = 20;
+    for (&lat, 0..) |*x, i| {
+        words[0] = 0;
+        try launch1(k, e.s, 1, 32, .{ dev, @as(u64, @intCast(i + 1)), e.ticks(delay_ms) });
+        // arrive shortly before the store: what the wait then measures is the store's wake, not the rest of the delay
+        host_wait.sleepNs((delay_ms - 2) * std.time.ns_per_ms);
+        const t0 = host_wait.monotonicNs();
+        const v = host_wait.waitWord64(word, 0, 200 * std.time.ns_per_ms); // a budget far past the delay
+        x.* = host_wait.monotonicNs() -% t0;
+        try r.expect(v == i + 1 and words[0] == i + 1, "wait {d} saw {d} (host {d})", .{ i, v, words[0] });
+    }
+    std.mem.sort(u64, &lat, {}, std.sort.asc(u64));
+    r.note("a kernel's system-scope store to a mapped coherent host word woke {d} MONITORX/MWAITX waits: {d} us median, {d} us max (the wait began ~2 ms before the store, with a 200 ms timer budget)", .{ n, lat[n / 2] / 1000, lat[n - 1] / 1000 });
+    try r.expect(lat[n / 2] < 100 * std.time.ns_per_ms, "the median wait ran to the timer, not the store: {d} ms", .{lat[n / 2] / std.time.ns_per_ms});
+}
+
 fn mappedHost(r: *Receipt, e: *const Env) !void {
     const n = 4096;
     var out = try gpu.DeviceBuffer.alloc(e.d, n * 4);
@@ -444,6 +479,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("pageable_staging", staging, &env);
     try r.run("graph_capture_replay_update", graphs, &env);
     try r.run("mapped_and_registered_host_memory", mappedHost, &env);
+    try r.run("mwaitx_gpu_write_wake", mwaitxGpuWriteWake, &env);
     try r.run("allocators_and_oom", allocators, &env);
     try r.run("cuda_only_refusals", refusals, &env);
     try r.run("toolchain_f16x2_lane_bitcast", f16x2Lanes, &env);

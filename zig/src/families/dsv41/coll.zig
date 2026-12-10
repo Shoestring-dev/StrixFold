@@ -65,6 +65,7 @@ pub const Phase = enum(u16) {
     round_attn, // Point.attn_gather
     round_moe, // Point.moe_gather
     round_head, // Point.head_gather
+    round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
     prompt_engram, // prompt.zig engramApply (a prompt chunk)
     prompt_attn, // prompt.gather after attention
     prompt_moe, // prompt.gather after the MoE
@@ -75,8 +76,24 @@ pub const Phase = enum(u16) {
     ring_setup, // CUDA: the RDMA rings' queue-pair infos and their start barrier
     two_parts, // CUDA world 4: prompt2d's parts
     two_pair, // CUDA world 4: prompt2d's pair exchanges
+    round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     test_only = 0xffff,
 };
+
+/// Whether a phase is one of the prompt (prefill) pass's: a host thread waiting for those may park instead of spinning
+/// (host_wait.zig), while a decode round's waits (round_*, draft_*) keep their spins on the round's critical path.
+pub fn promptPhase(p: Phase) bool {
+    return switch (p) {
+        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head => true,
+        else => false,
+    };
+}
+
+/// promptPhase for a transport's site word (phase << 16 | layer, as tcp_wire's headers carry it).
+pub fn promptSite(site: u32) bool {
+    const p = std.enums.fromInt(Phase, @as(u16, @truncate(site >> 16))) orelse return false;
+    return promptPhase(p);
+}
 
 pub const Site = struct {
     phase: Phase,

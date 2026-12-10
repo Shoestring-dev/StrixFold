@@ -71,6 +71,9 @@ serve_load() {
   fi
   # (a configuration written before these settings existed runs with them off)
   SPAWN_UNIT=${SPAWN_UNIT:-0}
+  # the host waits: each rank's own (not in the handshake), so empty leaves the engine's default (prompt mwaitx, decode spin)
+  case ${COLL_PROMPT_WAIT:-} in ""|mwaitx|block|spin) ;; *) die "COLL_PROMPT_WAIT must be empty, mwaitx, block or spin, not $COLL_PROMPT_WAIT";; esac
+  case ${COLL_DECODE_WAIT:-} in ""|spin|mwaitx) ;; *) die "COLL_DECODE_WAIT must be empty, spin or mwaitx, not $COLL_DECODE_WAIT";; esac
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} ATTN_SIDE=${ATTN_SIDE:-1}
@@ -85,8 +88,11 @@ serve_load() {
   [[ ${QUEUE_RETRY_S:-} =~ ^[0-9]{0,4}$ ]] || die "QUEUE_RETRY_S must be empty or a whole number of seconds up to 9999"
   FILL_CUT_IN=${FILL_CUT_IN:-0}
   [[ $FILL_CUT_IN =~ ^[0-9]{1,7}$ ]] || die "FILL_CUT_IN must be a whole number of prompt tokens up to 9999999 (0: no cut-ins)"
-  FILL_CUT_IN=$((10#$FILL_CUT_IN)) FILL_SLICE_MS=$((10#$FILL_SLICE_MS))
+  FILL_ROUNDS=${FILL_ROUNDS:-1}
+  [[ $FILL_ROUNDS =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || die "FILL_ROUNDS must be a whole number of decode rounds from 1 to 64 (1: a round a slice)"
+  FILL_CUT_IN=$((10#$FILL_CUT_IN)) FILL_SLICE_MS=$((10#$FILL_SLICE_MS)) FILL_ROUNDS=$((10#$FILL_ROUNDS))
   [ "$FILL_CUT_IN" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_CUT_IN needs FILL_SLICE_MS above 0: a request cuts in between a prompt's slices"
+  [ "$FILL_ROUNDS" = 1 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_ROUNDS above 1 needs FILL_SLICE_MS above 0: rounds run between a prompt's slices"
   # the image keys (rank 0; unset, empty or 0: off, the engine and server as before; none enters the plan text)
   IMAGE_ROWS_CACHE_MIB=${IMAGE_ROWS_CACHE_MIB:-0} IMAGE_MEMO=${IMAGE_MEMO:-0} FILL_IMAGES=${FILL_IMAGES:-0} TOWER_SLICE_MS=${TOWER_SLICE_MS:-0}
   IMAGE_ROWS_BUDGET_MIB=${IMAGE_ROWS_BUDGET_MIB:-0}
@@ -104,9 +110,20 @@ serve_load() {
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   COLL_DTYPE=${COLL_DTYPE:-}
   case "$COLL_DTYPE" in ""|f32|bf16) ;; *) die "COLL_DTYPE must be empty, f32, or bf16, not $COLL_DTYPE";; esac
-  EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-}
+  HEAD_ARGMAX=${HEAD_ARGMAX:-}
+  case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
+  EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-} LOAD_RING=${LOAD_RING:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   case "$EXPERT_STRIPS" in ""|0|1) ;; *) die "EXPERT_STRIPS must be empty, 0, or 1, not $EXPERT_STRIPS";; esac
+  case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0, or 1, not $LOAD_RING";; esac
+  # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's defaults)
+  L2_PREFETCH_MODE=${L2_PREFETCH_MODE:-} L2_PREFETCH_BLOCKS=${L2_PREFETCH_BLOCKS:-}
+  case "$L2_PREFETCH_MODE" in
+    ""|plain|dlc|line|line_dlc|line256|line256_dlc|slc|glc_slc|glc|nt) ;;
+    *) die "L2_PREFETCH_MODE must be empty or plain, dlc, line, line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt, not $L2_PREFETCH_MODE";;
+  esac
+  [[ $L2_PREFETCH_BLOCKS =~ ^([1-9]|[1-5][0-9]|6[0-4])?$ ]] ||
+    die "L2_PREFETCH_BLOCKS must be empty or 1..64, not $L2_PREFETCH_BLOCKS"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
@@ -230,6 +247,8 @@ serve_env() {
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
   [ -n "${COLL_GPU_WARN_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WARN_S="$COLL_GPU_WARN_S")
+  [ -n "${COLL_PROMPT_WAIT:-}" ] && SERVE_ENV+=(TF_COLL_PROMPT_WAIT="$COLL_PROMPT_WAIT")
+  [ -n "${COLL_DECODE_WAIT:-}" ] && SERVE_ENV+=(TF_COLL_DECODE_WAIT="$COLL_DECODE_WAIT")
   # rank 0's Pillow child runs python3 -I, which ignores PYTHONPATH: a Pillow the box lacks comes by TF_PIL_PATH
   [ -n "${PIL_PATH:-}" ] && [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_PIL_PATH="$PIL_PATH")
   # COLL_TIME (1 or sync; empty: off): TF_DS_COLL_TIME, rank 0's collective time by kind on its lanes lines
@@ -243,6 +262,7 @@ serve_env() {
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
+  [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")
   [ -n "${QUEUE_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MIB="$QUEUE_MIB")
   [ -n "${QUEUE_RETRY_S:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_RETRY_S="$QUEUE_RETRY_S")
@@ -266,8 +286,13 @@ serve_env() {
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
   [ -n "${PREFILL_CHUNK_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_CHUNK_ROWS="$PREFILL_CHUNK_ROWS")
   [ -n "${COLL_DTYPE:-}" ] && [ "$COLL_DTYPE" != f32 ] && SERVE_ENV+=(TF_DS_COLL_DTYPE="$COLL_DTYPE")
+  [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   [ -n "${EXPERT_STRIPS:-}" ] && SERVE_ENV+=(TF_DS_EXPERT_STRIPS="$EXPERT_STRIPS")
+  [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
+  # rank-local, cache state only (the engine reads them in Round.usePrefetch): both ranks' own prefetch streams
+  [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
+  [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
   [ -n "${COPY_CORPUS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TENSORFOLD_COPY_CORPUS="$COPY_CORPUS")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")

@@ -46,3 +46,18 @@ They all launch the kit's code objects through `hiprt.py`, a ctypes HIP binding 
 Results go to `$TRI_WORK/results/*.jsonl`. `status.py` summarises them into `kernel_status.json`.
 
 `t_perf.py` and the `x_*.py` experiments measure device time. Run them under `rocprofv3 --kernel-trace` with the GPU lock (`/var/tmp/halo-gpu.lock`) held for the run, never a whole sweep, inside a quiet window (`~/bin/halo-quiet on <tag>` ... `~/bin/halo-quiet off <tag>`, always paired); the quiet lock is retired. `prof_table.py` aligns the trace with the log.
+
+## Writing a bit-exact HIP port: diagnostics
+
+A HIP port of one of these kernels has to round exactly where Triton's does, and Triton's backend fuses multiply-adds
+(`AllowFPOpFusion::Fast`) and expands `llvm.sqrt.f32` itself, so the source is not enough. Three tools (they need the
+pinned Triton, `~/venvs/triton/bin/python`, and no GPU):
+- `dump_ir.py LAUNCHES_JSON FN CONSTS [ttir|llir]` compiles one recorded launch and prints its TTIR and LLVM IR; the
+  hsaco's sha256 it prints first is the kit's file name for that variant, so the IR is exactly the kit's code.
+- `dump_variant.py KIT FN [OBJECT...]` prints a kit variant's constexprs and the disassembly of its code object beside a
+  HIP object's, for the instruction-level comparison (`aux.route_parts` was ported this way).
+- `score_model.py` models the router's score (`_exp_rr`, libdevice `log1pf`, `sqrt`) in IEEE fp32 against the correctly
+  rounded value in float64, which is how the frexp exponent adjustment (minus one below a mantissa of 2/3) was found.
+
+The GPU side is `zig/tests/dsv41_hip/route_test.zig` (`tf-dsv41-hip-route-test`): every router case through
+`tri_norm.route` both ways, and a bias-threshold search that reads the score's exact bits back out of the pick.

@@ -769,6 +769,9 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        nameThread();
+        // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
@@ -792,12 +795,14 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
+            var stepped = false;
             if (h.core.activeCount() > 0) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };
+                stepped = true;
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
@@ -809,7 +814,15 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does
+            const job = h.filling orelse {
+                rounds = 0;
+                continue;
+            };
+            if (stepped) rounds += 1;
+            if (stepped and rounds < h.info_.fill_rounds) continue;
+            rounds = 0;
+            h.fillMore(job);
         }
     }
 
@@ -846,6 +859,16 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+/// Names the engine thread "tf-lanes": /proc/<pid>/task/<tid>/comm and top's thread list tell it apart from the
+/// process's own thread and the HTTP threads (PR_SET_NAME, what pthread_setname_np does on Linux; 15 bytes).
+fn nameThread() void {
+    const PR_SET_NAME = 15;
+    var buf: [16]u8 = @splat(0);
+    const name = "tf-lanes";
+    @memcpy(buf[0..name.len], name);
+    _ = std.os.linux.syscall5(.prctl, PR_SET_NAME, @intFromPtr(&buf), 0, 0, 0);
+}
 
 test "a lane host serves the core's own tokens, in order, and cancels between rounds" {
     const gpa = std.testing.allocator;
@@ -955,5 +978,6 @@ test { _ = @import("lane_host_test.zig"); }
 test { _ = @import("lane_host_end_test.zig"); }
 test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
+test { _ = @import("lane_host_rounds_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
