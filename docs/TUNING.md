@@ -29,17 +29,30 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
 - **Link speed barely matters.** Raising the M5 pair's links from 19 to 51 Gb/s (Gen 2 to Gen 3 plus AMD's host-to-host
   setting) gave +1–2% decode and +6% prompt reading. Decode is limited by latency on small exchanges, not bandwidth.
   Details: [BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links).
-- **A greedy decode round sends 8 bytes a row, not the head's logits.** By default (`HEAD_ARGMAX` empty or 1) each rank
-  takes its own vocabulary half's argmax on the GPU and the ranks all-gather one (value, id) pair a row; they merge it
-  with the same comparison `argmaxRows` makes over `[rank 0 half | rank 1 half]` (the larger value, the lower id on a
-  tie, a NaN never larger, and 0 when the row's first value is NaN). The head GEMM and every logit are unchanged: the
-  round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB at sixteen), now it
-  sends R × 8 bytes (8, 48, 128 bytes), and the merge lands in the same buffer the greedy path read. A round whose
-  logits something else reads keeps the full gather: a sampled row, a grammar-constrained row, `ROUND_LOGITS_SHA` or
-  `TRACE_ROUNDS=2`, probes. `HEAD_ARGMAX=0` is the old path; `HEAD_ARGMAX=check` runs both and fails the round, with a
-  log line naming the row and the two ids, if the merged token differs from `argmaxRows` on the full logits — the way
-  to prove the new path exact on speed runs, since the SHA gate itself forces the full gather. It changes the
-  handshake's plan text (`head_argmax=0|check`), so the two ranks must agree and sf-disk keeps the paths' caches apart.
+- **A decode round sends 8 bytes a greedy row and at most 528 bytes a sampled row, not the head's logits.** By
+  default (`HEAD_ARGMAX` empty or 1) each rank works from its own vocabulary half. A greedy row's half argmax is
+  all-gathered as one (value, id) pair (8 bytes) and the ranks merge it with the same comparison `argmaxRows` makes
+  over `[rank 0 half | rank 1 half]` (larger value, lower id on a tie, a NaN never larger, 0 when the row's first
+  value is NaN). A sampled row with `top_k > 0` sends each half's top `top_k + 8` candidates (at most 64), a fixed
+  528-byte row (a NaN flag, 64 (value, local id) pairs, padding); the host merges the two lists with the sampler's
+  `before` order (larger value, lower global id) and feeds `sampleRow` exactly the candidates it would have taken from
+  the full row. A round that mixes greedy and sampled streams sends the widest row's candidate count for every row;
+  a greedy row uses its first candidate (the same token the 8-byte path gives). The head GEMM and every logit are
+  unchanged: where the round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB
+  at sixteen), it now sends R × 8 bytes for greedy rows or R × 528 bytes for sampled rows.
+
+  The full gather stays for: `temperature <= 0` rows with no sampled row in the round (the 8-byte argmax path),
+  `top_k == 0` (the nucleus path, which `sampleRow` refuses), `top_k + 8 > 64` (the sampler's `TooManyCandidates`),
+  grammar/constrained rows, probes (the layer harness), `LOGITS_SHA`/`ROUND_LOGITS_SHA`, and `TRACE_ROUNDS >= 2`.
+  Today's sampler lets a NaN among a row's first `top_k + 8` values contaminate its candidate list; when rank 0's half
+  holds such a NaN the round runs the full gather instead, so even that behavior is unchanged. `HEAD_ARGMAX=0` is the
+  old full path. `HEAD_ARGMAX=check` runs both paths on every row and fails the round, with a log line naming the row
+  and the differing token or candidate, if the halves' merge (greedy) or the candidate draw and set (sampled) differs
+  from the full logits — the way to prove the paths exact on speed runs, since the SHA gates themselves force the full
+  gather. It changes the handshake's plan text (`head_argmax=0|check`), so the two ranks must agree and sf-disk keeps
+  the paths' caches apart. `tools/dsv41-hip/bench_sample.py` sends fixed-seed sampled requests (temperature 0.6,
+  top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
+  tok/s.
 
 ## TCP retransmits
 
