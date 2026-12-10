@@ -38,6 +38,16 @@ const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
 
+/// One startup phase in the rank log: wall seconds, and GiB/s when it moved weights.
+fn logPhase(io: std.Io, t0: std.Io.Timestamp, name: []const u8, bytes: u64) void {
+    const ns: u64 = @intCast(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+    const secs = @as(f64, @floatFromInt(ns)) / 1e9;
+    if (bytes > 0) {
+        const gib = @as(f64, @floatFromInt(bytes)) / (1 << 30);
+        std.log.info("startup: {s}: {d:.2} s ({d:.1} GiB, {d:.1} GiB/s)", .{ name, secs, gib, if (ns > 0) gib / secs else 0 });
+    } else std.log.info("startup: {s}: {d:.2} s", .{ name, secs });
+}
+
 /// What a served request may carry (ADAPTER.md D13): text, or text with images when the vision tower is opened. The
 /// checkpoint's config.json is never changed: a text model keeps its vision_config and simply never opens the tower.
 pub const Modalities = enum { text, text_image };
@@ -319,6 +329,7 @@ pub const Model = struct {
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
         if (o.image_rows < image_rows_min or o.image_rows > image_rows_max) return error.BadImageTokens;
+        const t_all = std.Io.Timestamp.now(io, .awake);
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.* = undefined;
@@ -424,14 +435,17 @@ pub const Model = struct {
         // HIP: the AMD kit first (ADAPTER.md 7.4: every code object checked against its manifest, every kernel this
         // configuration reaches resolved), so a refused kit fails before the weights load, and its manifest's hash is
         // there for the peers' handshake
+        const t_kit = std.Io.Timestamp.now(io, .awake);
         if (gpu.backend == .hip) {
             const caps = try ctx.caps();
             m.kit = try gpu.Kit.open(gpa, io, d, o.hip_kit orelse try std.fs.path.join(a, &.{ o.kit_dir, "hip" }), caps.archName(), .{ .drafts = o.drafts, .engram = c.engram_layers.slice().len > 0, .graphs = o.graphs, .vision = o.modalities == .text_image and o.rank == 0 });
             m.aux_which = try tri_aux.Which.fromEnv();
         }
         errdefer if (gpu.backend == .hip) m.kit.deinit();
+        logPhase(io, t_kit, "kit and code objects", 0);
 
         // the weights (and the DSpark blocks) from the lane's rank cache
+        const t_cache = std.Io.Timestamp.now(io, .awake);
         m.cache_dir = try std.Io.Dir.cwd().openDir(io, o.cache_dir, .{ .iterate = true });
         errdefer m.cache_dir.close(io);
         const cache_name = try rank_cache.find(a, io, m.cache_dir, o.rank, o.world);
@@ -439,6 +453,7 @@ pub const Model = struct {
         errdefer m.ix.deinit();
         m.cache_file = try m.cache_dir.openFile(io, cache_name, .{});
         errdefer m.cache_file.close(io);
+        logPhase(io, t_cache, "rank cache find, open and validate", 0);
         const sp = try fan_mod.split(o.rank, o.world);
         // TF_DS_EDIT: an edit of blocks' wo_b and shared w2 outputs (edit.zig), loaded with the weights; not on 2D
         var edits: ?edit_mod.File = null;
@@ -450,13 +465,16 @@ pub const Model = struct {
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
         const expert_strips = if (gpu.backend == .hip) (if (sp.pair == null) try weights.expertStripsEnabled(hip_load.kitHasExpertStrips(m.kit)) else false) else false;
+        const t_w = std.Io.Timestamp.now(io, .awake);
         m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null, expert_strips);
         errdefer m.w.deinit();
+        logPhase(io, t_w, "weights load", m.w.bytes);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
         // over the links
+        const t_coll = std.Io.Timestamp.now(io, .awake);
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
@@ -469,6 +487,7 @@ pub const Model = struct {
             m.coll = m.nccl.coll();
         } else return error.NoCollective;
         errdefer m.coll.close();
+        logPhase(io, t_coll, "collectives bootstrap and handshake", 0);
         if (o.graphs and !m.coll.capturable) return error.GraphsNeedCapturableCollective;
         // TF_DS_COLL_TIME (coll.Timer): every rank checks the value, rank 0 times its calls (lanes logs them)
         if (try coll.Timer.parseMode(if (std.c.getenv("TF_DS_COLL_TIME")) |v| std.mem.span(v) else null)) |mode| {
@@ -491,6 +510,7 @@ pub const Model = struct {
         errdefer if (gpu.features.verbs_rdma) if (m.ring) |r| r.destroy(gpa);
         errdefer if (m.rdma_mod) |*x| x.unload();
 
+        const t_kern = std.Io.Timestamp.now(io, .awake);
         if (gpu.backend == .cuda) {
             // kernels: the recorded Triton set, the served extension cubins, the torch-op images
             m.set = try gpu.aot.Set.load(gpa, io, d, ctx.device, o.aot_dir orelse try std.fs.path.join(a, &.{ o.kit_dir, "aot" }));
@@ -524,6 +544,7 @@ pub const Model = struct {
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
+        logPhase(io, t_kern, "kernel sets and coverage", 0);
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
@@ -553,6 +574,7 @@ pub const Model = struct {
         if (m.edit_id.len > 0) std.log.info("dsv41: TF_DS_EDIT {s}: {d} projections edited", .{ m.edit_id, n_edits });
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar) for every position a stream reaches
+        const t_rope = std.Io.Timestamp.now(io, .awake);
         const half = c.rope_dim / 2;
         const rope_rows = m.context_cap + round.max_rows + 1;
         m.rope_buf = try gpu.DeviceBuffer.alloc(d, 4 * rope_rows * half * 4);
@@ -571,7 +593,9 @@ pub const Model = struct {
         const tbl = rope_rows * half * 4;
         const rope: prompt.Rope = .{ .cos = m.rope_buf.ptr, .sin = m.rope_buf.ptr + tbl };
         const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 3 * tbl };
+        logPhase(io, t_rope, "rope tables", @intCast(m.rope_buf.len));
 
+        const t_setup = std.Io.Timestamp.now(io, .awake);
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
@@ -630,10 +654,14 @@ pub const Model = struct {
                 m.dr.?.graphs = &m.pgraphs.?;
             }
         }
+        logPhase(io, t_setup, "pool, prompt, round and drafter setup", 0);
+        const t_sync = std.Io.Timestamp.now(io, .awake);
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        logPhase(io, t_sync, "warm-up sync", 0);
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
+        const t_engram = std.Io.Timestamp.now(io, .awake);
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -661,6 +689,7 @@ pub const Model = struct {
                 m.eh.?.paio = m.paio;
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
+        logPhase(io, t_engram, "engram tables", 0);
 
         // a vision checkpoint's image routing bias (without it a prompt with images is refused; text runs as ever)
         if (gpu.features.vision and c.vision and o.modalities == .text_image) {
@@ -707,6 +736,7 @@ pub const Model = struct {
             m.logits_buf = null;
         };
         m.logits = m.logits_buf.?.slice(f32);
+        logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
 

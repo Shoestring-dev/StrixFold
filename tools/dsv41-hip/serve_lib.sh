@@ -112,9 +112,10 @@ serve_load() {
   case "$COLL_DTYPE" in ""|f32|bf16) ;; *) die "COLL_DTYPE must be empty, f32, or bf16, not $COLL_DTYPE";; esac
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
-  EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-}
+  EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-} LOAD_RING=${LOAD_RING:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   case "$EXPERT_STRIPS" in ""|0|1) ;; *) die "EXPERT_STRIPS must be empty, 0, or 1, not $EXPERT_STRIPS";; esac
+  case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0, or 1, not $LOAD_RING";; esac
   # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's defaults)
   L2_PREFETCH_MODE=${L2_PREFETCH_MODE:-} L2_PREFETCH_BLOCKS=${L2_PREFETCH_BLOCKS:-}
   case "$L2_PREFETCH_MODE" in
@@ -288,6 +289,7 @@ serve_env() {
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   [ -n "${EXPERT_STRIPS:-}" ] && SERVE_ENV+=(TF_DS_EXPERT_STRIPS="$EXPERT_STRIPS")
+  [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
   # rank-local, cache state only (the engine reads them in Round.usePrefetch): both ranks' own prefetch streams
   [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
   [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
