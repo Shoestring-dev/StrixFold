@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (tok.err) |e| return fail(if (tok.problem.len > 0) tok.problem else @errorName(e));
     const text = tok.text.?;
     defer text.deinit();
-    std.log.info("startup: tokenizer: {d:.2} s (concurrent with the engine open)", .{@as(f64, @floatFromInt(t_tok.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9});
+    std.log.info("startup: tokenizer: its own {d:.2} s, {d:.2} s from spawn to join (concurrent with the engine open)", .{ @as(f64, @floatFromInt(tok.ns)) / 1e9, @as(f64, @floatFromInt(t_tok.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9 });
     code = serve.run(gpa, io, args, .{
         .engine = opened.engine,
         .text = text.text(),
@@ -99,12 +99,15 @@ const TokenizerLoad = struct {
     text: ?*hf_text.HfText = null,
     problem: []const u8 = "",
     err: ?anyerror = null,
+    ns: u64 = 0, // the thread's own wall time
 
     fn run(t: *TokenizerLoad) void {
+        const t0 = std.Io.Timestamp.now(t.io, .awake);
         t.text = hf_text.HfText.load(std.heap.smp_allocator, t.io, t.dir, std.heap.smp_allocator, &t.problem) catch |e| {
             t.err = e;
             return;
         };
+        t.ns = @intCast(t0.durationTo(std.Io.Timestamp.now(t.io, .awake)).nanoseconds);
     }
 };
 

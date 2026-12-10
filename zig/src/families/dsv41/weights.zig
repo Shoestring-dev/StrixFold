@@ -248,6 +248,19 @@ const Loader = struct {
     expert_ns: u64 = 0,
     upload_bytes: u64 = 0,
     upload_ns: u64 = 0,
+    // The ring path's six stacked scale rows (kept across layers: no per-layer allocation churn) and its entry list.
+    ring_stacks: [6]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty, .empty, .empty },
+    items: std.ArrayList(Item) = .empty,
+    dest: std.ArrayList(usize) = .empty, // the packed trellis buffer's per-entry offsets
+    stack_bytes: u64 = 0,
+    stack_ns: u64 = 0,
+    // Where the entries came from: a span view (the whole layer read at once) or a read of their own.
+    span_hits: u64 = 0,
+    span_hit_bytes: u64 = 0,
+    entry_reads: u64 = 0,
+    entry_bytes: u64 = 0,
+    entry_ns: u64 = 0,
+    trace: bool = false, // TF_DS_LOAD_TRACE: a line for every layer's experts
 
     fn deinit(L: *Loader) void {
         if (L.stream) |s| s.synchronize() catch {};
@@ -256,6 +269,9 @@ const Loader = struct {
         L.host.deinit(L.gpa);
         L.aux.deinit(L.gpa);
         L.scratch.deinit(L.gpa);
+        for (&L.ring_stacks) |*b| b.deinit(L.gpa);
+        L.items.deinit(L.gpa);
+        L.dest.deinit(L.gpa);
         if (L.span_buf) |b| std.heap.page_allocator.free(b);
         if (L.direct) |*f| f.close();
     }
@@ -321,20 +337,19 @@ const Loader = struct {
 
     /// The expert entries in cache file order: each expert's w1 / w3 / w2 trellis, then its suh / svh scale rows.
     /// error.NotApplicable when the source is not a cache or the entries are not laid out in that order.
-    fn expertItems(L: *Loader, prefixes: []const [3][]u8, pq: anytype, e_count: usize, sizes: []const usize, stacks: *const [6]StackRow) ![]Item {
+    fn expertItems(L: *Loader, prefixes: []const [3][]u8, pq: anytype, e_count: usize, stacks: *const [6]StackRow) ![]const Item {
         const c = switch (L.src) {
             .cache => |x| x,
             .shards => return error.NotApplicable,
         };
-        var list: std.ArrayList(Item) = .empty;
-        errdefer list.deinit(L.gpa);
+        L.items.clearRetainingCapacity();
         var kb: [256]u8 = undefined;
         var prev_end: u64 = 0;
         for (0..e_count) |e| {
             for (0..3) |j| {
                 const en = c.index.get(try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr")) orelse return error.NotApplicable;
-                if (en.bytes != sizes[j * e_count + e] or en.offset < prev_end) return error.NotApplicable;
-                try list.append(L.gpa, .{ .off = en.offset, .len = en.bytes, .j = @intCast(j), .e = @intCast(e), .part = .tr });
+                if (en.offset < prev_end) return error.NotApplicable;
+                try L.items.append(L.gpa, .{ .off = en.offset, .len = en.bytes, .j = @intCast(j), .e = @intCast(e), .part = .tr });
                 prev_end = en.offset + en.bytes;
                 for ([_]Item.Part{ .suh, .svh }) |part| {
                     const st = &stacks[stackIndex(@intCast(j), part)];
@@ -342,12 +357,12 @@ const Loader = struct {
                     if (pe.bytes != st.src_len * 2) return error.NotApplicable;
                     const start = pe.offset + st.off * 2;
                     if (start < prev_end) return error.NotApplicable;
-                    try list.append(L.gpa, .{ .off = start, .len = st.len * 2, .j = @intCast(j), .e = @intCast(e), .part = part });
+                    try L.items.append(L.gpa, .{ .off = start, .len = st.len * 2, .j = @intCast(j), .e = @intCast(e), .part = part });
                     prev_end = start + st.len * 2;
                 }
             }
         }
-        return list.toOwnedSlice(L.gpa);
+        return L.items.items;
     }
 
     /// Starts the ring over the items' byte range; a failure here falls back to the span path, never fails the load.
@@ -360,9 +375,17 @@ const Loader = struct {
 
     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
     fn entry(L: *Loader, key: []const u8) ![]u8 {
-        if (L.spanned(key)) |bytes| return bytes;
+        if (L.spanned(key)) |bytes| {
+            L.span_hits += 1;
+            L.span_hit_bytes += bytes.len;
+            return bytes;
+        }
+        const t0 = nowNs();
         try L.host.resize(L.gpa, try L.src.size(key));
         try L.src.read(key, L.host.items);
+        L.entry_ns += nowNs() - t0;
+        L.entry_reads += 1;
+        L.entry_bytes += L.host.items.len;
         return L.host.items;
     }
 
@@ -532,8 +555,43 @@ const Loader = struct {
             }
         };
         const pq: Parts = .{ .gu = gu, .half = half, .dcols = dcols };
-        // the parts below sit together in the cache, expert by expert: read them whole, then visit them in memory
-        if (try L.expertSpan(prefixes, pq)) |extent| L.beginSpan(extent[0], extent[1]);
+        var x: Experts = undefined;
+        // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
+        // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
+        const off = gu[0] - half[0];
+        const stacks = [_]StackRow{
+            .{ .dst = &x.suh_g, .proj = 0, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_g" },
+            .{ .dst = &x.suh_u, .proj = 1, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_u" },
+            .{ .dst = &x.svh_g, .proj = 0, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_g" },
+            .{ .dst = &x.svh_u, .proj = 1, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_u" },
+            .{ .dst = &x.suh_d, .proj = 2, .part = "suh", .len = width, .src_len = down_k, .off = off, .name = "suh_d" },
+            .{ .dst = &x.svh_d, .proj = 2, .part = "svh", .len = down_n, .src_len = down_n, .off = 0, .name = "svh_d" },
+        };
+        // The parts lie together in the cache in expert-major file order. With TF_DS_LOAD_RING a reader thread fills
+        // pinned pieces ahead of this thread, which uploads them asynchronously: the same bytes to the same offsets.
+        // Elsewhere (or on a source without a cache) the span is read whole below, before the device buffer, as before.
+        var items: []const Item = &.{};
+        var ring: ?*load_ring.Ring = null;
+        const cache_src = switch (L.src) { .cache => true, .shards => false };
+        if (comptime gpu.backend == .hip) {
+            if (L.ring_on and cache_src) {
+                if (L.expertItems(prefixes, pq, e_count, &stacks)) |it| {
+                    items = it;
+                    ring = L.startExpertRing(items) catch |err| blk: {
+                        std.log.warn("rank cache: ring read of {s}'s experts failed ({t}); reading them the old way", .{ p, err });
+                        break :blk null;
+                    };
+                } else |err| switch (err) {
+                    error.NotApplicable => {},
+                    else => return err,
+                }
+            }
+        }
+        if (ring == null) {
+            // the old path: one whole read of the layer's expert bytes, before the device buffer is allocated
+            if (try L.expertSpan(prefixes, pq)) |extent| L.beginSpan(extent[0], extent[1]);
+        }
+        // The span, when the old path read one, must stay valid through the row stacks after the tables.
         defer L.endSpan();
         // sizes & shapes first: one buffer, gate trellises of every expert, then up, then down
         const sizes = try L.gpa.alloc(usize, 3 * e_count);
@@ -585,8 +643,8 @@ const Loader = struct {
         const ptrs = try L.gpa.alloc(u64, 3 * e_count);
         defer L.gpa.free(ptrs);
         // device offsets in the packed trellis buffer: gate trellises of every expert, then up, then down
-        const dest = try L.gpa.alloc(usize, 3 * e_count);
-        defer L.gpa.free(dest);
+        try L.dest.resize(L.gpa, 3 * e_count);
+        const dest = L.dest.items;
         {
             var at: usize = 0;
             for (0..3) |j| for (0..e_count) |e| {
@@ -595,48 +653,10 @@ const Loader = struct {
                 at += sizes[idx];
             };
         }
-        var x: Experts = undefined;
-        // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
-        // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
-        const off = gu[0] - half[0];
-        const stacks = [_]StackRow{
-            .{ .dst = &x.suh_g, .proj = 0, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_g" },
-            .{ .dst = &x.suh_u, .proj = 1, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_u" },
-            .{ .dst = &x.svh_g, .proj = 0, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_g" },
-            .{ .dst = &x.svh_u, .proj = 1, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_u" },
-            .{ .dst = &x.suh_d, .proj = 2, .part = "suh", .len = width, .src_len = down_k, .off = off, .name = "suh_d" },
-            .{ .dst = &x.svh_d, .proj = 2, .part = "svh", .len = down_n, .src_len = down_n, .off = 0, .name = "svh_d" },
-        };
-        // the six stacked rows are built as their entries come in and uploaded once each after the trellises
-        var stack_bufs: [stacks.len][]u8 = undefined;
-        var stack_made: usize = 0;
-        defer for (stack_bufs[0..stack_made]) |b| L.gpa.free(b);
-        for (stacks, 0..) |s, k| {
-            stack_bufs[k] = try L.gpa.alloc(u8, e_count * s.len * 2);
-            stack_made = k + 1;
-        }
-        // The parts lie together in the cache in expert-major file order. With TF_DS_LOAD_RING a reader thread fills
-        // pinned pieces ahead of this thread, which uploads them asynchronously: the same bytes to the same offsets.
-        // Elsewhere (or on a source without a cache) read the span whole and upload as before.
-        var items: []Item = &.{};
-        defer if (items.len > 0) L.gpa.free(items);
-        var ring: ?*load_ring.Ring = null;
-        const cache_src = switch (L.src) { .cache => true, .shards => false };
-        if (comptime gpu.backend == .hip) {
-            if (L.ring_on and cache_src) {
-                if (L.expertItems(prefixes, pq, e_count, sizes, &stacks)) |it| {
-                    items = it;
-                    ring = L.startExpertRing(items) catch |err| blk: {
-                        std.log.warn("rank cache: ring read of {s}'s experts failed ({t}); reading them the old way", .{ p, err });
-                        break :blk null;
-                    };
-                } else |err| switch (err) {
-                    error.NotApplicable => {},
-                    else => return err,
-                }
-            }
-        }
         if (ring) |r| {
+            // the six stacked rows fill as their entries come in (file order), in buffers kept across layers
+            for (stacks, 0..) |s, k| try L.ring_stacks[k].resize(L.gpa, e_count * s.len * 2);
+            const t_stack = nowNs();
             for (items) |it| {
                 r.releaseBefore(it.off);
                 const v = try r.view(it.off, it.len);
@@ -670,18 +690,18 @@ const Loader = struct {
                     .suh, .svh => {
                         const k = stackIndex(it.j, it.part);
                         const st = &stacks[k];
-                        const dst = stack_bufs[k][@as(usize, it.e) * st.len * 2 ..][0 .. st.len * 2];
+                        const dst = L.ring_stacks[k].items[@as(usize, it.e) * st.len * 2 ..][0 .. st.len * 2];
                         if (v.len() != dst.len) return error.UnexpectedTensor;
                         @memcpy(dst[0..v.first.len], v.first);
                         if (v.second.len > 0) @memcpy(dst[v.first.len..][0..v.second.len], v.second);
                     },
                 }
             }
+            L.stack_ns += nowNs() - t_stack;
+            for (stacks, 0..) |_, k| L.stack_bytes += L.ring_stacks[k].items.len;
             r.finish();
         } else {
-            // the parts sit together in the cache, expert by expert: read them whole, then visit them in memory
-            if (try L.expertSpan(prefixes, pq)) |extent| L.beginSpan(extent[0], extent[1]);
-            defer L.endSpan();
+            // the span (read above) holds them; visit them in memory
             for (0..3) |j| for (0..e_count) |e| {
                 const idx = j * e_count + e;
                 const key = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr");
@@ -701,14 +721,6 @@ const Loader = struct {
                 }
                 ptrs[idx] = buf.ptr + dest[idx];
             };
-            for (stacks, 0..) |s, k| {
-                const j = s.proj;
-                for (0..e_count) |e| {
-                    const row = try L.entry(try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), s.part));
-                    if (row.len != s.src_len * 2) return error.UnexpectedTensor;
-                    @memcpy(stack_bufs[k][e * s.len * 2 ..][0 .. s.len * 2], row[s.off * 2 ..][0 .. s.len * 2]);
-                }
-            }
         }
         if (repack_strips) {
             L.repack_layers += 1;
@@ -757,8 +769,25 @@ const Loader = struct {
             x.k2_counts.?[0][@intCast(k2s[e])] += 1;
             x.k2_counts.?[1][@intCast(k2s[2 * e_count + e])] += 1;
         }
-        for (stacks, 0..) |s, k| {
-            s.dst.* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{s}", .{ p, s.name }), stack_bufs[k]);
+        if (ring != null) {
+            for (stacks, 0..) |s, k| {
+                s.dst.* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{s}", .{ p, s.name }), L.ring_stacks[k].items);
+            }
+        } else {
+            // the old path, exactly: one aux buffer per row stack, filled after the trellises
+            for (stacks) |s| {
+                try L.aux.resize(L.gpa, e_count * s.len * 2);
+                const t_stack = nowNs();
+                for (0..e_count) |e| {
+                    const j = s.proj;
+                    const row = try L.entry(try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), s.part));
+                    if (row.len != s.src_len * 2) return error.UnexpectedTensor;
+                    @memcpy(L.aux.items[e * s.len * 2 ..][0 .. s.len * 2], row[s.off * 2 ..][0 .. s.len * 2]);
+                }
+                L.stack_ns += nowNs() - t_stack;
+                L.stack_bytes += L.aux.items.len;
+                s.dst.* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{s}", .{ p, s.name }), L.aux.items);
+            }
         }
         return x;
     }
@@ -838,9 +867,12 @@ const Loader = struct {
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
         {
+            const before = L.w.bytes;
             const t0 = nowNs();
             lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
-            L.expert_ns += nowNs() - t0;
+            const ns = nowNs() - t0;
+            L.expert_ns += ns;
+            if (L.trace) std.log.info("startup: {s} experts: {d:.1} GiB in {d:.2} s", .{ p, @as(f64, @floatFromInt(L.w.bytes - before)) / (1 << 30), @as(f64, @floatFromInt(ns)) / 1e9 });
         }
         if (shared_alone) {
             var pb: [256]u8 = undefined;
@@ -922,9 +954,10 @@ pub fn loadWith(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Co
         std.log.err("TF_DS_LOAD_RING must be empty, 0 or 1", .{});
         return error.BadSetting;
     } else false;
+    const trace = if (getenv("TF_DS_LOAD_TRACE")) |v| !std.mem.eql(u8, v, "0") else false;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .expert_strips = expert_strips, .ring_on = ring_on };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .expert_strips = expert_strips, .ring_on = ring_on, .trace = trace };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
@@ -975,6 +1008,8 @@ pub fn loadWith(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Co
         std.log.info("startup: weights expert reads (span): {d:.1} GiB in {d:.2} s ({d:.1} GiB/s)", .{ gib.of(L.span_bytes), @as(f64, @floatFromInt(L.span_ns)) / 1e9, gib.rate(L.span_bytes, L.span_ns) });
     }
     std.log.info("startup: weights experts: {d:.1} GiB in {d:.2} s", .{ gib.of(L.expert_bytes), @as(f64, @floatFromInt(L.expert_ns)) / 1e9 });
+    std.log.info("startup: weights entries: {d} span hits ({d:.1} GiB), {d} single reads ({d:.1} GiB in {d:.2} s)", .{ L.span_hits, gib.of(L.span_hit_bytes), L.entry_reads, gib.of(L.entry_bytes), @as(f64, @floatFromInt(L.entry_ns)) / 1e9 });
+    std.log.info("startup: weights expert stacks: {d:.1} GiB copied in {d:.2} s", .{ gib.of(L.stack_bytes), @as(f64, @floatFromInt(L.stack_ns)) / 1e9 });
     std.log.info("startup: weights non-expert: {d:.1} GiB in {d:.2} s", .{ gib.of(w.bytes - L.expert_bytes), @as(f64, @floatFromInt(if (total_ns > L.expert_ns) total_ns - L.expert_ns else 0)) / 1e9 });
     std.log.info("startup: weights uploads: {d:.1} GiB in {d:.2} s ({d:.1} GiB/s), final stream wait {d:.2} s", .{ gib.of(L.upload_bytes), @as(f64, @floatFromInt(L.upload_ns)) / 1e9, gib.rate(L.upload_bytes, L.upload_ns), @as(f64, @floatFromInt(sync_ns)) / 1e9 });
     std.log.info("startup: weights load (all): {d:.1} GiB in {d:.2} s ({d:.1} GiB/s)", .{ gib.of(w.bytes), @as(f64, @floatFromInt(total_ns)) / 1e9, gib.rate(w.bytes, total_ns) });
