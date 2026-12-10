@@ -110,6 +110,8 @@ serve_load() {
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   COLL_DTYPE=${COLL_DTYPE:-}
   case "$COLL_DTYPE" in ""|f32|bf16) ;; *) die "COLL_DTYPE must be empty, f32, or bf16, not $COLL_DTYPE";; esac
+  HEAD_ARGMAX=${HEAD_ARGMAX:-}
+  case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
   EXPERTS_FUSED=${EXPERTS_FUSED:-} EXPERT_STRIPS=${EXPERT_STRIPS:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   case "$EXPERT_STRIPS" in ""|0|1) ;; *) die "EXPERT_STRIPS must be empty, 0, or 1, not $EXPERT_STRIPS";; esac
@@ -283,6 +285,7 @@ serve_env() {
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
   [ -n "${PREFILL_CHUNK_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_CHUNK_ROWS="$PREFILL_CHUNK_ROWS")
   [ -n "${COLL_DTYPE:-}" ] && [ "$COLL_DTYPE" != f32 ] && SERVE_ENV+=(TF_DS_COLL_DTYPE="$COLL_DTYPE")
+  [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   [ -n "${EXPERT_STRIPS:-}" ] && SERVE_ENV+=(TF_DS_EXPERT_STRIPS="$EXPERT_STRIPS")
   # rank-local, cache state only (the engine reads them in Round.usePrefetch): both ranks' own prefetch streams
