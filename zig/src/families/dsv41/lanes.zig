@@ -1286,7 +1286,12 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        var n = @min(self.m.prefill_chunk, f.len - f.start);
+        // A solo prompt may use the larger TF_DS_PREFILL_CHUNK_ROWS (e.g. 4096) to amortize expert weight reads; while
+        // another stream decodes, stay at the original service quantum (model.chunk_rows) so its rounds keep their
+        // latency (the fork's adaptive prefill batching). The cache/disk checkpoints below still trim the tail.
+        const other_streams = self.streams.count() > 1;
+        const cap = if (other_streams) @min(self.m.prefill_chunk, model.chunk_rows) else self.m.prefill_chunk;
+        var n = @min(cap, f.len - f.start);
         // When prefill_chunk > model.chunk_rows (e.g. 4096), stop on disk / prefix-reuse checkpoints (multiples of
         // model.chunk_rows) and ensure any tail crossing replay fits within the split halves.
         if (n > model.chunk_rows) {
