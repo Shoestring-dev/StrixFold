@@ -989,7 +989,11 @@ pub const Lanes = struct {
         const n = a.prompt().len;
         if (n == 0 or b.prompt().len != n or n > prompt.batch_max_rows) return error.MergeTooLong;
         if (a.images.len > 0 or b.images.len > 0) return error.MergeNeedsText;
-        if (self.fill != null) return error.FillBusy;
+        // a paused pass: this pair cuts in on it, as a short prompt's fill would (the next chunk resumes it)
+        if (self.fill != null) {
+            try self.setAside(a);
+            if (self.held) |*h| h.away = true;
+        }
         const size = std.mem.alignForward(usize, n + @max(a.max_new, b.max_new) + m.eng.round_rows + 2, model.chunk_rows);
         const slot_a = std.mem.indexOfScalar(bool, self.used[0..m.streams], false) orelse return error.NoFreeSlot;
         self.used[slot_a] = true;
@@ -1036,6 +1040,7 @@ pub const Lanes = struct {
         const tb = try self.firstToken(b, lb);
         self.streams.getPtr(a).?.first = ta;
         self.streams.getPtr(b).?.first = tb;
+        self.closeFill(); // (restores a pass the pair cut in on)
         return true;
     }
 
