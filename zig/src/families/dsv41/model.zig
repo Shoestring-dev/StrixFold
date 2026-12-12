@@ -1175,6 +1175,7 @@ pub const Model = struct {
         const n = a.len;
         if (n == 0 or b.len != n or n > c.window or 2 * n > m.ch.cap or 2 * n > m.ids64.len or 2 * n > m.host_pos.len) return error.BadChunk;
         if (!prompt.envBatch()) return error.NeedsPromptBatch;
+        if (n > prompt.batch_max_rows) return error.MergeTooLong;
         if (m.dr != null) return error.MergeNeedsNoDrafts;
         if (m.ahead) |th| th.join();
         m.ahead = null;

@@ -401,6 +401,10 @@ pub var grouped_pdl = true;
 pub var grouped_pdl_gate = false;
 /// Which of a merged pass's two scratch slots the next grouped calls use (0 outside it).
 pub var grouped_slot: usize = 0;
+/// The longest prompt the merged fast path takes (TF_DS_PROMPT_BATCH_MAX): at <= 8 tokens the merged chunk is the
+/// 16-row ring capacity and the batched whole-chunk M=16 kernels are bit-identical to the one-sequence fills; above
+/// it the whole-chunk kernels change M and are not exact.
+pub var batch_max_rows: usize = 8;
 
 /// Read TF_DS_PROMPT_BATCH (0/1) into prompt_batch (the served env -i passes SERVE_ENV's value).
 pub var force_batch: ?bool = null; // a test-only override (the isolated full-pass harness)
@@ -410,6 +414,7 @@ pub fn envBatch() bool {
         return b;
     }
     if (std.c.getenv("TF_DS_PROMPT_BATCH")) |v| prompt_batch = !std.mem.eql(u8, std.mem.span(v), "0");
+    if (std.c.getenv("TF_DS_PROMPT_BATCH_MAX")) |v| batch_max_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch batch_max_rows;
     return prompt_batch;
 }
 
