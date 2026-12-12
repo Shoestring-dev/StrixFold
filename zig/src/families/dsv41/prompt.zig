@@ -399,6 +399,8 @@ pub var grouped_pdl = true;
 /// A one-shot: the next grouped launch runs without PDL, fully waiting for the previous kernel (a segment switch's
 /// chain cut), then the following launches chain again.
 pub var grouped_pdl_gate = false;
+/// Which of a merged pass's two scratch slots the next grouped calls use (0 outside it).
+pub var grouped_slot: usize = 0;
 
 /// Read TF_DS_PROMPT_BATCH (0/1) into prompt_batch (the served env -i passes SERVE_ENV's value).
 pub var force_batch: ?bool = null; // a test-only override (the isolated full-pass harness)
@@ -518,8 +520,10 @@ pub const Chunk = struct {
     ws: exl3_prefill.Workspace,
     blas_ws: u64, // cuBLAS workspace
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
-    gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
-    gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
+    gxh: u64 = 0, // fp16 [2, 128, the largest group's sum of K]: a merged pass's two segment slots
+    gxh_half: u64 = 0, // one slot's bytes (0: a shared scratch chunk, slot 0 only)
+    gz: u64 = 0, // fp32 [2, the largest group's split-K partials at 128 rows]
+    gz_half: u64 = 0, // one slot's bytes
     counters: [640]Counter = undefined,
     n_counters: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
@@ -824,8 +828,10 @@ pub const Chunk = struct {
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
-        ch.gxh = try a.take(128 * max_gk * 2);
-        ch.gz = try a.take(@max(max_gz, 1) * 4);
+        ch.gxh_half = 128 * max_gk * 2;
+        ch.gxh = try a.take(2 * ch.gxh_half);
+        ch.gz_half = @max(max_gz, 1) * 4;
+        ch.gz = try a.take(2 * ch.gz_half);
         // the scratch as experts.py makes it: zeros, the member lists -1
         for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
         try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
@@ -887,9 +893,9 @@ fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk:
     max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&[_]weights.Linear{l}, 128));
     if (ch.n_counters == ch.counters.len) return error.TooManyLinears;
     const bytes = 8 * (l.n / 128) * 4;
-    const ptr = try a.take(bytes);
-    try fill(e, ptr, 0, bytes);
-    ch.counters[ch.n_counters] = .{ .words = l.words, .ptr = ptr };
+    const ptr = try a.take(2 * bytes);
+    try fill(e, ptr, 0, 2 * bytes);
+    ch.counters[ch.n_counters] = .{ .words = l.words, .ptr = ptr, .bytes = bytes };
     ch.n_counters += 1;
 }
 
@@ -935,10 +941,10 @@ fn fill32(e: *const Engine, dst: u64, value: u32, words: usize) !void {
 }
 
 /// A layer's split-K counters (Exl3Linear.counters) by its trellis words.
-pub const Counter = struct { words: u64, ptr: u64 };
+pub const Counter = struct { words: u64, ptr: u64, bytes: usize = 0 };
 
 pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
-    for (ch.counters[0..ch.n_counters]) |c| if (c.words == l.words) return c.ptr;
+    for (ch.counters[0..ch.n_counters]) |c| if (c.words == l.words) return c.ptr + grouped_slot * c.bytes;
     return error.NoCounters;
 }
 
@@ -955,14 +961,16 @@ pub fn groupedZ(e: *const Engine, ch: *const Chunk, gz: u64, m: usize, ls: []con
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
     var off: usize = 0;
+    const xh0 = ch.gxh + grouped_slot * ch.gxh_half;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = xh0 + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
         off += m * l.k;
     }
     const pdl = grouped_pdl and !grouped_pdl_gate;
     if (grouped_pdl_gate) grouped_pdl_gate = false;
+    const z0 = if (gz == ch.gz) gz + grouped_slot * ch.gz_half else gz;
     try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, pdl);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, gz, pdl, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, z0, pdl, true);
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
