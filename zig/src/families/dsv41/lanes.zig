@@ -179,7 +179,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, fill_merged = 19 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -882,6 +882,7 @@ pub const Lanes = struct {
         return .{ .ptr = self, .vtable = &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .prefill_pair = prefillPairFn,
             .first = firstFn,
             .queue = queueFn,
             .read = readFn,
@@ -968,6 +969,91 @@ pub const Lanes = struct {
             ended(err);
             return err;
         };
+    }
+
+    /// Two equal-length short prompts in one merged pass (TF_DS_PROMPT_BATCH=1, both <= prompt.batch_max_rows):
+    /// placement for both, one fillMerged, each prompt's first token. Whole (a cut-in included): no slices.
+    fn prefillPairFn(ptr: *anyopaque, a: *lanes.Stream, b: *lanes.Stream, budget_ns: u64) anyerror!bool {
+        _ = budget_ns;
+        return prefillPair(of(ptr), a, b) catch |err| {
+            ended(err);
+            return err;
+        };
+    }
+
+    fn prefillPair(self: *Lanes, a: *lanes.Stream, b: *lanes.Stream) !bool {
+        const m = self.m;
+        const gpa = self.gpa;
+        if (!prompt.envBatch()) return error.NeedsPromptBatch;
+        const n = a.prompt().len;
+        if (n == 0 or b.prompt().len != n or n > prompt.batch_max_rows) return error.MergeTooLong;
+        if (a.images.len > 0 or b.images.len > 0) return error.MergeNeedsText;
+        if (self.fill != null) return error.FillBusy;
+        const size = std.mem.alignForward(usize, n + @max(a.max_new, b.max_new) + m.eng.round_rows + 2, model.chunk_rows);
+        const slot_a = std.mem.indexOfScalar(bool, self.used[0..m.streams], false) orelse return error.NoFreeSlot;
+        self.used[slot_a] = true;
+        errdefer self.used[slot_a] = false;
+        const slot_b = std.mem.indexOfScalar(bool, self.used[0..m.streams], false) orelse return error.NoFreeSlot;
+        self.used[slot_b] = true;
+        errdefer self.used[slot_b] = false;
+        var taken: [max_streams][2]usize = undefined;
+        var nt: usize = 0;
+        var it = self.streams.valueIterator();
+        while (it.next()) |l| {
+            taken[nt] = .{ l.base, l.end };
+            nt += 1;
+        }
+        const base_a = try self.placeKept(taken[0..nt], size, null);
+        taken[nt] = .{ base_a, base_a + size };
+        nt += 1;
+        const base_b = try self.placeKept(taken[0..nt], size, null);
+        try self.streams.put(gpa, a, .{ .slot = slot_a, .base = base_a, .end = base_a + size });
+        errdefer _ = self.streams.remove(a);
+        try self.streams.put(gpa, b, .{ .slot = slot_b, .base = base_b, .end = base_b + size });
+        errdefer _ = self.streams.remove(b);
+        for ([_]struct { s: *lanes.Stream, slot: usize }.{ .{ .s = a, .slot = slot_a }, .{ .s = b, .slot = slot_b } }) |x| {
+            const seq = &self.seqs[x.slot];
+            try seq.resize(gpa, n);
+            for (seq.items, x.s.prompt()) |*q, id| q.* = @intCast(id);
+        }
+        if (try self.begin(.fill_merged)) {
+            try self.wire.int(gpa, u32, @intCast(n));
+            try self.wire.int(gpa, u32, @intCast(slot_a));
+            try self.wire.int(gpa, u64, base_a);
+            try self.wire.ids(gpa, a.prompt());
+            try self.wire.int(gpa, u32, @intCast(slot_b));
+            try self.wire.int(gpa, u64, base_b);
+            try self.wire.ids(gpa, b.prompt());
+            try self.flush();
+        }
+        try m.fillMerged(a.prompt(), b.prompt(), slot_a, base_a, slot_b, base_b);
+        m.fill_seq = &.{};
+        const la = try m.promptLogitsHostAt(m.ch.head_b);
+        const lb = try m.promptLogitsHost();
+        const ta = try self.firstToken(a, la);
+        const tb = try self.firstToken(b, lb);
+        self.streams.getPtr(a).?.first = ta;
+        self.streams.getPtr(b).?.first = tb;
+        return true;
+    }
+
+    /// The first token of a prefilled stream from its logits (its grammar when it has one), its `first` handle set.
+    fn firstToken(self: *Lanes, s: *lanes.Stream, logits: []const f32) !u64 {
+        const l = self.streams.getPtr(s).?;
+        const len = s.prompt().len;
+        const token = if (l.grammar) |c| blk: {
+            const g0 = self.m.now();
+            defer {
+                l.grammar_rows += 1;
+                l.grammar_ns += self.m.now() - g0;
+            }
+            c.reset(s.emitted());
+            break :blk try drawAllowed(c, logits, len, s.sampling);
+        } else try draw(logits, len, s.sampling);
+        l.seq = self.next_seq;
+        self.next_seq += 1;
+        l.round = 0;
+        return self.take(token);
     }
 
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
@@ -2118,7 +2204,7 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .fill_merged, .verify, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
@@ -2135,10 +2221,10 @@ const Passes = struct {
 
     /// What `kind` ends before it runs: the pass in progress, and sf-disk's pass (a pass set aside keeps its own).
     fn ends(p: *Passes, kind: Kind) struct { pass: bool, disk: bool } {
-        if (kind == .fill_begin and p.paused) p.aside = true;
+        if ((kind == .fill_begin or kind == .fill_merged) and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .pass);
+        const stays = p.aside and (kind == .fill_begin or kind == .fill_merged or kind == .verify or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2583,6 +2669,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             14 => .disk_outcome,
             15 => .disk_rows,
             16 => .fill_pause,
+            19 => .fill_merged,
             17 => .fill_end,
             18 => .fill_resume,
             else => return error.BadFrame,
@@ -2601,6 +2688,22 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
+            },
+            .fill_merged => {
+                const n: usize = @intCast(try r.int(u32));
+                const sa: usize = @intCast(try r.int(u32));
+                const ba: usize = @intCast(try r.int(u64));
+                if (sa >= max_streams) return error.BadSlot;
+                try r.ids(gpa, &seqs[sa]);
+                const sb: usize = @intCast(try r.int(u32));
+                const bb: usize = @intCast(try r.int(u64));
+                if (sb >= max_streams) return error.BadSlot;
+                try r.ids(gpa, &seqs[sb]);
+                try r.end();
+                if (seqs[sa].items.len != n or seqs[sb].items.len != n) return error.BadFrame;
+                passes.paused = false;
+                slot = sa;
+                m.fillMerged(seqs[sa].items, seqs[sb].items, sa, ba, sb, bb) catch |err| try refused(m, err);
             },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);

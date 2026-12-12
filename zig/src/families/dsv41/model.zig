@@ -1176,7 +1176,7 @@ pub const Model = struct {
         if (n == 0 or b.len != n or n > c.window or 2 * n > m.ch.cap or 2 * n > m.ids64.len or 2 * n > m.host_pos.len) return error.BadChunk;
         if (!prompt.envBatch()) return error.NeedsPromptBatch;
         if (n > prompt.batch_max_rows) return error.MergeTooLong;
-        if (m.dr != null) return error.MergeNeedsNoDrafts;
+        // a drafter's prompt taps are skipped here (they would need per-segment rings); the target logits are the same
         if (m.ahead) |th| th.join();
         m.ahead = null;
         for (0..n) |i| {
@@ -1976,10 +1976,15 @@ pub const Model = struct {
 
     /// The prompt's logits on the host (after a fill's last chunk).
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
+        return m.promptLogitsHostAt(m.ch.head_g);
+    }
+
+    /// The last prompt row's logits from `src` (head_b: a merged pass's first prompt, head_g: the second).
+    pub fn promptLogitsHostAt(m: *Model, src: u64) ![]const f32 {
         const d = m.ctx.d;
         try m.stream.synchronize();
         try m.coll.check();
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), m.ch.head_g);
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), src);
         return m.logits[0..m.vocab];
     }
 
