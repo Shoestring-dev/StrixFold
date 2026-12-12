@@ -1038,9 +1038,10 @@ pub const Lanes = struct {
         defer prompt.force_batch = saved;
         try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
         m.fill_seq = &.{};
+        // both host reads return slices of the one m.logits buffer: draw A's token before B's read overwrites it
         const la = try m.promptLogitsHostAt(m.ch.head_b);
-        const lb = try m.promptLogitsHost();
         const ta = try self.firstToken(a, la);
+        const lb = try m.promptLogitsHost();
         const tb = try self.firstToken(b, lb);
         self.streams.getPtr(a).?.first = ta;
         self.streams.getPtr(b).?.first = tb;
