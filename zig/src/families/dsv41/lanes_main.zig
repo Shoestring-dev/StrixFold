@@ -532,6 +532,100 @@ fn mergeBench(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocato
 
 /// --merge-iso-all N: the reference A through `fillChunk` and the merged A/B through `fillMerged`, with only a per-layer
 /// h trace (no stage globals, no ref-on/ref-B fills). The first differing step is the full-pass A's first divergence.
+const IsoPtrs = struct { h: u64, alt: u64, pre: u64, pre_f: u64 };
+
+const IsoRun = struct {
+    h: []u16,
+    pre: []f32,
+    post: []f32,
+    comb: []f32,
+    tr: dsv41.prompt.Trace,
+
+    fn init(al: std.mem.Allocator, steps: usize, hcd: usize, hc: usize, row: usize) !IsoRun {
+        const h = try al.alloc(u16, steps * hcd);
+        errdefer al.free(h);
+        const pre = try al.alloc(f32, steps * hc);
+        errdefer al.free(pre);
+        const post = try al.alloc(f32, steps * hc);
+        errdefer al.free(post);
+        const comb = try al.alloc(f32, steps * hc * hc);
+        return .{ .h = h, .pre = pre, .post = post, .comb = comb, .tr = .{
+            .row = row, .buf = h, .pre = pre, .post = post, .comb = comb,
+        } };
+    }
+    fn deinit(self: *IsoRun, al: std.mem.Allocator) void {
+        al.free(self.h);
+        al.free(self.pre);
+        al.free(self.post);
+        al.free(self.comb);
+    }
+};
+
+/// One full pass from the same stream/post pointer parity: the reference (fillChunk, flag off) or the merged pair
+/// (fillMerged, flag on).
+fn isoAllFill(m: *dsv41.model.Model, ids_a: []const i32, ids_b: []const i32, n: usize, base_b: usize, ref: bool, tr: *dsv41.prompt.Trace, p0: IsoPtrs) !void {
+    m.ch.h = p0.h;
+    m.ch.h_alt = p0.alt;
+    m.ch.pre = p0.pre;
+    m.ch.pre_f = p0.pre_f;
+    dsv41.prompt.zero_part = true;
+    try m.fillBegin(0, 0);
+    dsv41.prompt.trace = tr;
+    if (ref) {
+        dsv41.prompt.force_batch = false;
+        dsv41.prompt.prompt_batch = false;
+        _ = try m.fillChunk(ids_a, 0, n, 0, false);
+    } else {
+        dsv41.prompt.force_batch = true;
+        dsv41.prompt.prompt_batch = true;
+        try m.fillMerged(ids_a, ids_b, 0, 0, 1, base_b);
+    }
+    dsv41.prompt.trace = null;
+    try m.stream.synchronize();
+}
+
+fn isoCmp(w: anytype, rank: u32, tag: []const u8, x: *const IsoRun, y: *const IsoRun, steps: usize, hcd: usize, hc: usize) !void {
+    var fh: usize = 9999;
+    var dh: f32 = 0;
+    var fp: usize = 9999;
+    var dp: f32 = 0;
+    var fs: usize = 9999;
+    var ds: f32 = 0;
+    var fo: usize = 9999;
+    var do_: f32 = 0;
+    const st = @min(@min(x.tr.at / hcd, y.tr.at / hcd), steps);
+    var s: usize = 0;
+    while (s < st) : (s += 1) {
+        var d: f32 = 0;
+        for (0..hcd) |i| d = @max(d, @abs(bf16f(x.h[s * hcd + i]) - bf16f(y.h[s * hcd + i])));
+        if (d > 0 and fh == 9999) {
+            fh = s;
+            dh = d;
+        }
+        var q: f32 = 0;
+        for (0..hc) |i| q = @max(q, @abs(x.pre[s * hc + i] - y.pre[s * hc + i]));
+        if (q > 0 and fp == 9999) {
+            fp = s;
+            dp = q;
+        }
+        var r: f32 = 0;
+        for (0..hc) |i| r = @max(r, @abs(x.post[s * hc + i] - y.post[s * hc + i]));
+        if (r > 0 and fs == 9999) {
+            fs = s;
+            ds = r;
+        }
+        var t: f32 = 0;
+        for (0..hc * hc) |i| t = @max(t, @abs(x.comb[s * hc * hc + i] - y.comb[s * hc * hc + i]));
+        if (t > 0 and fo == 9999) {
+            fo = s;
+            do_ = t;
+        }
+    }
+    try w.print("{{\"rank\": {d}, \"iso_all\": {{\"cmp\": \"{s}\", \"steps\": {d}, \"first_h\": {}, \"h\": {d:.9}, \"first_pre\": {}, \"pre\": {d:.9}, \"first_post\": {}, \"post\": {d:.9}, \"first_comb\": {}, \"comb\": {d:.9}, \"exact\": {}}}}}\n", .{ rank, tag, st, fh, dh, fp, dp, fs, ds, fo, do_, fh == 9999 and fp == 9999 and fs == 9999 and fo == 9999 });
+}
+
+/// --merge-iso-all N: full passes, per-layer h/pre/post/comb trace, from a restored pointer parity, with Engram on
+/// and off: the reference and the merged pair each, and the reference twice for a determinism check.
 fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocator, rank: u32) !u8 {
     const e = &m.eng;
     const c = e.c;
@@ -552,44 +646,42 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     const base_b = (n + 1) / 2 * 2;
     const steps: usize = @as(usize, c.layers) + 2;
     const hcd = c.hc * c.hidden;
-    const th_a = try a.alloc(u16, steps * hcd);
-    defer a.free(th_a);
-    const th_m = try a.alloc(u16, steps * hcd);
-    defer a.free(th_m);
-    var tr_a = dsv41.prompt.Trace{ .row = n - 1, .buf = th_a };
-    var tr_m = dsv41.prompt.Trace{ .row = n - 1, .buf = th_m };
+    const hc = c.hc;
+    const p0: IsoPtrs = .{ .h = m.ch.h, .alt = m.ch.h_alt, .pre = m.ch.pre, .pre_f = m.ch.pre_f };
     m.aux.hc_mix = null;
-    dsv41.prompt.skip_engram = std.c.getenv("TF_DS_MERGE_NO_ENGRAM") != null;
-    dsv41.prompt.force_batch = false;
-    dsv41.prompt.prompt_batch = false;
-    try m.fillBegin(0, 0);
-    dsv41.prompt.trace = &tr_a;
-    _ = try m.fillChunk(ids_a, 0, n, 0, false);
-    dsv41.prompt.trace = null;
-    try m.stream.synchronize();
-    dsv41.prompt.force_batch = true;
-    dsv41.prompt.prompt_batch = true;
-    try m.fillBegin(0, 0);
-    dsv41.prompt.trace = &tr_m;
-    dsv41.prompt.zero_part = true;
-    try m.fillMerged(ids_a, ids_b, 0, 0, 1, base_b);
-    dsv41.prompt.trace = null;
+    dsv41.prompt.skip_engram = false;
+
+    var r_a = try IsoRun.init(a, steps, hcd, hc, n - 1);
+    defer r_a.deinit(a);
+    try isoAllFill(m, ids_a, ids_b, n, base_b, true, &r_a.tr, p0);
+
+    var r_m1 = try IsoRun.init(a, steps, hcd, hc, n - 1);
+    defer r_m1.deinit(a);
+    try isoAllFill(m, ids_a, ids_b, n, base_b, false, &r_m1.tr, p0);
+
+    var r_b = try IsoRun.init(a, steps, hcd, hc, n - 1);
+    defer r_b.deinit(a);
+    try isoAllFill(m, ids_a, ids_b, n, base_b, true, &r_b.tr, p0);
+
+    dsv41.prompt.skip_engram = true;
+    var r_c = try IsoRun.init(a, steps, hcd, hc, n - 1);
+    defer r_c.deinit(a);
+    try isoAllFill(m, ids_a, ids_b, n, base_b, true, &r_c.tr, p0);
+
+    var r_m2 = try IsoRun.init(a, steps, hcd, hc, n - 1);
+    defer r_m2.deinit(a);
+    try isoAllFill(m, ids_a, ids_b, n, base_b, false, &r_m2.tr, p0);
+
     dsv41.prompt.force_batch = null;
-    try m.stream.synchronize();
-    var first: usize = 9999;
-    var fmax: f32 = 0;
-    const st = @min(tr_a.at / hcd, tr_m.at / hcd);
-    for (0..st) |s| {
-        var d: f32 = 0;
-        for (0..hcd) |i| d = @max(d, @abs(bf16f(th_a[s * hcd + i]) - bf16f(th_m[s * hcd + i])));
-        if (d > 0 and first == 9999) {
-            first = s;
-            fmax = d;
-        }
-    }
-    try w.print("{{\"rank\": {d}, \"merge_iso_all\": {{\"len\": {d}, \"trace_steps\": {d}, \"first\": {}, \"maxdiff\": {d:.9}, \"exact\": {}}}}}\n", .{ rank, len, st, first, fmax, first == 9999 });
+    dsv41.prompt.skip_engram = std.c.getenv("TF_DS_MERGE_NO_ENGRAM") != null;
+
+    try w.print("{{\"rank\": {d}, \"iso_all_ptrs\": {{\"h\": {d}, \"alt\": {d}, \"pre\": {d}, \"pre_f\": {d}, \"h_is_alt\": {}, \"pre_is_pref\": {}}}}}\n", .{ rank, p0.h, p0.alt, p0.pre, p0.pre_f, m.ch.h == p0.alt, m.ch.pre == p0.pre_f });
+    try isoCmp(w, rank, "refA-vs-refB", &r_a, &r_b, steps, hcd, hc);
+    try isoCmp(w, rank, "refA-vs-merged-engram", &r_a, &r_m1, steps, hcd, hc);
+    try isoCmp(w, rank, "refC-vs-merged-noengram", &r_c, &r_m2, steps, hcd, hc);
+    try isoCmp(w, rank, "refA-vs-refC-engram", &r_a, &r_c, steps, hcd, hc);
     try w.flush();
-    return if (first == 9999) 0 else 1;
+    return 0;
 }
 
 fn mergeIso(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocator, rank: u32) !u8 {
