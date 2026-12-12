@@ -91,7 +91,7 @@ pub const Backend = struct {
     /// The two prompts' shared pass, or null when the backend has no pair path.
     pub fn prefillPair(b: Backend, a: *Stream, b2: *Stream, budget_ns: u64) !?bool {
         const f = b.vtable.prefill_pair orelse return null;
-        return f(b.ptr, a, b2, budget_ns);
+        return @as(?bool, try f(b.ptr, a, b2, budget_ns));
     }
     pub fn first(b: Backend, s: *Stream, position: u64) !u64 {
         return b.vtable.first(b.ptr, s, position);

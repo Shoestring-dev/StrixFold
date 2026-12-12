@@ -467,18 +467,18 @@ pub const LaneHost = struct {
         const v = std.c.getenv("TF_DS_PROMPT_BATCH") orelse return false;
         return !std.mem.eql(u8, std.mem.span(v), "0");
     }
-    fn pairable(h: *LaneHost, job: *const Job, cap: usize) bool {
+    fn pairable(job: *const Job, cap: usize) bool {
         const r = job.request;
         return r.images.len == 0 and r.prompt.len >= 1 and r.prompt.len <= cap;
     }
     /// The first two queued cut-ins that may share a pass (their indices), the lock held.
     fn pairAt(h: *LaneHost, at: usize, cap: usize) ?[2]usize {
         const a = h.queued.items[at];
-        if (!pairable(h, a, cap)) return null;
+        if (!pairable(a, cap)) return null;
         for (h.queued.items[at + 1 ..], at + 1..) |b, i| {
             if (b.waits_pass == h.passes) continue;
             if (b.request.prompt.len != a.request.prompt.len) continue;
-            if (!pairable(h, b, cap)) continue;
+            if (!pairable(b, cap)) continue;
             return .{ at, i };
         }
         return null;
