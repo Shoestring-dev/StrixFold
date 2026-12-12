@@ -396,6 +396,9 @@ pub var force_compact = false;
 /// A test switch for the EXL3 group's programmatic dependent launches (the served build leaves it on); off serializes
 /// each rot_many/glinear against the previous kernel without a stream sync.
 pub var grouped_pdl = true;
+/// A one-shot: the next grouped launch runs without PDL, fully waiting for the previous kernel (a segment switch's
+/// chain cut), then the following launches chain again.
+pub var grouped_pdl_gate = false;
 
 /// Read TF_DS_PROMPT_BATCH (0/1) into prompt_batch (the served env -i passes SERVE_ENV's value).
 pub var force_batch: ?bool = null; // a test-only override (the isolated full-pass harness)
@@ -956,8 +959,10 @@ pub fn groupedZ(e: *const Engine, ch: *const Chunk, gz: u64, m: usize, ls: []con
         calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
         off += m * l.k;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, grouped_pdl);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, gz, grouped_pdl, true);
+    const pdl = grouped_pdl and !grouped_pdl_gate;
+    if (grouped_pdl_gate) grouped_pdl_gate = false;
+    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, pdl);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, gz, pdl, true);
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):

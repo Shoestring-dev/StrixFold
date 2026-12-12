@@ -1221,6 +1221,7 @@ pub const Model = struct {
                 if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts = .{ n, 0 };
                 for (seg_starts, 0..) |rr, si| {
                     const sg = m.ch.rows.segAt(rr);
+                    if (si > 0 and std.c.getenv("TF_DS_MERGE_PDLGATE") != null) prompt.grouped_pdl_gate = true;
                     var v = m.ch;
                     v.n = sg.n;
                     v.start = @intCast(sg.pos);
@@ -1287,6 +1288,7 @@ pub const Model = struct {
                 if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts_m = .{ n, 0 };
                 for (seg_starts_m, 0..) |rm, si| {
                     const sg = m.ch.rows.segAt(rm);
+                    if (si > 0 and std.c.getenv("TF_DS_MERGE_PDLGATE") != null) prompt.grouped_pdl_gate = true;
                     var v = m.ch;
                     v.n = sg.n;
                     v.start = @intCast(sg.pos);
