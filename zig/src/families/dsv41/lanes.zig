@@ -1354,6 +1354,15 @@ pub const Lanes = struct {
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            // TF_DS_FILL_ROWS: beside decoding streams, pause after every (small) chunk so the host runs its rounds:
+            // the granularity is the chunk, not the 1 s slice budget
+            if (self.fill_rows > 0 and self.streams.count() > 1 and f.start < len) {
+                m.joinAhead();
+                try m.stream.synchronize();
+                try self.send(.fill_pause);
+                f.paused = true;
+                return false;
+            }
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
