@@ -1217,8 +1217,9 @@ pub const Model = struct {
                 const hl = e.heads();
                 const ih = c.index_heads;
                 const id = c.index_head_dim;
-                var rr: usize = 0;
-                while (rr < n) {
+                var seg_starts: [2]usize = .{ 0, n };
+                if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts = .{ n, 0 };
+                for (seg_starts) |rr| {
                     const sg = m.ch.rows.segAt(rr);
                     var v = m.ch;
                     v.n = sg.n;
@@ -1265,7 +1266,6 @@ pub const Model = struct {
                     };
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.ga + (q * m.ch.n + rr) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
-                    rr += sg.n;
                 }
             } else {
                 try prompt.attention(e, &m.ch, &m.caches, &shared, li, m.rings[li], 0, false);
