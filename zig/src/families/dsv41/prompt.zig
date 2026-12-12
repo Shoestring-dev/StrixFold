@@ -1295,9 +1295,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    try probeAttn(e, ch, li, 1);
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
     try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
     try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+    try probeAttn(e, ch, li, 0);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows. A batched chunk the
     // ring cannot carry packs one compact window a segment in wsrc, each row reading its own region (wsbase).
     const lo = @max(floor, start -| (c.window - 1));
@@ -1406,6 +1408,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .one_split = one_split,
     });
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    try probeAttn(e, ch, li, 2);
     // ring[slot * R + pos % R] = the rows' keys (ring mode and a batched ring wrote them before the attention)
     if (seg_wsrc) {
         var r0: usize = 0;
@@ -1458,6 +1461,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
     if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
+    try probeAttn(e, ch, li, 3);
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
@@ -2528,6 +2532,30 @@ pub fn stagePre(e: *const Engine, ch: *const Chunk, li: usize) !void {
     try e.s.synchronize();
     try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.h[0 .. hc * d]), ch.h + s.row * hc * d * 2);
     try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.pre[0..hc]), ch.pre + s.row * hc * 4);
+    try e.s.synchronize();
+}
+
+/// A test-only probe inside `attention` (the merged-per-segment debug): q after its RoPE, y, o after its RoPE and u.
+pub const AttnProbe = struct { layer: usize, row: usize, q: []u16, y: []u16, o: []u16, u: []u16 };
+pub var attn_probe: ?*AttnProbe = null;
+fn probeAttn(e: *const Engine, ch: *const Chunk, li: usize, stage: u8) !void {
+    const p = attn_probe orelse return;
+    if (li != p.layer) return;
+    const c = e.c;
+    const hl = e.heads();
+    const hd = c.head_dim;
+    try e.s.synchronize();
+    switch (stage) {
+        0 => if (p.q.len >= hl * hd) try gpu.copyD2H(e.d, std.mem.sliceAsBytes(p.q[0 .. hl * hd]), ch.q + p.row * hl * hd * 2),
+        1 => if (p.y.len >= hd) try gpu.copyD2H(e.d, std.mem.sliceAsBytes(p.y[0..hd]), ch.y + p.row * hd * 2),
+        2 => if (p.o.len >= hl * hd) try gpu.copyD2H(e.d, std.mem.sliceAsBytes(p.o[0 .. hl * hd]), ch.o + p.row * hl * hd * 2),
+        3 => {
+            const lay = e.w.layers[li];
+            const uw = lay.groups * lay.wo_a[0].n;
+            if (p.u.len >= uw) try gpu.copyD2H(e.d, std.mem.sliceAsBytes(p.u[0..uw]), ch.u + p.row * uw * 2);
+        },
+        else => {},
+    }
     try e.s.synchronize();
 }
 

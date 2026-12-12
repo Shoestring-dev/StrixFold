@@ -1264,6 +1264,7 @@ pub const Model = struct {
                         st.row = keep;
                     };
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.ga + (q * m.ch.n + rr) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
+                    if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
                     rr += sg.n;
                 }
             } else {
