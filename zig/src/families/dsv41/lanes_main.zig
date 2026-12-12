@@ -529,6 +529,68 @@ fn mergeBench(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocato
 
 /// --merge-iso N: one fixed prompt pair, one layer-0 attnMixes per side, raw A-row id/h/pre/part and
 /// x/pre_a/post/comb copied around the call; no other fills or stage globals.
+
+/// --merge-iso-all N: the reference A through `fillChunk` and the merged A/B through `fillMerged`, with only a per-layer
+/// h trace (no stage globals, no ref-on/ref-B fills). The first differing step is the full-pass A's first divergence.
+fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocator, rank: u32) !u8 {
+    const e = &m.eng;
+    const c = e.c;
+    const n = len;
+    if (n == 0 or n > c.window or 2 * n > m.ch.cap) return error.BadMergeIso;
+    const ids_a = try a.alloc(i32, n);
+    defer a.free(ids_a);
+    const ids_b = try a.alloc(i32, n);
+    defer a.free(ids_b);
+    for (0..n) |i| {
+        ids_a[i] = @intCast(100 + (i * 37) % 5000);
+        ids_b[i] = @intCast(200 + (i * 53) % 5000);
+    }
+    for (0..n) |i| {
+        m.ids64[i] = ids_a[i];
+        m.ids64[n + i] = ids_b[i];
+    }
+    const base_b = (n + 1) / 2 * 2;
+    const steps: usize = @as(usize, c.layers) + 2;
+    const hcd = c.hc * c.hidden;
+    const th_a = try a.alloc(u16, steps * hcd);
+    defer a.free(th_a);
+    const th_m = try a.alloc(u16, steps * hcd);
+    defer a.free(th_m);
+    var tr_a = dsv41.prompt.Trace{ .row = n - 1, .buf = th_a };
+    var tr_m = dsv41.prompt.Trace{ .row = n - 1, .buf = th_m };
+    m.aux.hc_mix = null;
+    dsv41.prompt.skip_engram = std.c.getenv("TF_DS_MERGE_NO_ENGRAM") != null;
+    _ = std.c.unsetenv("TF_DS_PROMPT_BATCH");
+    dsv41.prompt.prompt_batch = false;
+    try m.fillBegin(0, 0);
+    dsv41.prompt.trace = &tr_a;
+    _ = try m.fillChunk(ids_a, 0, n, 0, false);
+    dsv41.prompt.trace = null;
+    try m.stream.synchronize();
+    _ = std.c.setenv("TF_DS_PROMPT_BATCH", "1", 1);
+    dsv41.prompt.prompt_batch = true;
+    try m.fillBegin(0, 0);
+    dsv41.prompt.trace = &tr_m;
+    dsv41.prompt.zero_part = true;
+    try m.fillMerged(ids_a, ids_b, 0, 0, 1, base_b);
+    dsv41.prompt.trace = null;
+    try m.stream.synchronize();
+    var first: usize = 9999;
+    var fmax: f32 = 0;
+    const st = @min(tr_a.at / hcd, tr_m.at / hcd);
+    for (0..st) |s| {
+        var d: f32 = 0;
+        for (0..hcd) |i| d = @max(d, @abs(bf16f(th_a[s * hcd + i]) - bf16f(th_m[s * hcd + i])));
+        if (d > 0 and first == 9999) {
+            first = s;
+            fmax = d;
+        }
+    }
+    try w.print("{{\"rank\": {d}, \"merge_iso_all\": {{\"len\": {d}, \"trace_steps\": {d}, \"first\": {}, \"maxdiff\": {d:.9}, \"exact\": {}}}}}\n", .{ rank, len, st, first, fmax, first == 9999 });
+    try w.flush();
+    return if (first == 9999) 0 else 1;
+}
+
 fn mergeIso(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocator, rank: u32) !u8 {
     const e = &m.eng;
     const c = e.c;
@@ -1534,6 +1596,7 @@ pub fn main(init: std.process.Init) !u8 {
     var attn_test = false; // --attn-test 1: the aux sparse_attn determinism gate
     var hcpre_test = false; // --hcpre-test 1: the non-posted hcPre determinism/stale-part gate
     var merge_iso: ?usize = null; // --merge-iso N: the isolated layer-0 A row snapshot
+    var merge_iso_all: ?usize = null; // --merge-iso-all N: full passes, per-layer h trace only
     var ai: usize = 8;
     while (ai + 1 < args.len) : (ai += 2) {
         const key = args[ai];
@@ -1584,6 +1647,8 @@ pub fn main(init: std.process.Init) !u8 {
             hcpre_test = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--merge-iso")) {
             merge_iso = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, key, "--merge-iso-all")) {
+            merge_iso_all = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--rdma")) {
             o.rdma_devices = val;
         } else if (std.mem.eql(u8, key, "--profile")) {
@@ -1635,6 +1700,15 @@ pub fn main(init: std.process.Init) !u8 {
     // engram_aio (rank-local: --side, --aio; engram_aio only with the Engram tables)
     try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"context\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}, \"replay_floor\": {}, \"side\": {}, \"engram_aio\": {}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.context_cap, m.drafting(), m.arena.used, m.arena.reserved, dsv41.prompt.replay_floor, o.side, m.aio != null });
     try w.flush();
+
+    if (merge_iso_all) |len| {
+        const code = mergeIsoAll(m, len, w, a, o.rank) catch |err| {
+            try w.print("{{\"rank\": {d}, \"merge_iso_all_error\": \"{s}\"}}\n", .{ o.rank, @errorName(err) });
+            try w.flush();
+            std.c._exit(1);
+        };
+        std.c._exit(code);
+    }
 
     if (merge_iso) |len| {
         const code = mergeIso(m, len, w, a, o.rank) catch |err| {
