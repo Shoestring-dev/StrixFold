@@ -824,9 +824,9 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     for (gm_m, gm_r) |x, y| gmd = @max(gmd, @abs(x - y));
     var fxd: f32 = 0;
     for (fxm, fxr) |x, y| fxd = @max(fxd, @abs(bf16f(x) - bf16f(y)));
-    var fm od: f32 = 0;
-    for (fmom, fmor) |x, y| fm od = @max(fm od, @abs(x - y));
-    try w.print("{{\"rank\": {d}, \"iso_all_b0\": {{\"x\": {d:.9}, \"prea\": {d:.9}, \"post\": {d:.9}, \"comb\": {d:.9}, \"part\": {d:.9}, \"attn\": {d:.9}, \"gather\": {d:.9}, \"q\": {d:.9}, \"y\": {d:.9}, \"o\": {d:.9}, \"u\": {d:.9}, \"gm\": {d:.9}, \"ffn_x\": {d:.9}, \"moe\": {d:.9}}}}}\n", .{ rank, xd, qd, sd, od, pd, ad, gd, qpd, ypd, opd, upd, gmd, fxd, fm od });
+    var fmodv: f32 = 0;
+    for (fmom, fmor) |x, y| fmodv = @max(fmodv, @abs(x - y));
+    try w.print("{{\"rank\": {d}, \"iso_all_b0\": {{\"x\": {d:.9}, \"prea\": {d:.9}, \"post\": {d:.9}, \"comb\": {d:.9}, \"part\": {d:.9}, \"attn\": {d:.9}, \"gather\": {d:.9}, \"q\": {d:.9}, \"y\": {d:.9}, \"o\": {d:.9}, \"u\": {d:.9}, \"gm\": {d:.9}, \"ffn_x\": {d:.9}, \"moe\": {d:.9}}}}}\n", .{ rank, xd, qd, sd, od, pd, ad, gd, qpd, ypd, opd, upd, gmd, fxd, fmodv });
     try w.flush();
     try isoCmp(w, rank, "A-merged-vs-ref", &m_a, &r_a, steps, hcd, hc);
     try isoCmp(w, rank, "B-merged-vs-ref", &m_b, &r_b, steps, hcd, hc);
