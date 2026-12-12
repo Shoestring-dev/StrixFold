@@ -1021,10 +1021,10 @@ pub const Lanes = struct {
             try self.wire.int(gpa, u32, @intCast(n));
             try self.wire.int(gpa, u32, @intCast(slot_a));
             try self.wire.int(gpa, u64, base_a);
-            try self.wire.ids(gpa, a.prompt());
+            try self.wire.ids(gpa, self.seqs[slot_a].items);
             try self.wire.int(gpa, u32, @intCast(slot_b));
             try self.wire.int(gpa, u64, base_b);
-            try self.wire.ids(gpa, b.prompt());
+            try self.wire.ids(gpa, self.seqs[slot_b].items);
             try self.flush();
         }
         try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
