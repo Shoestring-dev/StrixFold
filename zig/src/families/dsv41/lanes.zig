@@ -852,10 +852,18 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    fill_rows: usize = 0, // TF_DS_FILL_ROWS (rank 0): while another stream decodes, read a chunk of at most this many rows (0: model.chunk_rows)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
         ln.copy_width = resolveCopyWidth(m.eng.round_rows, if (std.c.getenv("TF_DS_COPY_WIDTH")) |v| std.mem.span(v) else null);
+        // TF_DS_FILL_ROWS: a prompt beside decoding streams reads at most this many rows a chunk, so a round runs far
+        // more often (the read and the chats interleave); 0 keeps model.chunk_rows. Rounded down to the 128-row window.
+        if (std.c.getenv("TF_DS_FILL_ROWS")) |v| {
+            const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            const aligned = n / 128 * 128;
+            ln.fill_rows = @min(aligned, model.chunk_rows);
+        }
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -1389,7 +1397,8 @@ pub const Lanes = struct {
         // another stream decodes, stay at the original service quantum (model.chunk_rows) so its rounds keep their
         // latency (the fork's adaptive prefill batching). The cache/disk checkpoints below still trim the tail.
         const other_streams = self.streams.count() > 1;
-        const cap = if (other_streams) @min(self.m.prefill_chunk, model.chunk_rows) else self.m.prefill_chunk;
+        var cap = if (other_streams) @min(self.m.prefill_chunk, model.chunk_rows) else self.m.prefill_chunk;
+        if (other_streams and self.fill_rows > 0) cap = @min(cap, self.fill_rows);
         var n = @min(cap, f.len - f.start);
         // When prefill_chunk > model.chunk_rows (e.g. 4096), stop on disk / prefix-reuse checkpoints (multiples of
         // model.chunk_rows) and ensure any tail crossing replay fits within the split halves.
