@@ -44,15 +44,15 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 
 ### Latest live pair (2026-12-12)
 
-On `main` at `7551c993` (with the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins), 4 streams / 1M context, the
-same `hb.py` six-prompt suite gives:
+On `main` at `166e0cd4` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, plus the shared expert's side
+stream `SHARED_OVERLAP=1`), 4 streams / 1M context, the same `hb.py` six-prompt suite gives:
 
-- One chat, 400 tokens: **68.7 tok/s** aggregate (code 86.0 / prose 48.9 / JSON 84.1)
-- Prompt reading, real text: **1,637.6 tok/s** at 8K, **1,807.0 tok/s** at 32K
+- One chat, 400 tokens: **68.3 tok/s** aggregate (code 85.1 / prose 48.8 / JSON 83.4)
+- Prompt reading, real text: **1,702.3 tok/s** at 8K, **1,817.7 tok/s** at 32K
 - Eight chats: not rerun on this build; the last `STREAMS=8` point is 116.7 tok/s
 
 The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw run
-`20261212T053952Z`, deploy `7551c993a581`, kit `8f3002177ef3`.
+`20261212T065025Z`, deploy `166e0cd4d6f0`, kit `e9c1287ceef5`.
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
@@ -87,6 +87,8 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
   them, and the traffic split over both cables.
 - Drafting that gives exactly the same text with drafts on or off, and switches itself off when six or more chats are
   running.
+- The shared expert's gate/up/down overlapping the routed experts on a side stream on this pair
+  (`TF_DS_SHARED_OVERLAP`; bit-exact, a small decode gain; off in `serve.conf`, on in the served config).
 - Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
 - Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
 
