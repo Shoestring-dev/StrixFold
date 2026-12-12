@@ -102,14 +102,16 @@ many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measure
 three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
 1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
 
-`FILL_ROUNDS_AUTO=1` gives every decoding stream **two** rounds between two slices (up to 8), so a read beside several
-chats does not starve them; 0 keeps the fixed `FILL_ROUNDS` cadence. With three chats that is six rounds a slice.
+`FILL_ROUNDS_AUTO=1` gives every decoding stream `FILL_ROUNDS_STREAM` rounds between two slices (default 2, 1..8), so
+a read beside several chats does not starve them; 0 keeps the fixed `FILL_ROUNDS` cadence. With three chats, two rounds
+a stream is six a slice and three is the 8-round cap.
 
 Measured on the 4-stream/1M pair (three chats decoding, a 65K cold read): the others' decode during the read is
-**2.4 / 7.7 / 10.2 / 12.9 tok/s** at one round / `FILL_ROUNDS=4` / auto (6) / 8, and the read takes
-**41.8 / 48.4 / 54.5 / 56.9 s**. A 2,000 ms slice instead (one round) reads in 40.0 s and leaves the others 1.2 tok/s.
-Pick by workload: auto off for batch prefill, auto (the live pair) for a busy agent pair, 8 when the answering chats
-matter more than the read.
+**2.4 / 7.7 / 10.2 / 13.0 / 12.9 tok/s** at one round / `FILL_ROUNDS=4` / auto x2 / auto x3 / 8, and the read takes
+**41.8 / 48.4 / 54.5 / 57.8 / 56.9 s**. One chat beside the read goes 1.55 (x2) -> 2.16 (x3) tok/s and 41.4 -> 43.1 s.
+A 2,000 ms slice instead (one round) reads in 40.0 s and leaves the others 1.2 tok/s. Pick by workload: auto off for
+batch prefill, auto x3 (the live pair) for a busy agent pair, 8 when the answering chats matter more than the read.
+`CUTIN_GROUP_MAX` above 3 changed nothing with four shorts queued (2.69 s either way), so 3 stays.
 
 `FILL_ROWS` (a smaller chunk while another stream decodes, so a round runs after each chunk) trades much more read time
 for the chats: 256/512/1024-row chunks gave **14.8 / 12.8 / 9.3 tok/s** during the read but **155 / 90 / 62 s** for it,

@@ -54,8 +54,8 @@ auto fill rounds), 4 streams / 1M context, the same `hb.py` six-prompt suite giv
 - Eight chats: **100.8 tok/s** aggregate cold, **138.7** warm; four chats **138.2** warm. `STREAMS=8` gave the same
   cold total as 4 streams and lost ~9% at four chats, so the pair runs 4. `ROUND_ROWS=32` adds ~5% on greedy bursts
   but not on sampled multi-turn sessions, so the pair keeps 16
-- A cold read beside three answering chats leaves them **10.2 tok/s** (`FILL_ROUNDS_AUTO=1`, two rounds a stream),
-  against 2.4 with one round a slice, and the read takes 54.5 s instead of 41.8
+- A cold read beside three answering chats leaves them **13.0 tok/s** (`FILL_ROUNDS_AUTO=1`, three rounds a stream),
+  against 2.4 with one round a slice, and the read takes 57.8 s instead of 41.8
 - Two short prompts (at most 8 tokens each) in one shared pass: a burst of eight deterministic 7-token prompts
   **0.524 s -> 0.419 s** (1.25x), the same text either way; the same text on `PROMPT_BATCH=0`
 
