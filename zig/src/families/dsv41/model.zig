@@ -1248,9 +1248,20 @@ pub const Model = struct {
                     const slot: usize = @intCast(sg.slot);
                     var cs_v = try m.caches.view(e, slot, @intCast(sg.base));
                     try prompt.attention(e, &v, &cs_v, &shared, li, m.rings[li] + slot * e.ringBytes(), 0, false);
-                    if (rr == 0) try prompt.stageAttn(e, &v, li);
+                    // a stage snapshot's row is the chunk's: a later segment's snapshots read it relative to the segment
+                    if (prompt.stage_attn) |st| if (li == st.layer and st.row >= rr and st.row < rr + sg.n) {
+                        const keep = st.row;
+                        if (rr != 0) st.row = keep - rr;
+                        try prompt.stageAttn(e, &v, li);
+                        st.row = keep;
+                    };
                     try prompt.gather(e, &v, v.attnOut(e), m.ch.hc_g, .at(.prompt_attn, li));
-                    if (rr == 0) try prompt.stageGather(e, &v, li);
+                    if (prompt.stage_gather) |st| if (li == st.layer and st.row >= rr and st.row < rr + sg.n) {
+                        const keep = st.row;
+                        if (rr != 0) st.row = keep - rr;
+                        try prompt.stageGather(e, &v, li);
+                        st.row = keep;
+                    };
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.ga + (q * m.ch.n + rr) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     rr += sg.n;
                 }
