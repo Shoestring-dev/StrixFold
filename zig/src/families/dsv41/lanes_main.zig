@@ -852,7 +852,7 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     var rawd: f32 = 0;
     for (raw_m, raw_r) |x, y| rawd = @max(rawd, @abs(x - y));
     var pickd: f32 = 0;
-    for (rp_m, rp_r) |x, y| pickd = @max(pickd, @abs(x - y));
+    for (rp_m, rp_r) |x, y| pickd = @max(pickd, @as(f32, @floatFromInt(@abs(x - y))));
     var wtsd: f32 = 0;
     for (rw_m, rw_r) |x, y| wtsd = @max(wtsd, @abs(x - y));
     var fmodv: f32 = 0;
