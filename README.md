@@ -44,15 +44,17 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 
 ### Latest live pair (2026-12-12)
 
-On `main` at `166e0cd4` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, plus the shared expert's side
-stream `SHARED_OVERLAP=1`), 4 streams / 1M context, the same `hb.py` six-prompt suite gives:
+On `main` at `37fa0c2b` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, the shared expert's side stream
+`SHARED_OVERLAP=1`, and the grouped short-prompt cut-in `CUTIN_GROUP_MAX=3`), 4 streams / 1M context, the same `hb.py`
+six-prompt suite gives:
 
-- One chat, 400 tokens: **68.3 tok/s** aggregate (code 85.1 / prose 48.8 / JSON 83.4)
-- Prompt reading, real text: **1,702.3 tok/s** at 8K, **1,817.7 tok/s** at 32K
+- One chat, 400 tokens: **68.2 tok/s** aggregate (code 85.3 / prose 48.5 / JSON 84.1)
+- Prompt reading, real text: **1,696.3 tok/s** at 8K, **1,817.4 tok/s** at 32K
+- Grouped cut-in: four shorts behind a 32K cold read **3.05 s median / 5.47 s max** (6.39 / 9.90 one at a time)
 - Eight chats: not rerun on this build; the last `STREAMS=8` point is 116.7 tok/s
 
 The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw run
-`20261212T065025Z`, deploy `166e0cd4d6f0`, kit `e9c1287ceef5`.
+`20261212T070812Z`, deploy `37fa0c2b2a97`, kit `e9c1287ceef5`.
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
@@ -89,6 +91,9 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
   running.
 - The shared expert's gate/up/down overlapping the routed experts on a side stream on this pair
   (`TF_DS_SHARED_OVERLAP`; bit-exact, a small decode gain; off in `serve.conf`, on in the served config).
+- Grouped short-prompt cut-in: a cold long read yields to up to `CUTIN_GROUP_MAX` waiting short prompts per slice
+  (the lab's auto-group cap; 3 on this 4-lane pair: short TTFT median 3.05 s, max 5.45 s vs 6.39 / 9.90 s one at a
+  time; the long read unchanged). Off by default (`CUTIN_GROUP_MAX=1`); 3 in the served config.
 - Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
 - Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
 
