@@ -460,6 +460,11 @@ pub const LaneHost = struct {
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
         if (most == 0) return;
+        const max = blk: {
+            const v = std.c.getenv("TF_CUTIN_GROUP_MAX") orelse break :blk 1;
+            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        };
+        var admitted: usize = 0;
         while (true) {
             h.lock();
             const at = for (h.queued.items, 0..) |job, i| {
@@ -489,7 +494,8 @@ pub const LaneHost = struct {
             };
             h.unlock();
             _ = h.admit(job, std.math.maxInt(u64));
-            return;
+            admitted += 1;
+            if (admitted >= max) return;
         }
     }
 
