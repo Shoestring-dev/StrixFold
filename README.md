@@ -12,11 +12,11 @@ written for Strix Halo (gfx1151), and tensor parallel across two boxes over thei
 machines it runs DeepSeek-V4.1-Flash at about 94% of the speed of two NVIDIA DGX Sparks on this fork's six-prompt
 suite (the original StrixFold main benchmark was 72%), with the same output quality.
 
-![One chat: 68.8 tokens per second for this fork, 52.8 for StrixFold main, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
+![One chat: 68.0 tokens per second for this fork, 52.8 for StrixFold main, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
 
-![Prompt reading: 1,687 tokens per second for this fork, 1,543 for StrixFold main, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
+![Prompt reading: 1,721 tokens per second for this fork, 1,543 for StrixFold main, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
 
-![Several chats at once: StrixFold main from 52.8 to 108 tokens per second, this fork from 68.8 to 116.7](docs/img/several-chats.svg)
+![Several chats at once: StrixFold main from 52.8 to 108 tokens per second, this fork from 68.0 to 139.1](docs/img/several-chats.svg)
 
 ## Results
 
@@ -25,14 +25,15 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 | DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
 | This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
 | StrixFold main, eight-category benchmark (20 Oct 2026) | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
-| **This fork, served 2026-12-10** | **68.8 tok/s** | **1,687 tok/s** | **116.7 tok/s** |
+| **This fork, served 2026-12-12** | **68.0 tok/s** | **1,721 tok/s** | **139.1 tok/s** |
 | 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
 
-- StrixFold main is 72.3% of two DGX Sparks on one chat and 70.8% on prompt reading; this fork is 94.2% and 77.4%.
-- The StrixFold main row is the original eight-category benchmark. This fork's columns use `hb.py`'s six fixed 400-token
-  prompts for one chat and prompt reading (an 11,667-token prompt), and the same six prompts' concurrency runner for 1–8
-  chats (STREAMS=8 for the eight-chat point; the shipped config is STREAMS=4). The one-chat aggregate is 68.8; the
-  six-prompt category mean is 82.0. The prompt sets differ, so compare rows within their own suite.
+- StrixFold main is 72.3% of two DGX Sparks on one chat and 70.8% on prompt reading; this fork is 93.2% and 78.9%.
+- The StrixFold main row is the original eight-category benchmark. This fork's one-chat and prompt-reading columns are
+  `hb.py` on a freshly started server (six fixed 400-token prompts; an 11,667-token prompt). The eight-chat column is
+  the median of three warm runs of eight concurrent 400-token chats (the 2-8 curve in the figure moves 136-139 tok/s).
+  The pair runs STREAMS=4; 32-row rounds are available but not selected. The one-chat aggregate is 68.0 (code 85.0 /
+  prose 48.4 / JSON 83.2). The prompt sets differ, so compare rows within their own suite.
 - Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
   about 32 tok/s. Drafting gives exactly the same text either way.
 - Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
@@ -48,19 +49,20 @@ On `main` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, the shared 
 `SHARED_OVERLAP=1`, the grouped short-prompt cut-in `CUTIN_GROUP_MAX=3`, the shared pass for two short prompts, and
 auto fill rounds), 4 streams / 1M context, the same `hb.py` six-prompt suite gives:
 
-- One chat, 400 tokens: **67.7 tok/s** aggregate (code 84.7 / prose 48.3 / JSON 82.7)
-- Prompt reading, real text: **1,616.3 tok/s** at 8K, **1,779.8 tok/s** at 32K
-- Grouped cut-in: four shorts behind a 32K cold read **3.05 s median / 5.47 s max** (6.39 / 9.90 one at a time)
-- Eight chats: **100.8 tok/s** aggregate cold, **138.7** warm; four chats **138.2** warm. `STREAMS=8` gave the same
-  cold total as 4 streams and lost ~9% at four chats, so the pair runs 4. `ROUND_ROWS=32` adds ~5% on greedy bursts
-  but not on sampled multi-turn sessions, so the pair keeps 16
+- One chat, 400 tokens: **68.0 tok/s** aggregate (code 85.0 / prose 48.4 / JSON 83.2)
+- Prompt reading, real text: **1,720.7 tok/s** at 8K, **1,814.7 tok/s** at 32K
+- Grouped cut-in: four shorts behind a 36K cold read **4.50 s median / 4.58 s max**; one at a time 4.41 s each
+  (17.6 s for the four)
+- Eight chats: **133.6 tok/s** aggregate cold, **139.1** warm; four chats **137.4** warm, and the 2-8 curve holds
+  136-139. `STREAMS=8` gave the same cold total as 4 streams and lost ~9% at four chats, so the pair runs 4.
+  `ROUND_ROWS=32` adds ~5% on greedy bursts but not on sampled multi-turn sessions, so the pair keeps 16
 - A cold read beside three answering chats leaves them **13.0 tok/s** (`FILL_ROUNDS_AUTO=1`, three rounds a stream),
   against 2.4 with one round a slice, and the read takes 57.8 s instead of 41.8
 - Two short prompts (at most 8 tokens each) in one shared pass: a burst of eight deterministic 7-token prompts
   **0.524 s -> 0.419 s** (1.25x), the same text either way; the same text on `PROMPT_BATCH=0`
 
-The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw run
-`20261212T175735Z`, deploy on `main` (32-row variants available but not selected).
+The 2026-12-10 table above is the published comparison; these are the current build's runs of the same suites. Raw
+runs `20261212T191605Z` (hb.py, fresh server) and `20261212T191739Z` (1-8 chats, cut-ins), deploy on `main`.
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
