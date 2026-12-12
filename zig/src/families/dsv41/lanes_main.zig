@@ -560,7 +560,7 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     var tr_m = dsv41.prompt.Trace{ .row = n - 1, .buf = th_m };
     m.aux.hc_mix = null;
     dsv41.prompt.skip_engram = std.c.getenv("TF_DS_MERGE_NO_ENGRAM") != null;
-    _ = std.c.unsetenv("TF_DS_PROMPT_BATCH");
+    _ = std.c.setenv("TF_DS_PROMPT_BATCH", "0", 1);
     dsv41.prompt.prompt_batch = false;
     try m.fillBegin(0, 0);
     dsv41.prompt.trace = &tr_a;
