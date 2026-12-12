@@ -42,6 +42,18 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 - How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
 - Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
 
+### Latest live pair (2026-12-12)
+
+On `main` at `7551c993` (with the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins), 4 streams / 1M context, the
+same `hb.py` six-prompt suite gives:
+
+- One chat, 400 tokens: **68.7 tok/s** aggregate (code 86.0 / prose 48.9 / JSON 84.1)
+- Prompt reading, real text: **1,637.6 tok/s** at 8K, **1,807.0 tok/s** at 32K
+- Eight chats: not rerun on this build; the last `STREAMS=8` point is 116.7 tok/s
+
+The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw run
+`20261212T053952Z`, deploy `7551c993a581`, kit `8f3002177ef3`.
+
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
 fresh pair. Tell us where it gets stuck.
