@@ -155,11 +155,11 @@ def hc_rb(R):
     return table[R - 1] if R <= len(table) else (4 if R <= 12 else 8)
 
 
-def window_cases(rec):
+def window_cases(rec, decode_rows=DECODE_ROWS):
     out = {}
     # _sparse_attn_merge_rot2: rows classes x POS aligned (the recorded 1-row launch keeps its unaligned POS)
     for t in configs(rec["_sparse_attn_merge_rot2"], {"rows"}):
-        for R in range(1, DECODE_ROWS + 1):
+        for R in range(1, decode_rows + 1):
             c = with_rows(t, R, ("OUT", "POS", "XH"))
             c["tensors"]["POS"][3] = True
             c["grid"] = [R, t["consts"]["H"], 1]
@@ -167,7 +167,7 @@ def window_cases(rec):
             out.setdefault("_sparse_attn_merge_rot2", []).append(c)
     # _rowmm_parts: RB = R, BN by rpTile
     for t in configs(rec["_rowmm_parts"], {"RB", "BN", "rows"}):
-        for R in range(1, DECODE_ROWS + 1):
+        for R in range(1, decode_rows + 1):
             c = with_rows(t, R, ("X", "S"))
             c["consts"]["RB"], c["consts"]["BN"] = R, (16 if R <= 6 else 8)
             c["grid"] = [cdiv(t["consts"]["N"], c["consts"]["BN"]), t["consts"]["K"] // 256 // t["consts"]["CPG"], 1]
@@ -175,7 +175,7 @@ def window_cases(rec):
             out.setdefault("_rowmm_parts", []).append(c)
     # _rowmm2r: RB = min(16, R) past rowmm2_rows = 2
     for t in configs(rec["_rowmm2r"], {"RB", "rows"}):
-        for R in range(3, DECODE_ROWS + 1):
+        for R in range(3, decode_rows + 1):
             c = with_rows(t, R, ("X", "OUT"))
             c["consts"]["RB"] = min(16, R)
             c["grid"] = [cdiv(R, c["consts"]["RB"]), cdiv(t["consts"]["N"], t["consts"]["BN"]), 1]
@@ -184,7 +184,7 @@ def window_cases(rec):
     # _hc_mix_part: RB = hcRb(R); a posted launch's RS = R * D
     for t in configs(rec["_hc_mix_part"], {"RB", "rows"}):
         d = t["consts"]["D"]
-        for R in range(1, DECODE_ROWS + 1):
+        for R in range(1, decode_rows + 1):
             c = with_rows(t, R, ("X", "XO", "PART"), rs_per_row=d)
             c["consts"]["RB"] = hc_rb(R)
             c["grid"] = [cdiv(R, c["consts"]["RB"]), t["consts"]["NB"], 3]
@@ -424,6 +424,7 @@ def main():
     ap.add_argument("--config", default=str(BUNDLE / "model" / "config.json"))
     ap.add_argument("--out", default=str(DERIVED))
     ap.add_argument("--pool-max", type=int, default=1048527, help="the longest pool served (the RoPE tables' rows)")
+    ap.add_argument("--decode-rows", type=int, default=DECODE_ROWS, help="the window's row bound: tri.decode_rows when the round's rows are set (32 for ROUND_ROWS=32)")
     a = ap.parse_args()
     sys.path.insert(0, str(HERE))
     rec = json.loads(RECORDED.read_text())
@@ -431,7 +432,7 @@ def main():
     src = {"inventory_sha256": hashlib.sha256(inv_p.read_bytes()).hexdigest(),
            "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest()}
     every = {"_gemm": gemm_cases(json.loads(inv_p.read_text()), json.loads(cfg_p.read_text()), rec["_gemm"][0])}
-    every.update(window_cases(rec))
+    every.update(window_cases(rec, a.decode_rows))
     for fn, cases in offset_cases(rec).items():
         every.setdefault(fn, []).extend(cases)
     for fn, cases in markov_cases(rec).items():
