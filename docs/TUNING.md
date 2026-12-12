@@ -79,9 +79,12 @@ chats at once (`DRAFT_BYPASS_AT=6`) raised eight chats from 97.8 to 108 tok/s, w
 `STREAMS`/`PARALLEL` set how many chats the pair runs at once. Measured back to back on `b41ac622`, eight chats
 aggregate **100.8 tok/s** at 4 streams (four at a time, 34.6 each, the second four waiting) and **101.0** at 8 streams
 (13.7 each): the same total, spread out. Four chats keep more of their speed at 4 streams (137.5 against 125.4), so the
-live pair runs 4. A larger `ROUND_ROWS` (32) is not usable yet: it needs a proxy slot of 8,704 KiB, and then the rounds
-hit `InCapture` (a stream query during graph capture) and, with graphs off, `MissingTritonVariant` at 32 rows; the kits
-would need those variants built first.
+live pair runs 4. `ROUND_ROWS=32` works once the kit carries the 32-row window variants and `COLL_SLOT_KIB=8704` (the
+head gather fits): build them with `tri/variants.py --decode-rows 32`, compile `_rowmm_parts` with
+`tri/aot_build.py zig/src/families/dsv41/fixtures/launches.json OUT --extra derived32.json --only _rowmm_parts`, and
+fold `OUT` in with `-Dhip-triton-kit`. Measured warm on the pair: four chats 138.2 -> 145.1 tok/s, eight 138.7 -> 144.6
+(+5%), one unchanged, the first cold runs a little lower (86.9 against 86.7 at four; 109.3 against 116.8 at eight). The
+live pair runs 32 rows; a stock kit has the 16-row variants only, so a fresh deployment keeps 16 unless it builds them.
 
 A long new prompt beside chats that are answering is read in slices (`FILL_SLICE_MS`, 1,000 by default), with a round
 for the others between slices. Beside three answering chats, a 100K prompt left them waiting at most 2 s at a time,
@@ -97,10 +100,14 @@ many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measure
 three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
 1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
 
+`FILL_ROUNDS_AUTO=1` gives every decoding stream a round between two slices (up to 8), so a read beside several chats
+does not starve them; 0 keeps the fixed `FILL_ROUNDS` cadence.
+
 Measured on the 4-stream/1M pair (three chats decoding, a 65K cold read, `b41ac622`): the others' decode during the
 read is **2.4 / 7.7 / 12.9 tok/s** at `FILL_ROUNDS` 1 / 4 / 8, and the read takes **41.8 / 48.4 / 57.6 s**. A 2,000 ms
-slice instead (rounds 1) reads in 40.0 s and leaves the others 1.2 tok/s. Pick by workload: 1 for batch prefill, 4 for
-a busy agent pair, 8 when the answering chats matter more than the read.
+slice instead (rounds 1) reads in 40.0 s and leaves the others 1.2 tok/s. With `FILL_ROUNDS_AUTO=1` and three chats the
+others get **6.3 tok/s** and the read takes 45.4 s. Pick by workload: 1 (auto off) for batch prefill, auto or 4 for a
+busy agent pair, 8 when the answering chats matter more than the read. The live pair runs auto on.
 
 A request that arrives while such a prompt is being read waits for the whole read, minutes for a very long one.
 `FILL_CUT_IN=4096` lets a waiting request with at most that many tokens to read, without images, go first: between two
