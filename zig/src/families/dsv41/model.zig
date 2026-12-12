@@ -1222,6 +1222,7 @@ pub const Model = struct {
                 for (seg_starts, 0..) |rr, si| {
                     const sg = m.ch.rows.segAt(rr);
                     if (si > 0 and std.c.getenv("TF_DS_MERGE_PDLGATE") != null) prompt.grouped_pdl_gate = true;
+                    prompt.grouped_slot = si;
                     var v = m.ch;
                     v.n = sg.n;
                     v.start = @intCast(sg.pos);
@@ -1268,6 +1269,7 @@ pub const Model = struct {
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.ga + (q * m.ch.n + rr) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     if (si + 1 < seg_starts.len and std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
                 }
+                prompt.grouped_slot = 0;
             } else {
                 try prompt.attention(e, &m.ch, &m.caches, &shared, li, m.rings[li], 0, false);
                 try prompt.stageAttn(e, &m.ch, li);
@@ -1289,6 +1291,7 @@ pub const Model = struct {
                 for (seg_starts_m, 0..) |rm, si| {
                     const sg = m.ch.rows.segAt(rm);
                     if (si > 0 and std.c.getenv("TF_DS_MERGE_PDLGATE") != null) prompt.grouped_pdl_gate = true;
+                    prompt.grouped_slot = si;
                     var v = m.ch;
                     v.n = sg.n;
                     v.start = @intCast(sg.pos);
@@ -1310,6 +1313,7 @@ pub const Model = struct {
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.gm + (q * m.ch.n + rm) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     if (si + 1 < seg_starts_m.len and std.c.getenv("TF_DS_MERGE_MOESYNC") != null) try m.stream.synchronize();
                 }
+                prompt.grouped_slot = 0;
             } else {
                 try prompt.moe(e, &m.ch, li);
                 try prompt.gather(e, &m.ch, m.ch.moeOut(e), m.ch.gm, .at(.prompt_moe, li));
