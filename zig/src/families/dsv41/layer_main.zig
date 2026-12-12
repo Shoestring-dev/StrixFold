@@ -651,7 +651,8 @@ pub fn main(init: std.process.Init) !u8 {
     var cache_file = try cache_dir.openFile(io, cache_name, .{});
     defer cache_file.close(io);
     const sp = try dsv41.prompt2d.split(rank, world); // world 4: the 2D split (prompt2d.zig)
-    var w = try dsv41.weights.load(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null);
+    const expert_strips = if (gpu.backend == .hip) (if (sp.pair == null) try dsv41.weights.expertStripsEnabled(dsv41.hip_load.kitHasExpertStrips(kit)) else false) else false;
+    var w = try dsv41.weights.loadWith(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null, expert_strips);
     defer w.deinit();
     const load_s = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 
@@ -1133,9 +1134,15 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
     // side) absorbed into slot 0's rings from the taps' first position (Drafter.absorb after the prompt's last chunk)
     var pool: draft_mod.Pool = undefined;
     var dr: draft_mod.Drafter = undefined;
+    var dr_init = false;
+    defer if (dr_init) {
+        eng.s.synchronize() catch {};
+        dr.deinit();
+    };
     if (drafts > 0) {
         pool = try draft_mod.Pool.init(eng, arena, draft_mod.default_streams);
         dr = try draft_mod.Drafter.init(eng, arena, sp);
+        dr_init = true;
         const d = c.hidden;
         for (0..c.dspark_taps.slice().len) |j| try eng.ops.copyRows(eng.s, prompt.tapRows(eng, ch, j), d * 2, dr.at + j * d * 2, dr.taps_w * 2, d * 2, ch.n);
         if (fx.find(after, "Drafter.absorb", null, "in3")) |ap| {
@@ -1250,7 +1257,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
                 if (!try run.check(try std.fmt.bufPrint(&label, "R{d} absorb taps", .{rp.call}), ap, dr.at)) return false;
             }
         }
-        for (0..ids.len) |j| targets[j] = try argmax(run, rd.logits + j * vocab * 4, vocab);
+        for (0..ids.len) |j| targets[j] = try argmax(run, rd.logitsAddr(ids.len) + j * vocab * 4, vocab);
         @memcpy(prev_ids[0..ids.len], ids);
         prev_n = ids.len;
         prev_pos = pos[0];
@@ -1544,7 +1551,7 @@ fn runLight(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
                 }
             };
             if (run.ok and before) equal_logits += 1;
-            greedy = try argmax(run, rd.logits, vocab);
+            greedy = try argmax(run, rd.logitsAddr(1), vocab);
         }
         try w_out.print("{{\"rank\": {d}, \"request\": {d}, \"prompt_tokens\": {d}, \"kept_prefix\": {d}, \"chunks\": {d}, \"prompt_logits_equal\": {}, \"rounds\": {d}, \"round_logits_equal\": {d}, \"greedy_equal\": {d}}}\n", .{ run.rank, req, len, missing, chunks.items.len, prompt_ok, n_rounds, equal_logits, equal_tokens });
         try w_out.flush();
@@ -1608,6 +1615,10 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
     defer rd.dropPrefetch();
     var pool = try draft_mod.Pool.init(eng, arena, draft_mod.default_streams);
     var dr = try draft_mod.Drafter.init(eng, arena, sp);
+    defer {
+        eng.s.synchronize() catch {};
+        dr.deinit();
+    }
     var streams: std.ArrayList(DStream) = .empty;
     const host_pos = try a.alloc(i64, chunk_rows);
     const ids64 = try a.alloc(i64, chunk_rows);
@@ -1826,7 +1837,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
         var sample_after = rp.call;
         for (live[0..nl]) |st| {
             var targets: [R_max]i64 = undefined;
-            for (0..st.n) |jj| targets[jj] = try sampleDev(run, rd.logits + (st.row + jj) * vocab * 4, vocab, st.len + 1 + jj, st.smp);
+            for (0..st.n) |jj| targets[jj] = try sampleDev(run, rd.logitsAddr(R) + (st.row + jj) * vocab * 4, vocab, st.len + 1 + jj, st.smp);
             // the served sampler's tokens for this window (a recording with sampler points)
             if (fx.find(sample_after, "DsEngine._sample", null, "out")) |sq| {
                 const want = try ints(run, sq);

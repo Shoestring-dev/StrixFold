@@ -12,8 +12,10 @@ fn blocks(count: usize, threads: usize) u32 {
     return @intCast(@min((count + threads - 1) / threads, 65535));
 }
 
-/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
-pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
+/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length). `mode` is the HIP touch
+/// flavour (exl3.hip: 0 plain, 1 dlc, 2 line, 3 line_dlc, 4 line256, 5 line256_dlc, 6 slc, 7 glc_slc, 8 glc, 9 nt;
+/// CUDA's kernel ignores it — the trailing padding there) and changes only cache state.
+pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0, mode: c_int = 0 };
 
 pub const Ops = struct {
     pointwise: gpu.Module,
@@ -36,6 +38,10 @@ pub const Ops = struct {
     gather: gpu.Function,
     copy16: gpu.Function,
     argmax_rows: gpu.Function,
+    // TF_DS_HEAD_ARGMAX (HIP kit only): a rank's half argmax, (value, local id) a row, and the ranks' merge
+    argmax_half: ?gpu.Function = null,
+    head_merge: ?gpu.Function = null,
+    head_topk: ?gpu.Function = null, // sampled rows: a rank's half's top `want` (value, local id) candidates
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -96,7 +102,8 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.to_f32, s, blocks(count, 256), 256, &a);
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.to_f32, s, blocks(n, 256), 256, &a);
     }
 
     /// `.float()` of `count` fp16 values (exact).
@@ -106,7 +113,8 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.f16_to_f32, s, blocks(count, 256), 256, &a);
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.f16_to_f32, s, blocks(n, 256), 256, &a);
     }
 
     /// Comm.sum of two ranks' fp32 partials then `.to(bf16)`: out = bf16(g0 + g1), one fp32 add in rank order.
@@ -117,7 +125,8 @@ pub const Ops = struct {
         a.add(g1);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.add2_bf16, s, blocks(count, 256), 256, &a);
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.add2_bf16, s, blocks(n, 256), 256, &a);
     }
 
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no
@@ -181,18 +190,24 @@ pub const Ops = struct {
     }
 
     /// Every 128-byte line of `pf`'s ranges touched into L2 (CUDA: one block of 128 threads; HIP: the kit's
-    /// exl3.l2_prefetch, 40 blocks of 256, 16-byte loads that allocate in the memory-side cache); writes nothing.
-    pub fn l2Prefetch(o: *const Ops, s: gpu.Stream, pf: Prefetch) !void {
+    /// exl3.l2_prefetch, `blocks` x 256, 16-byte reads that allocate in the memory-side cache); writes nothing.
+    pub fn l2Prefetch(o: *const Ops, s: gpu.Stream, pf: Prefetch, nblocks: u32) !void {
+        try o.l2PrefetchSel(s, pf, nblocks, 3000, default_wave_ns);
+    }
+
+    /// The served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB at 230
+    /// GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS).
+    const default_wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
+
+    /// The same launch with its grid and pacing explicit (round.zig TF_DS_L2_PREFETCH_BLOCKS, and the glue test's
+    /// l2_prefetch: delay_ns / wave_ns 0 time the touch itself). HIP's grid is also its share of the CUs.
+    pub fn l2PrefetchSel(o: *const Ops, s: gpu.Stream, pf: Prefetch, nblocks: u32, delay_ns: c_longlong, wave_ns: c_longlong) !void {
         if (pf.n == 0) return;
-        // the served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB
-        // at 230 GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS), one block
-        const delay_ns: c_longlong = 3000;
-        const wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
         var a: gpu.Args = .{};
         a.add(pf);
         a.add(delay_ns);
         a.add(wave_ns);
-        const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = 40 }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
+        const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = @max(nblocks, 1) }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
         try gpu.launch.launch(o.l2_prefetch orelse return error.NoL2Prefetch, shape, s, &a);
     }
 
@@ -263,7 +278,8 @@ pub const Ops = struct {
         a.add(in);
         a.add(out);
         a.add(@as(u64, count));
-        try go(o.to_bf16 orelse return error.NoKernel, s, blocks(count, 256), 256, &a);
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.to_bf16 orelse return error.NoKernel, s, blocks(n, 256), 256, &a);
     }
 
     /// `rows` rows of `bytes` bytes from src (rows `src_ld` bytes apart) to dst (rows `dst_ld` bytes apart).
@@ -299,6 +315,50 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(n)));
         a.add(out);
         try go(o.argmax_rows, s, rows, 1024, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX: each row's argmax over this rank's half (the same choice as argmaxRows) as an 8-byte
+    /// (value f32, local id u32) pair into out [rows]; `first` marks the half that holds vocabulary index 0 (rank 0),
+    /// whose row[0]-is-NaN rows report a NaN value (headMerge's token then is 0).
+    pub fn argmaxHalf(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, out: u64, first: bool) !void {
+        if (rows == 0 or n == 0) return;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intFromBool(first)));
+        a.add(out);
+        try go(o.argmax_half orelse return error.NoHeadArgmaxKernel, s, rows, 1024, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX's merge: pairs [world, rows] (rank order) of each rank's half (value, local id) into out
+    /// [rows] u32, the global token argmaxRows takes over [rank 0 half | rank 1 half] (the larger value, the lower id
+    /// on a tie, NaN never larger, 0 when rank 0's row[0] was NaN).
+    pub fn headMerge(o: *const Ops, s: gpu.Stream, pairs: u64, rows: usize, world: usize, half: usize, out: u64) !void {
+        if (rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(pairs);
+        a.add(@as(u32, @intCast(rows)));
+        a.add(@as(u32, @intCast(world)));
+        a.add(@as(u32, @intCast(half)));
+        a.add(out);
+        try go(o.head_merge orelse return error.NoHeadArgmaxKernel, s, blocks(rows, 32), 32, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX's sampled rows: each row's `want` largest non-NaN logits of this rank's half as (value f32,
+    /// local id u32) pairs into out (a row stride `stride` bytes: a u64 flag at offset 0, then `want` pairs, unused
+    /// pairs (-inf, 0xffffffff)); `first` marks the half that holds vocabulary index 0.
+    pub fn headTopk(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, first: bool, want: usize, out: u64, stride: usize) !void {
+        if (rows == 0 or n == 0 or want == 0) return;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intFromBool(first)));
+        a.add(@as(c_int, @intCast(want)));
+        a.add(out);
+        a.add(@as(u64, stride));
+        try go(o.head_topk orelse return error.NoHeadTopkKernel, s, rows, 1024, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).

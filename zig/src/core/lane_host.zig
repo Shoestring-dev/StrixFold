@@ -22,6 +22,8 @@ pub const LaneHost = struct {
     core: *lanes.Engine,
     info_: Info,
     min_match: i64 = 4,
+    /// Earlier requests' outputs the copy drafter may continue from (lanes.Corpus; engine thread only); null: none.
+    corpus: ?*lanes.Corpus = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     queued: std.ArrayList(*Job) = .empty,
@@ -355,6 +357,8 @@ pub const LaneHost = struct {
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
+            // its output for later requests' copies (a failed add costs them a fallback, nothing else)
+            if (h.corpus) |cp| if (reason != .failed) cp.add(s.emitted()) catch {};
             s.deinit(h.gpa);
             job.proposer.deinit();
         }
@@ -523,7 +527,7 @@ pub const LaneHost = struct {
             job.marks = l.marks;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
         } else |_| {};
-        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
+        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus }) catch return h.drop(job, "the drafter could not start");
         job.stream = lanes.Stream.init(h.gpa, .{
             .id = "request",
             .prompt = r.prompt,
@@ -765,6 +769,9 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        nameThread();
+        // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
@@ -788,12 +795,14 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
+            var stepped = false;
             if (h.core.activeCount() > 0) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };
+                stepped = true;
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
@@ -805,7 +814,15 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does
+            const job = h.filling orelse {
+                rounds = 0;
+                continue;
+            };
+            if (stepped) rounds += 1;
+            if (stepped and rounds < h.info_.fill_rounds) continue;
+            rounds = 0;
+            h.fillMore(job);
         }
     }
 
@@ -842,6 +859,16 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+/// Names the engine thread "tf-lanes": /proc/<pid>/task/<tid>/comm and top's thread list tell it apart from the
+/// process's own thread and the HTTP threads (PR_SET_NAME, what pthread_setname_np does on Linux; 15 bytes).
+fn nameThread() void {
+    const PR_SET_NAME = 15;
+    var buf: [16]u8 = @splat(0);
+    const name = "tf-lanes";
+    @memcpy(buf[0..name.len], name);
+    _ = std.os.linux.syscall5(.prctl, PR_SET_NAME, @intFromPtr(&buf), 0, 0, 0);
+}
 
 test "a lane host serves the core's own tokens, in order, and cancels between rounds" {
     const gpa = std.testing.allocator;
@@ -951,5 +978,6 @@ test { _ = @import("lane_host_test.zig"); }
 test { _ = @import("lane_host_end_test.zig"); }
 test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
+test { _ = @import("lane_host_rounds_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }

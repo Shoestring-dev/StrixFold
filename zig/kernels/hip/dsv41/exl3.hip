@@ -88,8 +88,16 @@ __device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T
     return (const __attribute__((address_space(1))) T*)p;
 }
 
-// a coherent (L2) load and the acquire / release pair of the decode experts' readiness flags
-__device__ __forceinline__ float ld_cg(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+// Two 64-bit agent-coherent (L2) loads for a 16-byte aligned float4, plus acquire/release for PDL readiness flags.
+__device__ __forceinline__ void ld_cg4(const float* p, float (&v)[4]) {
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
+    const uint64_t a = __hip_atomic_load(p64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint64_t b = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    v[0] = __uint_as_float(static_cast<uint32_t>(a));
+    v[1] = __uint_as_float(static_cast<uint32_t>(a >> 32));
+    v[2] = __uint_as_float(static_cast<uint32_t>(b));
+    v[3] = __uint_as_float(static_cast<uint32_t>(b >> 32));
+}
 __device__ __forceinline__ int ld_acquire(const int* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
 __device__ __forceinline__ void st_release(int* p, int v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
 
@@ -577,11 +585,13 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
     for (int r = wave; r < M; r += WK) {
         const size_t at = (size_t)r * N + col0 + 4 * lane;
         float v[4];
+        ld_cg4(Z + at, v);
+        for (int q = 1; q < SK; ++q) {
+            float t4[4];
+            ld_cg4(Z + (size_t)q * M * N + at, t4);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = ld_cg(Z + at + j);
-        for (int q = 1; q < SK; ++q)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) v[j] += ld_cg(Z + (size_t)q * M * N + at + j);
+            for (int j = 0; j < 4; ++j) v[j] += t4[j];
+        }
         finish_store(L, v, lane, (size_t)r, col0);
     }
     if (threadIdx.x == 0) counters[nb] = 0;                     // every program of the block has arrived
@@ -687,11 +697,13 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
                 for (int r = wave; r < R; r += WK) {
                     const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
                     float v[4];
+                    ld_cg4(Z + at, v);
+                    for (int q = 1; q < SK; ++q) {
+                        float t4[4];
+                        ld_cg4(Z + (size_t)q * M * N + at, t4);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) v[j] = ld_cg(Z + at + j);
-                    for (int q = 1; q < SK; ++q)
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) v[j] += ld_cg(Z + (size_t)q * M * N + at + j);
+                        for (int j = 0; j < 4; ++j) v[j] += t4[j];
+                    }
                     finish_store(L, v, lane, (size_t)m0 + r, col0);
                 }
                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
@@ -806,6 +818,36 @@ namespace {
 
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 
+// LDS-only workgroup barrier (matches exl3_pf.hip): avoids GL0 cache invalidation on every K-stage and epilogue pass.
+__device__ __forceinline__ void gemm_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Full-rate 16-bit MUL1 products (matches exl3_pf.hip PF_PK16): v_mul_lo_u32 is quarter rate on gfx11.5, whereas
+// v_pk_mul_lo_u16 + v_mad_u32_u16 run at full rate and compute the exact same 32-bit products mod 2^32.
+__device__ __forceinline__ uint32_t gemm_mul1_hi(uint32_t r) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(h) : "v"(r), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(p) : "v"(r), "s"(0xd12du), "v"(h));
+    return p;
+}
+__device__ __forceinline__ uint32_t gemm_mul1_lo(uint32_t w) {
+    uint32_t h, p;
+    asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(h) : "v"(w), "s"(0x83dc0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(w), "s"(0xd12du), "v"(h));
+    return p;
+}
+template <int K>
+__device__ __forceinline__ uint32_t gemm_decode_pair(uint32_t r) {
+    const uint32_t s0 = __builtin_amdgcn_sad_u8(gemm_mul1_hi(r), 0u, 0x64006400u);
+    const uint32_t s = __builtin_amdgcn_sad_hi_u8(gemm_mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - K)), 0u, s0);
+    h2 hv = __builtin_bit_cast(h2, s);  // bitcast-ok: a whole u32 to f16x2, no lane extract
+    hv = __builtin_elementwise_fma(hv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));  // bitcast-ok: whole-vector constants
+    return __builtin_bit_cast(uint32_t, hv);  // bitcast-ok: a whole f16x2 to u32, no lane extract
+}
+
 // the tile window of a pair: words j, j + 1 of the staged tile (a wrap word after its last), alignbit shift sh
 template <int K>
 struct GemmLaneDec {
@@ -833,7 +875,8 @@ struct GemmRaw {
 #pragma unroll
         for (int i = 0; i < NL; ++i) {
             const int idx = i * 32 + lane;
-            w[i] = idx < TW ? __builtin_nontemporal_load(gl(p) + idx) : 0u;
+            // Cacheable global loads: every dense weight strip is reused across all M/BM row tiles (L2 + 32 MiB MALL).
+            w[i] = idx < TW ? *(gl(p) + idx) : 0u;
         }
     }
     __device__ __forceinline__ void stage(uint32_t* st, int lane) const {   // st[0..TW), st[TW] = st[0]
@@ -863,7 +906,7 @@ struct GemmWords {
     __device__ __forceinline__ void decode_store(const GemmLaneDec<K>& d, GemmBTile& bt, int lane) const {
         uint32_t v[4];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) v[q] = decode_pair<K>(__builtin_amdgcn_alignbit(w[q][0], w[q][1], d.sh[q]));
+        for (int q = 0; q < 4; ++q) v[q] = gemm_decode_pair<K>(__builtin_amdgcn_alignbit(w[q][0], w[q][1], d.sh[q]));
         *reinterpret_cast<u32x4*>(&bt[lane >> 4][lane & 15][0]) = (u32x4){v[0], v[1], v[2], v[3]};
     }
 };
@@ -902,9 +945,20 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
     float* cs = reinterpret_cast<float*>(smem);
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    // Swizzle blocks in groups of GROUP_N strips across all M-tiles so concurrent WGs reuse both weight strips
+    // (m_tiles x) and input row tiles (GROUP_N x) inside L2 (4 MiB) and MALL (32 MiB).
     const int strips = N / 128;
-    const int strip = (int)blockIdx.x % strips;
-    const int m0 = ((int)blockIdx.x / strips) * BM;
+    const int m_tiles = (M + BM - 1) / BM;
+    constexpr int GROUP_N = 8;
+    const int bid = (int)blockIdx.x;
+    const int group_size = GROUP_N * m_tiles;
+    const int group_id = bid / group_size;
+    const int strip0 = group_id * GROUP_N;
+    const int rem_strips = strips - strip0;
+    const int gn = rem_strips < GROUP_N ? rem_strips : GROUP_N;
+    const int in_group = bid - group_id * group_size;
+    const int strip = strip0 + (in_group % gn);
+    const int m0 = (in_group / gn) * BM;
     const int KT = Kd / 16, NS = KT / BK;
     const int wr = wave >> 1, wc = wave & 1;
     const uint32_t* tbase = words + strip * stride_nb + wave * TW;   // this wave's tile of the strip, k tile 0
@@ -953,7 +1007,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
         }
         TF_DS_EXL3_A_STORE(0)
     }
-    __syncthreads();
+    gemm_lds_barrier();
 
     for (int s0 = 0; s0 < NS; s0 += PFS) {
 #pragma unroll
@@ -993,7 +1047,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                 for (int kk = 0; kk < BK; ++kk) wn[kk].decode_store(ld, Bs[buf ^ 1][kk][wave], lane);
                 TF_DS_EXL3_A_STORE(buf ^ 1)
             }
-            __syncthreads();
+            gemm_lds_barrier();
         }
     }
 #undef TF_DS_EXL3_A_LOAD
@@ -1013,7 +1067,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
                     for (int r = 0; r < 8; ++r)
                         cs[(ii * 16 + 2 * r + (lane >> 4)) * CSW + (wc * 4 + j) * 16 + (lane & 15)] = acc[i0 + ii][j][r];
         }
-        __syncthreads();
+        gemm_lds_barrier();
         for (int rr = wave; rr < 32; rr += 8) {
             const int row = m0 + pass * 32 + rr;
             float v[4];
@@ -1022,7 +1076,7 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
             finish(v, lane, svh, nullptr, strip * 128 + lane * 4);
             if (row < M) store4(out, out_f32 ? F32 : BF16, (size_t)row * o_stride + strip * 128 + lane * 4, v);
         }
-        __syncthreads();
+        gemm_lds_barrier();
     }
 }
 
@@ -1641,38 +1695,33 @@ __device__ __forceinline__ void grouped_rows_body(const __half* X0, const __half
 // ---- exl3.experts.grouped_cp: decode windows ------------------------------------------------------------------------------
 // grouped_cp_kernel's programs: (expert place, 128 columns, matrix x split x 16-row member tile), the last expert place
 // (the shared expert) first, four waves splitting the split's k tiles (strip_tiles_1row / strip_tiles_rows over the
-// expert's checkpoint layout, each wave its own contiguous range); the waves' sums added in wave order through LDS,
-// rows 0-7 then 8-15.
+// expert's trellis, each wave its own contiguous range); the waves' sums added in wave order through LDS, rows 0-7 then
+// 8-15. The trellis is the checkpoint layout [kt, nt] or, with ep.discard bit 1 (weights.Experts.strips), the strips
+// layout [nt / 8, kt, 8] (a 128-column block's tiles contiguous in k order): the same tiles, the same sums.
 // EPI 1 (gate / up): partials to Z [mats, SK, P, N]; the program completing an (expert, column block) runs the gate / up
-// epilogue for the expert's rows there, and the expert's last such program publishes ready[place] = epoch. EPI 2 (down,
-// one split): waits for its expert's ready == epoch, writes its rows' per-slot outputs (H, * svh_d) to y, and the
-// program completing a (row, column block) adds the row's slots with wts in slot order into out. Counters are reset by
-// their last program.
+// epilogue for the expert's rows there, and with ep.ready the expert's last such program publishes ready[place] = epoch.
+// EPI 2 (down, one split): with ep.ready waits for its expert's ready == epoch, writes its rows' per-slot outputs (H,
+// * svh_d) to y, and the program completing a (row, column block) adds the row's slots with wts in slot order into out.
+// Counters are reset by their last program.
+// grouped_cp_task is one program's work at given coordinates with its LDS passed in: grouped_cp_body runs one a block of
+// grouped_cp_kernel's grid, grouped_cp_fused_body runs them as its persistent blocks take them (the same code, the same
+// bits). stage: the wave's trellis staging; xst: the wave's input-row staging (strip_tiles_rows), free until the
+// reduction; red [W][RR][128]; cnt: EPI 1 an (expert, column block)'s finished programs, EPI 2 a (row, column block)'s
+// finished slots; lane: threadIdx.x & 31 (grouped_cp_fused_body's laundered: see there). Every thread returns at the
+// same point.
 template <int LO, int HI, int EPI>
-__device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
+__device__ __forceinline__ void grouped_cp_task(int u, int by, int mtile, int split, int mat, int NY, const __half* X0,
+                                                const __half* X1, const int64_t* TP0, const int64_t* TP1,
                                                 const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
-                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
-                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
+                                                const int32_t* members, float* Z, int K, int N, int P, int SK, int maxm,
+                                                int slots, const tf_ds_exl3_decode_epi& ep, int* cnt, uint32_t* stage,
+                                                uint4* xst, float (*red)[8][128], int* rows_sh, int& last_sh, int lane) {
     constexpr int W = 4, RR = 8;
-    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
-    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
-    __shared__ int rows_sh[16];
-    __shared__ int last_sh;
-    const int MT = (maxm + 15) / 16;
-    const int NY = gridDim.y, NZ = gridDim.z;
-    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
-    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
-    const int nu = ucount[0];
-    if (ur >= nu) return;
-    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
-    const int mtile = bz % MT;
-    const int split = (bz / MT) % SK;
-    const int mat = bz / MT / SK;
     const _Float16* X = reinterpret_cast<const _Float16*>(mat ? X1 : X0);
     const int e = uids[u];
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
     const int k2 = mat ? K2_1[e] : K2_0[e];
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
     const int KT = K >> 4, NTILES = N >> 4;
     const int* pick = reinterpret_cast<const int*>(ep.pick);
 
@@ -1685,33 +1734,43 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
     else __syncthreads();
     if (rows_sh[0] < 0) return;                             // members come first, so this tile is empty
     if constexpr (EPI == 2) {
-        if (ep.ready) {                                     // the expert's Xd rows (the gate / up launch ran before)
+        if (ep.ready) {                                     // the expert's Xd rows (its gate / up ran before or alongside)
+            // polled with relaxed loads (from L2, no cache invalidation a poll: an acquire load's GL0 / GL1
+            // invalidations would hit the blocks streaming weights alongside), then one agent-scope fence a wave
             const int epoch_v = *reinterpret_cast<const int*>(ep.epoch);
-            if (threadIdx.x == 0)
-                while (ld_acquire(reinterpret_cast<const int*>(ep.ready) + u) != epoch_v) __builtin_amdgcn_s_sleep(2);
+            if (threadIdx.x == 0) {
+                const int* rp = reinterpret_cast<const int*>(ep.ready) + u;
+                while (__hip_atomic_load(rp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != epoch_v) __builtin_amdgcn_s_sleep(2);
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   // synchronizes with the publisher's release
+            }
             __syncthreads();
+            __threadfence();                                // every wave's caches see the published rows
         }
     }
-    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert;
-    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
+    // the tile's member rows (a prefix), each in the 1-row order: a row's outputs do not depend on who shares its expert
     const int nrows = __builtin_popcount((uint32_t)__ballot(lane < 16 && rows_sh[lane & 15] >= 0));
     const int ra = rows_sh[min(lane >> 1, nrows - 1)];
     const int per_split = KT / SK, per_warp = per_split / W;
     const int kt0 = split * per_split + wave * per_warp;
     const int nt0 = by * 8;
+    const bool is_strips = (ep.discard & 2) != 0;
     f32x8 acc[8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) acc[t] = (f32x8){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #define TF_DS_EXL3_CP(K2_)                                                                                              \
-    if (nrows == 1) strip_tiles_1row<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)rows_sh[0] * K, stage[wave], lane, acc); \
-    else strip_tiles_rows<K2_>(T + (size_t)nt0 * (4 * K2_), (int64_t)NTILES * (4 * K2_), kt0, per_warp, X + (size_t)ra * K, nrows, stage[wave], reinterpret_cast<uint4*>(&red[wave][0][0]), lane, acc)
+    do {                                                                                                                \
+        const uint32_t* T_s = is_strips ? (T + (size_t)by * KT * 8 * (4 * K2_)) : (T + (size_t)nt0 * (4 * K2_));        \
+        const int64_t T_st = is_strips ? (int64_t)(8 * (4 * K2_)) : (int64_t)NTILES * (4 * K2_);                        \
+        if (nrows == 1) strip_tiles_1row<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)rows_sh[0] * K, stage, lane, acc);   \
+        else strip_tiles_rows<K2_>(T_s, T_st, kt0, per_warp, X + (size_t)ra * K, nrows, stage, xst, lane, acc);          \
+    } while (0)
     TF_DS_EXL3_K2_SWITCH(k2, LO, HI, TF_DS_EXL3_CP)
 #undef TF_DS_EXL3_CP
 
 #pragma unroll
     for (int hp = 0; hp < 2; ++hp) {
         if (hp > 0 && rows_sh[8] < 0) break;
-        __syncthreads();                                    // red is reused by the second half
+        __syncthreads();                                    // red is reused by the second half (the first: stage, xst)
 #pragma unroll
         for (int t = 0; t < 8; ++t)
 #pragma unroll
@@ -1757,7 +1816,7 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
                         const int pe = pick[r * slots + q];
                         target += pe >= 0 && pe < ep.E;
                     }
-                    int* c = reinterpret_cast<int*>(ep.cnt) + r * NY + by;
+                    int* c = cnt + r * NY + by;
                     const int before = atomicAdd(c, 1);
                     last = before == target - 1;
                     if (last) *c = 0;
@@ -1771,9 +1830,7 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
                     const int pq = r * slots + q;
                     const int pe = pick[pq];
                     float yv[4] = {0.f, 0.f, 0.f, 0.f};
-                    if ((pe >= 0 && pe < ep.E) || ep.store_y)
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) yv[j] = ld_cg(y + (size_t)pq * N + n + j);
+                    if ((pe >= 0 && pe < ep.E) || ep.store_y) ld_cg4(y + (size_t)pq * N + n, yv);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) a4[j] = fmaf(w, yv[j], a4[j]);
                 }
@@ -1788,8 +1845,8 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
         __threadfence();
         __syncthreads();
         if (threadIdx.x == 0) {
-            const int target = (NZ / MT) * ((cu + 15) / 16);      // mats x splits programs a live member tile
-            int* c = reinterpret_cast<int*>(ep.cnt) + u * NY + by;
+            const int target = 2 * SK * ((cu + 15) / 16);     // mats x splits programs a live member tile
+            int* c = cnt + u * NY + by;
             const int before = atomicAdd(c, 1);
             last_sh = before == target - 1;
             if (last_sh) *c = 0;
@@ -1800,16 +1857,16 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
         const int n = by * 128 + 4 * lane;
         for (int m = wave; m < cu; m += W) {
             const int p = member_p(members[u * maxm + m], slots);
-            float gv[4], uv[4];
+            float gv[4] = {0.f, 0.f, 0.f, 0.f}, uv[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int s = 0; s < SK; ++s) {
+                float tg[4], tu[4];
+                ld_cg4(Z + ((size_t)(0 * SK + s) * P + p) * N + n, tg);
+                ld_cg4(Z + ((size_t)(1 * SK + s) * P + p) * N + n, tu);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float sg = 0.f, su = 0.f;
-                for (int s = 0; s < SK; ++s) {
-                    sg += ld_cg(Z + ((size_t)(0 * SK + s) * P + p) * N + n + j);
-                    su += ld_cg(Z + ((size_t)(1 * SK + s) * P + p) * N + n + j);
+                for (int j = 0; j < 4; ++j) {
+                    gv[j] += tg[j];
+                    uv[j] += tu[j];
                 }
-                gv[j] = sg;
-                uv[j] = su;
             }
             gateup_act(gv, uv, lane, reinterpret_cast<const __half*>(ep.svh_g), reinterpret_cast<const __half*>(ep.svh_u),
                        reinterpret_cast<const __half*>(ep.suh_d), e, N, n, ep.limit, ep.act_mode,
@@ -1827,6 +1884,149 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
                 __threadfence();
                 st_release(reinterpret_cast<int*>(ep.ready) + u, *reinterpret_cast<const int*>(ep.epoch));
             }
+        }
+    }
+}
+
+// grouped_cp_kernel's grid (places, N / 128, mats x SK x member tiles): one program a block, the last place first
+template <int LO, int HI, int EPI>
+__device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* X1, const int64_t* TP0, const int64_t* TP1,
+                                                const int32_t* K2_0, const int32_t* K2_1, const int32_t* uids,
+                                                const int32_t* ucount, const int32_t* members, float* Z, int K, int N, int P,
+                                                int SK, int maxm, int slots, const tf_ds_exl3_decode_epi& ep) {
+    constexpr int W = 4, RR = 8;
+    __shared__ __attribute__((aligned(16))) uint32_t stage[W][8 * 4 * HI];
+    __shared__ __attribute__((aligned(16))) float red[W][RR][128];
+    __shared__ int rows_sh[16];
+    __shared__ int last_sh;
+    const int MT = (maxm + 15) / 16;
+    const int NY = gridDim.y, NZ = gridDim.z;
+    const int lin = blockIdx.x + gridDim.x * (blockIdx.y + NY * blockIdx.z);
+    const int ur = lin / (NY * NZ), rem = lin % (NY * NZ);
+    const int nu = ucount[0];
+    if (ur >= nu) return;
+    const int u = nu - 1 - ur, by = rem % NY, bz = rem / NY;
+    const int wave = threadIdx.x >> 5;
+    // the rows' staging is the wave's first 128 floats of red, free until the reduction (its barrier)
+    grouped_cp_task<LO, HI, EPI>(u, by, bz % MT, (bz / MT) % SK, bz / MT / SK, NY, X0, X1, TP0, TP1, K2_0, K2_1, uids,
+                                 members, Z, K, N, P, SK, maxm, slots, ep, reinterpret_cast<int*>(ep.cnt), stage[wave],
+                                 reinterpret_cast<uint4*>(&red[wave][0][0]), red, rows_sh, last_sh, threadIdx.x & 31);
+}
+
+// ---- exl3.experts.grouped_cp_fused: a decode window's gate / up and down in one persistent launch -------------------
+// The two grouped_cp launches' programs as tasks of one counter (ctl[0]): tasks [0, G) are gate / up's grid in its order
+// (the last place first), tasks [G, G + D) down's, each run by grouped_cp_task exactly as grouped_cp_kernel runs it
+// (the same arithmetic, the same bits). A block takes tasks until none are left. Down tasks are taken only after every
+// gate / up task has been taken (one counter), and a gate / up task never waits, so a down task's wait on its place's
+// ready == epoch (ep.ready: the gate / up epilogue publishes it) always ends: the first blocks done with gate / up start
+// down on the shared expert while the rest finish, with no launch boundary between. ep.cnt counts gate / up's (place,
+// column block) programs, cnt_d down's (row, column block) slots. ctl[1] counts the blocks done; the last one resets
+// ctl[0] and ctl[1] to zero for the next launch. LDS: the staging (xst, stage) aliases red (used only after the k loop's
+// barrier), 16.3 KiB at any HI. The grid: at most every block resident (exl3_experts.fused_max_wgs).
+// grouped_cp_fused's parameter list as the kernarg segment holds it (hip_load.zig params.GroupedCpFused)
+struct tf_ds_exl3_cp_fused_args {
+    const __half* Xg;
+    const __half* Xu;
+    const int64_t* gate_ptr;
+    const int64_t* up_ptr;
+    const int64_t* down_ptr;
+    const int32_t* gate_k2;
+    const int32_t* up_k2;
+    const int32_t* down_k2;
+    const int32_t* uids;
+    const int32_t* ucount;
+    const int32_t* members;
+    float* Z;
+    int32_t* cnt_d;
+    int32_t* ctl;
+    int32_t D, I, P, SK_gu, maxm, slots;
+    tf_ds_exl3_decode_epi ep;
+};
+static_assert(offsetof(tf_ds_exl3_cp_fused_args, D) == 112 && offsetof(tf_ds_exl3_cp_fused_args, ep) == 136 &&
+                  sizeof(tf_ds_exl3_cp_fused_args) == 280,
+              "grouped_cp_fused's kernarg layout");
+typedef const __attribute__((address_space(4))) tf_ds_exl3_cp_fused_args* tf_ds_exl3_cp_fused_ka;
+
+// The kernarg segment, its address laundered through an empty asm: the parameters a task reads are loaded (scalar
+// cache hits) inside the task, not hoisted out of the task loop, where both task kinds' parameters (70 dwords) and
+// their addresses held in SGPRs across the loop spill (to VGPR lanes, then to scratch).
+__device__ __forceinline__ tf_ds_exl3_cp_fused_ka cp_fused_args() {
+    uint64_t p = (uint64_t)__builtin_amdgcn_kernarg_segment_ptr();
+    asm volatile("" : "+s"(p));
+    return (tf_ds_exl3_cp_fused_ka)p;
+}
+
+// threadIdx.x & 31 laundered through an empty asm, once a task: what the decode derives from the lane alone (LaneWin's
+// 12 words for each K2 of the range) stays in the task instead of being hoisted out of the task loop and held for every
+// K2 at once (9 or 15 of them: past 256 VGPRs)
+__device__ __forceinline__ int cp_fused_lane() {
+    int lane = threadIdx.x & 31;
+    asm volatile("" : "+v"(lane));
+    return lane;
+}
+
+// The block's next task (thread 0 takes it from ctl[0]; the barrier also ends the last task's LDS reads)
+__device__ __forceinline__ int cp_fused_take(int& task_sh) {
+    if (threadIdx.x == 0) task_sh = atomicAdd(cp_fused_args()->ctl, 1);
+    __syncthreads();
+    return __builtin_amdgcn_readfirstlane(task_sh);
+}
+
+template <int LO, int HI>
+__device__ __forceinline__ void grouped_cp_fused_body() {
+    constexpr int W = 4, RR = 8;
+    union Smem {
+        struct {
+            uint4 xst[W][32];
+            uint32_t stage[W][8 * 4 * HI];
+        } comp;
+        float red[W][RR][128];
+    };
+    __shared__ __attribute__((aligned(16))) Smem smem;
+    __shared__ int rows_sh[16];
+    __shared__ int last_sh;
+    __shared__ int task_sh;
+    const int wave = threadIdx.x >> 5;
+    int nu, MT, per_gu, per_dn, n_gu, n_all;
+    {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        nu = __builtin_amdgcn_readfirstlane(a->ucount[0]);
+        MT = (a->maxm + 15) / 16;
+        per_gu = (a->I >> 7) * 2 * a->SK_gu * MT;            // tasks a place
+        per_dn = (a->D >> 7) * MT;
+        n_gu = nu * per_gu;
+        n_all = n_gu + nu * per_dn;
+    }
+    if (nu <= 0) return;                                    // every block alike: ctl untouched
+    // gate / up tasks, then down tasks, each kind its own loop (its own registers: one loop's task inlined alone)
+    int t = cp_fused_take(task_sh);
+    for (; t < n_gu; t = cp_fused_take(task_sh)) {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        const tf_ds_exl3_decode_epi ep = a->ep;
+        const int NY = a->I >> 7, SK = a->SK_gu;
+        const int ur = t / per_gu, rem = t % per_gu, by = rem % NY, bz = rem / NY;
+        grouped_cp_task<LO, HI, 1>(nu - 1 - ur, by, bz % MT, (bz / MT) % SK, bz / MT / SK, NY, a->Xg, a->Xu, a->gate_ptr,
+                                   a->up_ptr, a->gate_k2, a->up_k2, a->uids, a->members, a->Z, a->D, a->I, a->P, SK,
+                                   a->maxm, a->slots, ep, reinterpret_cast<int*>(ep.cnt), smem.comp.stage[wave],
+                                   smem.comp.xst[wave], smem.red, rows_sh, last_sh, cp_fused_lane());
+    }
+    for (; t < n_all; t = cp_fused_take(task_sh)) {
+        const tf_ds_exl3_cp_fused_ka a = cp_fused_args();
+        const tf_ds_exl3_decode_epi ep = a->ep;
+        const int NY = a->D >> 7;
+        const int td = t - n_gu, ur = td / per_dn, rem = td % per_dn;
+        const __half* xd = reinterpret_cast<const __half*>(ep.xd);
+        grouped_cp_task<LO, HI, 2>(nu - 1 - ur, rem % NY, rem / NY, 0, 0, NY, xd, xd, a->down_ptr, a->down_ptr, a->down_k2,
+                                   a->down_k2, a->uids, a->members, a->Z, a->I, a->D, a->P, 1, a->maxm, a->slots, ep,
+                                   a->cnt_d, smem.comp.stage[wave], smem.comp.xst[wave], smem.red, rows_sh, last_sh,
+                                   cp_fused_lane());
+    }
+    if (threadIdx.x == 0) {
+        int32_t* ctl = cp_fused_args()->ctl;
+        const int done = __hip_atomic_fetch_add(ctl + 1, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (done == (int)gridDim.x - 1) {
+            __hip_atomic_store(ctl + 0, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(ctl + 1, 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -1855,6 +2055,18 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
     extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_experts_grouped_cp_lo##LO_##_hi##HI_##_epi2(          \
         TF_DS_EXL3_GROUPED_ARGS, int32_t SK, int32_t maxm, int32_t slots, tf_ds_exl3_decode_epi ep) {                   \
         grouped_cp_body<LO_, HI_, 2>(X0, X1, TP0, TP1, K2_0, K2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots, ep); \
+    }                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_experts_grouped_cp_fused_lo##LO_##_hi##HI_(            \
+        const __half* Xg, const __half* Xu,                                                                             \
+        const int64_t* gate_ptr, const int64_t* up_ptr, const int64_t* down_ptr,                                        \
+        const int32_t* gate_k2, const int32_t* up_k2, const int32_t* down_k2,                                           \
+        const int32_t* uids, const int32_t* ucount, const int32_t* members,                                             \
+        float* Z, int32_t* cnt_d, int32_t* ctl,                                                                         \
+        int32_t D, int32_t I, int32_t P, int32_t SK_gu, int32_t maxm, int32_t slots, tf_ds_exl3_decode_epi ep) {        \
+        (void)Xg, (void)Xu, (void)gate_ptr, (void)up_ptr, (void)down_ptr, (void)gate_k2, (void)up_k2, (void)down_k2;  \
+        (void)uids, (void)ucount, (void)members, (void)Z, (void)cnt_d, (void)ctl, (void)D, (void)I, (void)P;         \
+        (void)SK_gu, (void)maxm, (void)slots, (void)ep;                                                                 \
+        grouped_cp_fused_body<LO_, HI_>(); /* reads them from the kernarg segment (cp_fused_args) */                    \
     }
 TF_DS_EXL3_GROUPED(8, 8)
 TF_DS_EXL3_GROUPED(2, 10)
@@ -1865,44 +2077,110 @@ TF_DS_EXL3_GROUPED(2, 16)   // the MTP blocks' sets: routed K2 8 with the K2 12 
 // ==== exl3.l2_prefetch: the next kernels' weights into gfx1151's memory-side cache (ops.zig l2Prefetch) ===========
 // The AMD side of the served build's paced L2 prefetch (round.zig prefetch: forked onto the round's prefetch stream after
 // a launch, joined at the stretch's end): while the main stream runs gathers and small kernels (DRAM idle ~9 ms of a
-// 31 ms drafts-off token), the ranges are read with plain loads, which allocate in the 32 MB MALL; the weight kernels'
-// nontemporal loads then hit it (16 MB in 22 us after a touch vs 78 us cold; tools/dsv41-hip/exl3/KDEC.md 3). Writes
-// nothing. The CUDA kernel's parameters and meaning: after delay_ns, at most 1 MiB is started every wave_ns (0:
-// unpaced; ops.zig's 4,559 ns is 230 GB/s); each range from its first byte, cut to whole 16-byte units, starting on a
-// chunk of its own. The grid's blocks take the 16 KiB chunks in order (block b: chunks b, b + G, ...), each thread four
-// coalesced 16-byte loads a chunk; the values meet an empty asm so the loads stay. gfx1151's constant clock (s_memrealtime,
-// wall_clock64) runs at 100 MHz (hipDeviceAttributeWallClockRate 99,810 kHz): 10 ns a tick.
+// 31 ms drafts-off token), the ranges are read, which allocates them in the 32 MB MALL; the weight kernels' nontemporal
+// loads then hit it (16 MB in 22 us after a touch vs 78 us cold; tools/dsv41-hip/exl3/KDEC.md 3). Writes nothing. The
+// CUDA kernel's parameters and meaning: after delay_ns, at most 1 MiB is started every wave_ns (0: unpaced; ops.zig's
+// 4,559 ns is 230 GB/s); each range from its first byte, cut to whole 16-byte units, starting on a chunk of its own. The
+// grid's blocks take the chunks in order (block b: chunks b, b + G, ...) and a chunk is read in parallel; the values
+// meet an empty asm so the loads stay. gfx1151's constant clock (s_memrealtime, wall_clock64) runs at 100 MHz
+// (hipDeviceAttributeWallClockRate 99,810 kHz): 10 ns a tick.
+//
+// a.mode (tf_ds_prefetch.mode; round.zig TF_DS_L2_PREFETCH_MODE, default 2) picks how the bytes are touched, which
+// changes only the cache state, never a value:
+//   0 plain     a 16-byte load every 16 bytes (the CUDA kernel's read; fills L2 and the MALL)
+//   1 dlc       raw buffer loads with only the DLC cache-policy bit (gufo #1431: plain-load rate)
+//   2 line      a 16-byte load every 128 bytes (one a line), plain
+//   3 line_dlc  as 2, DLC
+//   4 line256   a 16-byte load every 256 bytes, plain (coverage is measured, never assumed: the glue test's l2_prefetch
+//   5 line256_dlc  as 4, DLC                                                      times a nontemporal read after each)
+//   6 slc       raw buffer loads with only the SLC cache-policy bit
+//   7 glc_slc   raw buffer loads with GLC | SLC
+//   8 glc       raw buffer loads with only GLC
+//   9 nt        nontemporal loads (the decode kernels' flavour); the control: a second read of it is cold again
 namespace {
-constexpr int64_t kPfChunk = 16 << 10;
+constexpr int64_t kPfByteChunk = 16 << 10;   // modes 0 / 1 / 6 .. 9: 4 KiB x 4 loads x 256 threads
+constexpr int64_t kPfLineChunk = 128 << 10;  // modes 2 .. 5: 256 threads x 4 16-byte touches, one every stride
 constexpr int64_t kPfNsPerTick = 10;
+
+enum PfMode : int { kPfPlain = 0, kPfDlc = 1, kPfLine = 2, kPfLineDlc = 3, kPfLine256 = 4, kPfLine256Dlc = 5, kPfSlc = 6, kPfGlcSlc = 7, kPfGlc = 8, kPfNt = 9 };
+
+// One 16-byte touch of the cache line holding `at`, in the mode's load flavour; returns bits that go nowhere. Without
+// the AMD buffer builtins a flavour falls back to the plain load (the descriptors are 64 KiB pages of the address).
+__device__ __forceinline__ uint32_t pf_touch(uint64_t at, int mode) {
+    if (mode == kPfNt) {
+        const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(at));
+        return v[0] ^ v[1] ^ v[2] ^ v[3];
+    }
+#if __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc)
+    const bool dlc = mode == kPfDlc || mode == kPfLineDlc || mode == kPfLine256Dlc;
+    if (dlc || mode == kPfSlc || mode == kPfGlcSlc || mode == kPfGlc) {
+        const auto rs = __builtin_amdgcn_make_buffer_rsrc((void*)(at & ~(uint64_t)0xFFFF), (short)0, 0x7FFFFFFF, 0x31004000);
+        const int off = (int)(at & 0xFFFF);
+        // the policy is the instruction's fourth operand, which must be a constant: one load a flavour
+        if (dlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 4);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        if (mode == kPfSlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 2);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        if (mode == kPfGlcSlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 3);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 1);
+        return v[0] ^ v[1] ^ v[2] ^ v[3];
+    }
+#endif
+    const u32x4 v = *gl(reinterpret_cast<const u32x4*>(at));
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_l2_prefetch(tf_ds_prefetch a, int64_t delay_ns, int64_t wave_ns) {
+    const int mode = a.mode;
+    // one touch a stride: 16 bytes every 16 / 128 / 256 bytes
+    const bool line = mode == kPfLine || mode == kPfLineDlc || mode == kPfLine256 || mode == kPfLine256Dlc;
+    const int stride = (mode == kPfLine || mode == kPfLineDlc) ? 128 : (mode == kPfLine256 || mode == kPfLine256Dlc) ? 256 : 16;
+    const int64_t chunk = line ? kPfLineChunk : kPfByteChunk;
     const int64_t t0 = (int64_t)wall_clock64();
     int64_t end[16];
     int64_t total = 0;
     const int nr = a.n < 16 ? a.n : 16;
     for (int r = 0; r < nr; ++r) {
-        total += ((int64_t)(a.bytes[r] / 16 * 16) + kPfChunk - 1) / kPfChunk;
+        total += ((int64_t)(a.bytes[r] / 16 * 16) + chunk - 1) / chunk;
         end[r] = total;
     }
     int r = 0;
     for (int64_t c = blockIdx.x; c < total; c += gridDim.x) {
-        // pacing: chunk c starts once delay_ns + (c * 16 KiB / 1 MiB) * wave_ns has passed
-        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * kPfChunk >> 20) * wave_ns : 0);
+        // pacing: chunk c starts once delay_ns + (c * chunk / 1 MiB) * wave_ns has passed
+        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * chunk >> 20) * wave_ns : 0);
         if (due_ns > 0)
             while (((int64_t)wall_clock64() - t0) * kPfNsPerTick < due_ns) __builtin_amdgcn_s_sleep(2);
         while (c >= end[r]) ++r;
         const int64_t first = r ? end[r - 1] : 0;
-        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * kPfChunk;
+        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * chunk;
         const uint64_t lim = a.ptr[r] + a.bytes[r] / 16 * 16;
         uint32_t acc = 0;
+        if (!line) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
-            if (at < lim) {
-                const uint4 v = *gl(reinterpret_cast<const uint4*>(at));
-                acc ^= v.x ^ v.w;
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
+                if (at < lim) acc ^= pf_touch(at, mode);
+            }
+        } else if (stride == 128) {
+            // kPfLineChunk is 256 threads x 4 touches 128 bytes apart: one every line of the chunk
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + ((uint64_t)i * 256 + (uint64_t)threadIdx.x) * 128;
+                if (at < lim) acc ^= pf_touch(at, mode);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t at = base + ((uint64_t)i * 256 + (uint64_t)threadIdx.x) * 256;
+                if (at < lim) acc ^= pf_touch(at, mode);
             }
         }
         asm volatile("" ::"v"(acc));

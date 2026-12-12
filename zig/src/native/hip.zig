@@ -156,10 +156,12 @@ const Host = struct {
     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
     cache_images: bool = false, // the family resumes and keeps prompts with images (its pass keys them by picture)
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
+    corpus: ?lanes.Corpus = null, // earlier requests' outputs for the copy drafter (TENSORFOLD_COPY_CORPUS)
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
         h.host.stop();
+        if (h.corpus) |*cp| cp.deinit();
         h.core.deinit();
         h.cfg.deinit(h.gpa);
         if (h.gpu) |g| g.ctx.makeCurrent() catch {};
@@ -198,11 +200,24 @@ const Host = struct {
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
+        // TF_FILL_ROUNDS=N: the other streams decode N rounds between two slices of a prompt pass (1: a round a slice)
+        if (getenv("TF_FILL_ROUNDS")) |v| served.fill_rounds = try std.fmt.parseInt(u32, v, 10);
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        // the copy drafter's cross-request corpus: the last TENSORFOLD_COPY_CORPUS generated tokens (default 1,048,576,
+        // ~40 MB with its index; 0: off). Drafts only: the target still decides every token
+        const corpus_tokens = (envNumber(getenv("TENSORFOLD_COPY_CORPUS")) catch return error.InvalidCopyCorpus) orelse 1 << 20;
+        if (corpus_tokens > 0) {
+            h.corpus = lanes.Corpus.init(h.gpa, corpus_tokens);
+            h.host.corpus = &h.corpus.?;
+        }
+        errdefer if (h.corpus) |*cp| {
+            cp.deinit();
+            h.corpus = null;
+        };
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;

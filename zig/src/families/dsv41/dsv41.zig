@@ -15,6 +15,7 @@ pub const pil = @import("pil.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const weights = @import("weights.zig");
 pub const engram_io = @import("engram_io.zig");
+pub const engram_cache = @import("engram_cache.zig");
 pub const engram_aio = @import("engram_aio.zig");
 pub const link = @import("link.zig");
 pub const disk = @import("disk.zig");
@@ -58,6 +59,7 @@ pub const coll = @import("coll.zig");
 pub const fan = @import("fan.zig");
 pub const tcp_wire = @import("tcp_wire.zig");
 pub const tcp_coll = @import("tcp_coll.zig");
+pub const host_wait = @import("host_wait.zig");
 pub const blas = @import("blas.zig");
 pub const dense = @import("dense.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
@@ -114,6 +116,7 @@ test {
     refAll(pair_exit);
     refAll(coll);
     refAll(fan);
+    refAll(host_wait);
     refAll(blas);
     _ = @import("png_test.zig");
     _ = @import("picture_test.zig");

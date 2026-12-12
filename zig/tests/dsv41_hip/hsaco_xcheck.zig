@@ -99,7 +99,7 @@ fn crossCheck(image: []const u8, readelf: []const u8) !usize {
 }
 
 test "hsaco.zig reads the smoke kernels' metadata as llvm-readelf does" {
-    try std.testing.expectEqual(@as(usize, 7), try crossCheck(&objects.smoke, objects.smoke_readelf));
+    try std.testing.expectEqual(@as(usize, 8), try crossCheck(&objects.smoke, objects.smoke_readelf));
 }
 
 test "hsaco.zig reads the ABI echo kernels' metadata as llvm-readelf does" {

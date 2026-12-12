@@ -25,24 +25,98 @@
 typedef __hip_bfloat16 tf_ds_bf16;
 
 // `.float()` of bf16 values (exact): the high half of the float's bits, as __bfloat162float on CUDA (a NaN's payload
-// is kept bit for bit).
+// is kept bit for bit). Vectorized 4-wide (uint2 -> float4) when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_bf16_to_f32(const uint16_t* input, float* output, uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 7) == 0) && (((uintptr_t)output & 15) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const uint2* in4 = reinterpret_cast<const uint2*>(input);
+        float4* out4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const uint2 u = in4[i];
+            out4[i] = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                                  __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __uint_as_float(uint32_t(input[i]) << 16);
+    }
 }
 
 // `.float()` of fp16 values (exact): the MoE gate's weights before torch's fp32 GEMM (model.py moe, prompt rows).
+// Vectorized 4-wide (uint2 -> float4) when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_f16_to_f32(const __half* input, float* output, uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __half2float(input[i]);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 7) == 0) && (((uintptr_t)output & 15) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const uint2* in4 = reinterpret_cast<const uint2*>(input);
+        float4* out4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const uint2 u = in4[i];
+            const __half* h = reinterpret_cast<const __half*>(&u);
+            out4[i] = make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __half2float(input[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __half2float(input[i]);
+    }
+}
+
+// `.to(torch.bfloat16)` of fp32 values (round to nearest even; vectorized 4-wide float4 -> uint2 when aligned).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_f32_to_bf16(const float* input, tf_ds_bf16* output, uint64_t count) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)input & 15) == 0) && (((uintptr_t)output & 7) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(input);
+        uint2* out4 = reinterpret_cast<uint2*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 a = in4[i];
+            const uint32_t h0 = __bfloat16_as_ushort(__float2bfloat16(a.x));
+            const uint32_t h1 = __bfloat16_as_ushort(__float2bfloat16(a.y));
+            const uint32_t h2 = __bfloat16_as_ushort(__float2bfloat16(a.z));
+            const uint32_t h3 = __bfloat16_as_ushort(__float2bfloat16(a.w));
+            out4[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __float2bfloat16(input[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __float2bfloat16(input[i]);
+    }
 }
 
 // Comm.sum of two ranks' fp32 partials, then `.to(bf16)`: acc = g0 + g1 (one fp32 add, rank order), rounded to nearest
-// even into bf16 (model.py engram_apply: comm.sum(mm(engram_wkv, e, F32)).to(BF16)).
+// even into bf16 (model.py engram_apply: comm.sum(mm(engram_wkv, e, F32)).to(BF16)). Vectorized 4-wide when aligned.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add2_bf16(const float* g0, const float* g1, tf_ds_bf16* output,
                                                                        uint64_t count) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x)
-        output[i] = __float2bfloat16(g0[i] + g1[i]);
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if (((((uintptr_t)g0 | (uintptr_t)g1) & 15) == 0) && (((uintptr_t)output & 7) == 0)) {
+        const uint64_t n4 = count >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(g0);
+        const float4* b4 = reinterpret_cast<const float4*>(g1);
+        uint2* o4 = reinterpret_cast<uint2*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 a = a4[i], b = b4[i];
+            const uint32_t h0 = __bfloat16_as_ushort(__float2bfloat16(a.x + b.x));
+            const uint32_t h1 = __bfloat16_as_ushort(__float2bfloat16(a.y + b.y));
+            const uint32_t h2 = __bfloat16_as_ushort(__float2bfloat16(a.z + b.z));
+            const uint32_t h3 = __bfloat16_as_ushort(__float2bfloat16(a.w + b.w));
+            o4[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = __float2bfloat16(g0[i] + g1[i]);
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = __float2bfloat16(g0[i] + g1[i]);
+    }
 }
 
 // t[idx] = rows of whole rows (index_put_ with distinct indices: the window ring's and the positional store's slots):
@@ -74,8 +148,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_gather_rows(const u
         if (threadIdx.x == 0) atomicExch(invalid, 1u);
         return;
     }
-    for (uint64_t i = threadIdx.x; i < row_bytes; i += blockDim.x)
-        destination[row * row_bytes + i] = source[uint64_t(pick) * row_bytes + i];
+    const uint8_t* s = source + uint64_t(pick) * row_bytes;
+    uint8_t* d = destination + row * row_bytes;
+    if ((((uintptr_t)s | (uintptr_t)d | (uintptr_t)row_bytes) & 15) == 0) {
+        const uint4* s4 = (const uint4*)s;
+        uint4* d4 = (uint4*)d;
+        for (uint64_t i = threadIdx.x; i < row_bytes / 16; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (uint64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = s[i];
+    }
 }
 
 // `.contiguous()` of an [outer, middle, inner_bytes] byte view with the given outer and middle strides, a block an
@@ -149,6 +230,96 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_rows(const 
         }
     }
     if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (uint32_t)bi;
+}
+
+// TF_DS_HEAD_ARGMAX: a rank's own vocabulary half's argmax, the (value, id) tf_ds_glue_head_merge merges into
+// argmax_rows' answer over the concatenated [rank 0 half | rank 1 half] row. The scan and both reductions are
+// argmax_rows' (the first largest, a NaN never larger, -0.0 == +0.0, ties to the lower index); a half with no non-NaN
+// value reports (-inf, 0x7fffffff), which the merge can never prefer. `first`: this half holds vocabulary index 0 (rank
+// 0), where argmax_rows answers 0 whenever row[0] is NaN regardless of the rest of the row: such a row is reported as
+// a NaN value with id 0, and the merge takes that as the row's token.
+struct tf_ds_glue_head_pair {
+    float v;
+    uint32_t id;
+};
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_half(const float* logits, uint64_t ld, int32_t n,
+                                                                          int32_t first, tf_ds_glue_head_pair* out) {
+    const float* row = logits + (uint64_t)blockIdx.x * ld;
+    const float ninf = -__int_as_float(0x7f800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v == v && (v > bv || (v == bv && i < bi))) {
+            bv = v;
+            bi = i;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int nw = (blockDim.x + 31) >> 5;
+    bv = lane < nw ? sv[lane] : ninf;
+    bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        if (first && row[0] != row[0]) {
+            out[blockIdx.x].v = row[0];
+            out[blockIdx.x].id = 0u;
+        } else {
+            out[blockIdx.x].v = bv;
+            out[blockIdx.x].id = (uint32_t)bi;
+        }
+    }
+}
+
+// TF_DS_HEAD_ARGMAX's merge: pairs [world, rows] (rank order, each rank's rows) of a rank's half's (value, local id),
+// into the row's global token. The larger value wins, the lower global id on a tie, a NaN never wins; a rank 0 value
+// that is NaN is argmax_rows' row[0]-is-NaN row and answers 0. Ids are compared globally (rank k's is k * half + its
+// local id), so a tie across the halves goes to rank 0 exactly as over [rank 0 half | rank 1 half].
+extern "C" __global__ void __launch_bounds__(32) tf_ds_glue_head_merge(const tf_ds_glue_head_pair* pairs, uint32_t rows,
+                                                                       uint32_t world, uint32_t half, uint32_t* out) {
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float v0 = pairs[r].v;
+    if (v0 != v0) {
+        out[r] = 0u;
+        return;
+    }
+    float bv = v0;
+    uint32_t bi = pairs[r].id;
+    for (uint32_t k = 1; k < world; k++) {
+        const tf_ds_glue_head_pair p = pairs[(uint64_t)k * rows + r];
+        const uint32_t id = k * half + p.id;
+        if (p.v > bv || (p.v == bv && id < bi)) {
+            bv = p.v;
+            bi = id;
+        }
+    }
+    out[r] = bi;
 }
 
 // A profile's GPU clock (ns) when the stream reaches it, appended with its tag: buf[0] the count (reset first when

@@ -65,6 +65,63 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
 
+/// Multi-CTA Markov race params (aux.markov_race_part / aux.markov_race_finish): 1024 vocab cols per WG across all CUs.
+pub const MarkovRacePartArgs = extern struct {
+    lg: u64,
+    tok: u64,
+    slot: u64,
+    cache: u64,
+    stage: u64,
+    keys: u64,
+    pv: u64,
+    pi: u64,
+    l_row: i64,
+    t_stride: i64,
+    c_row: i64,
+    s_row: i64,
+    n_rows: i32,
+    n_cols: i32,
+    id0: i32,
+    step: i32,
+    n_part: i32,
+};
+pub const MarkovRaceFinishArgs = extern struct { pv: u64, pi: u64, send: u64, n_rows: i32, n_part: i32, id0: i32 };
+pub const markov_race_part_block = 256;
+pub const markov_race_finish_block = 64;
+
+/// Fused drafter confidence head (aux.draft_conf): 1 WG per (stream, step) row.
+pub const DraftConfArgs = extern struct {
+    xc: u64,
+    emb: u64,
+    tok: u64,
+    confw: u64,
+    out: u64,
+    d: i32,
+    rank: i32,
+    block: i32,
+    steps: i32,
+    ts: i32,
+    n_streams: i32,
+    vocab: i32,
+};
+pub const draft_conf_block = 256;
+
+/// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
+pub const RoutePartsArgs = extern struct {
+    s: u64,
+    bias: u64,
+    pick: u64,
+    wts: u64,
+    scale: f32,
+    shared_id: i32,
+    ne: i32,
+    topk: i32,
+    slots: i32,
+    kc: i32,
+};
+pub const route_parts_block = 256;
+pub const route_parts_max_ne = 512;
+
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
 pub const attn_hd = 512;
@@ -151,7 +208,12 @@ pub const Aux = struct {
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
+    route_parts: ?gpu.Function = null, // fast HIP MoE router (kc > 0 or kc == 0, ne <= 512)
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
+    markov_race_part: ?gpu.Function = null, // multi-CTA Markov pass 1 (sampled or greedy when draft_hip)
+    markov_race_finish: ?gpu.Function = null, // multi-CTA Markov pass 2 (reduces pv/pi into send)
+    draft_conf: ?gpu.Function = null, // fused drafter confidence head (replaces 5 + 2*N launches + hipBLAS xv)
+    draft_hip: bool = false, // true when TF_DS_AUX != triton (enables greedy multi-CTA Markov and fused draft_conf)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.

@@ -29,6 +29,30 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
 - **Link speed barely matters.** Raising the M5 pair's links from 19 to 51 Gb/s (Gen 2 to Gen 3 plus AMD's host-to-host
   setting) gave +1–2% decode and +6% prompt reading. Decode is limited by latency on small exchanges, not bandwidth.
   Details: [BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links).
+- **A decode round sends 8 bytes a greedy row and at most 528 bytes a sampled row, not the head's logits.** By
+  default (`HEAD_ARGMAX` empty or 1) each rank works from its own vocabulary half. A greedy row's half argmax is
+  all-gathered as one (value, id) pair (8 bytes) and the ranks merge it with the same comparison `argmaxRows` makes
+  over `[rank 0 half | rank 1 half]` (larger value, lower id on a tie, a NaN never larger, 0 when the row's first
+  value is NaN). A sampled row with `top_k > 0` sends each half's top `top_k + 8` candidates (at most 64), a fixed
+  528-byte row (a NaN flag, 64 (value, local id) pairs, padding); the host merges the two lists with the sampler's
+  `before` order (larger value, lower global id) and feeds `sampleRow` exactly the candidates it would have taken from
+  the full row. A round that mixes greedy and sampled streams sends the widest row's candidate count for every row;
+  a greedy row uses its first candidate (the same token the 8-byte path gives). The head GEMM and every logit are
+  unchanged: where the round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB
+  at sixteen), it now sends R × 8 bytes for greedy rows or R × 528 bytes for sampled rows.
+
+  The full gather stays for: `temperature <= 0` rows with no sampled row in the round (the 8-byte argmax path),
+  `top_k == 0` (the nucleus path, which `sampleRow` refuses), `top_k + 8 > 64` (the sampler's `TooManyCandidates`),
+  grammar/constrained rows, probes (the layer harness), `LOGITS_SHA`/`ROUND_LOGITS_SHA`, and `TRACE_ROUNDS >= 2`.
+  Today's sampler lets a NaN among a row's first `top_k + 8` values contaminate its candidate list; when rank 0's half
+  holds such a NaN the round runs the full gather instead, so even that behavior is unchanged. `HEAD_ARGMAX=0` is the
+  old full path. `HEAD_ARGMAX=check` runs both paths on every row and fails the round, with a log line naming the row
+  and the differing token or candidate, if the halves' merge (greedy) or the candidate draw and set (sampled) differs
+  from the full logits — the way to prove the paths exact on speed runs, since the SHA gates themselves force the full
+  gather. It changes the handshake's plan text (`head_argmax=0|check`), so the two ranks must agree and sf-disk keeps
+  the paths' caches apart. `tools/dsv41-hip/bench_sample.py` sends fixed-seed sampled requests (temperature 0.6,
+  top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
+  tok/s.
 
 ## TCP retransmits
 
@@ -58,15 +82,32 @@ against 71 s when read whole, and itself took 76 s instead of 72. A shorter slic
 one chunk a slice (where 500 and 1,000 already are); 2,000 reads a little faster and makes them wait up to 3 s. 0 reads
 every prompt whole.
 
+`FILL_ROUNDS` sets how many of those rounds run between two slices; 1, the default, is a round a slice. A round is tens
+of milliseconds beside a slice's 1,000, so at 1 the others move a little during a read and at 8 they keep most of their
+speed, at the cost of the read's first token coming later by about that many rounds a slice (the read itself ends up
+slightly slower too, since the pair does more work beside it). The prompt still reads its next slice after at most that
+many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measures both sides against a running server:
+three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
+1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
+
 A request that arrives while such a prompt is being read waits for the whole read, minutes for a very long one.
 `FILL_CUT_IN=4096` lets a waiting request with at most that many tokens to read, without images, go first: between two
 slices its prompt is read whole and it starts answering, then the long read goes on. The tokens to read are the prompt
 past the longest state the prompt cache resumes for it, so an agent's next turn on a long kept history counts only its
 new tail; a turn whose state went stale, or is lost when its pass is placed, waits for the long read instead. One
-request cuts in per slice, so the long read never stops, and it needs a free stream slot and room in the pool like any
-request. The others wait for the short prompt's read on top of the slice, so keep the size small. With it set, a long
-prompt is read in slices even when nothing else is answering, so that a request can cut in. It is off by default and
-needs `FILL_SLICE_MS` above 0.
+request cuts in per round between two slices (one per slice while `FILL_ROUNDS` is 1), so the long read never stops, and
+it needs a free stream slot and room in the pool like any request. The others wait for the short prompt's read on top of
+the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
+that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
+
+## Prompt reading and the drive
+
+Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the
+page cache has them, so a drive whose random reads slow down, or a box with little page cache left, makes it swing.
+`ENGRAM_ROW_CACHE_MIB=512` keeps rows in memory dense (264 bytes a row against a page), so a text read again (a second
+question on a long document, a turn whose kept state went) skips the drive: on a pair with DRAM-less drives a 25K
+re-read took 14.0 s with it against 23.6 s without, the same logits either way. It costs that much host memory on each
+rank and does little for a text read for the first time. Empty or 0: off.
 
 ## Pictures
 

@@ -62,6 +62,8 @@ pub const Kernels = struct {
     mma: [3]?gpu.Function = @splat(null), // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
     rows: [3]?gpu.Function = @splat(null), // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
     cp: [3][2]?gpu.Function = @splat(@splat(null)), // grouped_cp_kernel<CB, 8, 4, 3, LO, HI, EPI> by range(), EPI - 1
+    /// Persistent 2-phase fused decode (gate/up + down in one launch, AMD kit exl3.experts.grouped_cp_fused); null on CUDA or older kits.
+    cp_fused: [3]?gpu.Function = @splat(null),
     /// The AMD kit's prompt experts (exl3.pf_experts.*, hip_load.zig); null in a CUDA build or a kit without them.
     pf: ?Pf = null,
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
@@ -178,7 +180,7 @@ pub const PfArgs = extern struct {
     nmax: u32,
     accumulate: u32, // 0: out = each row's slots, an fma chain from 0 in slot order
     limit: f32,
-    x_fmt: u32, // 0 fp16, 1 bf16
+    x_fmt: u32, // bit 0: 0 fp16 / 1 bf16; bit 1: 0 [kt, nt] / 1 strips [nt/8, kt, 8, w16]
 };
 
 comptime {
@@ -191,11 +193,21 @@ pub const PfPlan = struct {
     args: PfArgs,
     nm: usize, // 0: 64 rows a job, 1: 128
     k2_gu: [8]u32 = @splat(0),
+    gu_jobs: [8]usize = @splat(0), // tight per-K2 job grid bound (<= maxjobs when compact K2 indexing is active)
     n_gu: usize = 0,
     k2_d: [8]u32 = @splat(0),
+    d_jobs: [8]usize = @splat(0),
     n_d: usize = 0,
-    grids: [4]usize, // count, place, rot, combine (gu and down: maxjobs * (i / 128), maxjobs * (d / 256))
+    grids: [4]usize, // count, place, rot, combine (gu and down: gu_jobs[k] * (i / 128), d_jobs[k] * (d / 256))
 };
+
+/// Upper bound on the number of nm-row jobs for `ne` experts across `r` rows (total picks `p`), given that each row
+/// picks every expert at most once (so those `ne` experts receive at most min(p, ne * r) picks in total).
+fn pfK2JobsBound(maxjobs: usize, p: usize, r: usize, nm: usize, ne: usize) usize {
+    if (ne == 0) return maxjobs;
+    const bound = (@min(p, ne * r) + ne * (nm - 1)) / nm;
+    return @max(@as(usize, 1), @min(maxjobs, bound));
+}
 
 /// The prompt experts on the AMD kit: null when ex's bits are not the kernels' (gate and up of an expert differing:
 /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
@@ -210,13 +222,15 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     const p = r * slots;
     const nm: usize = if (p >= 48 * e) 128 else 64; // 128 rows a job when the experts average 48 rows or more
     const maxjobs = p / nm + e;
+    const compact_mask: u32 = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+    const can_compact = e <= 512 and maxjobs <= 1000 and (masks[0] & ~compact_mask) == 0 and (masks[1] & ~compact_mask) == 0;
     var plan: PfPlan = .{
         .args = .{
             .gate_ptr = ex.gate_ptr, .up_ptr = ex.up_ptr, .down_ptr = ex.down_ptr, .gate_k2 = ex.gate_k2, .up_k2 = ex.up_k2, .down_k2 = ex.down_k2,
             .suh_g = ex.suh_g, .suh_u = ex.suh_u, .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .svh_d = ex.svh_d,
             .x = x, .ids = pick, .wts = wts, .xg = sc.xg, .xu = sc.xu, .xd = sc.xd, .z = sc.z, .order = sc.order, .jobs = sc.jobs, .meta = sc.meta, .out = out,
             .r = @intCast(r), .slots = @intCast(slots), .e = @intCast(e), .d = @intCast(d), .i = @intCast(i), .ldx = @intCast(x_stride), .ldo = @intCast(d),
-            .maxjobs = @intCast(maxjobs), .nmax = @intCast(nm), .accumulate = 0, .limit = limit, .x_fmt = 1,
+            .maxjobs = @intCast(maxjobs), .nmax = @intCast(nm), .accumulate = 0, .limit = limit, .x_fmt = 1 | (@as(u32, @intFromBool(ex.strips)) << 1),
         },
         .nm = if (nm == 128) 1 else 0,
         .grids = .{ 1, (e + 7) / 8, p, @min((r * (d / 4) + 255) / 256, 8192) },
@@ -225,11 +239,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
         if (masks[0] >> @intCast(k2) & 1 != 0) {
             if (plan.n_gu == plan.k2_gu.len) return null;
             plan.k2_gu[plan.n_gu] = @intCast(k2);
+            plan.gu_jobs[plan.n_gu] = if (can_compact) (if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs) else maxjobs;
             plan.n_gu += 1;
         }
         if (masks[1] >> @intCast(k2) & 1 != 0) {
             if (plan.n_d == plan.k2_d.len) return null;
             plan.k2_d[plan.n_d] = @intCast(k2);
+            plan.d_jobs[plan.n_d] = if (can_compact) (if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs) else maxjobs;
             plan.n_d += 1;
         }
     }
@@ -240,14 +256,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
-    const mj: usize = plan.args.maxjobs;
     for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
     try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
-    for (plan.k2_gu[0..plan.n_gu]) |k2| try pfLaunch(pf.gu[plan.nm][k2].?, s, mj * (i / 128), 256, plan.args);
-    for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
+    for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
+    for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
     try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
 }
 
@@ -334,6 +349,7 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
     if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    if (ex.strips) return error.UnsupportedShape; // grouped_mma / grouped_rows expect [kt, nt] layout
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
@@ -464,6 +480,9 @@ pub const DecodeScratch = struct {
     ids: u64, // int32 [maxu], zeros
     count: u64, // int32 [1], zeros
     members: u64, // int32 [maxu * ceil(rows / 128) * 128], -1
+    /// grouped_cp_fused's counters, int32 [4] zeros: [0] the tasks taken, [1] the blocks done (the last block resets
+    /// both); 0: no fused launch (decode takes the two grouped_cp launches).
+    fused_ctl: u64 = 0,
 
     /// Bytes of each buffer, in the field order above (xg .. members); maxu = min(rows * slots, E).
     pub fn sizes(rows: usize, slots: usize, d: usize, i: usize, e: usize) ![13]usize {
@@ -484,14 +503,31 @@ pub const DecodeLaunch = struct {
     args: gpu.Args = .{},
 };
 
+/// decode's persistent launch: gate / up's and down's grouped_cp programs as tasks of one counter, on at most
+/// fused_max_wgs blocks (3 a CU on gfx1151's 40: 213-222 VGPRs, 16.3 KiB LDS a block).
+pub const FusedDecodeLaunch = struct {
+    range: usize,
+    cfg: gpu.Config,
+    args: gpu.Args = .{},
+};
+
+pub const fused_max_wgs: usize = 120;
+
 /// routed(x, pick, wts, ex, s, None, R, limit, ACT_F32, before_down=None, shared_slot=slots - 1) on a decode window
 /// (R < 64), the served Model.moe's one call a layer: out fp32 [R, D] = each row's slots' expert outputs weighted by
 /// wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and wts fp32 [R, slots]
 /// contiguous, every pick an expert id (the shared expert, the last, in every row's last slot); out need not be
 /// initialized. shared_slot changes nothing here (only a prompt chunk's SHARED_DENSE path reads it), and without
-/// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
-/// dependents.
+/// before_down nothing waits before down. On HIP kits with grouped_cp_fused and sc.fused_ctl != 0, two launches
+/// (decode_prep + persistent grouped_cp_fused); otherwise three launches (decode_prep, gate/up, down).
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
+    if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
+        var pair = try decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+        try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
+        try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
+        return;
+    };
     var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
@@ -500,6 +536,65 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
         .down => k.cp[l.range][1] orelse return error.MissingKernel,
     };
     for (&ls, fs) |*l, f| try gpu.launch.launch(f, l.cfg, s, &l.args);
+}
+
+/// decode's persistent fused two-launch pair (decode_prep + grouped_cp_fused).
+pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
+    const d: usize = ex.dims;
+    const i: usize = ex.width;
+    const e: usize = ex.count;
+    const slots = sc.slots;
+    if (r == 0 or r >= exact_rows or r > sc.rows) return error.NotADecodeWindow;
+    const cgu = try config(d, i, true);
+    const cd = try config(i, d, false);
+    if (cgu[0] != 8 or cgu[1] != 4 or cd[0] != 8 or cd[1] != 4 or cd[2] != 1) return error.UnsupportedShape;
+    if (i % 128 != 0 or d % 128 != 0 or slots > 32) return error.UnsupportedShape;
+    const p = r * slots;
+    const maxu = @min(p, e);
+    const mt = (r + 15) / 16;
+
+    var prep: gpu.Args = .{};
+    prep.add(x);
+    i32a(&prep, x_stride);
+    for ([_]u64{ pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu }) |v| prep.add(v);
+    for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
+    for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
+    i32a(&prep, r);
+    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v);
+    for ([_]usize{ d, 1 }) |v| i32a(&prep, v);
+    prep.add(sc.epoch);
+    const prep_warps = prep_threads / 32;
+    const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+
+    const max_tasks = maxu * ((i / 128) * 2 * cgu[2] * mt + (d / 128) * mt);
+    const nwg = @min(max_tasks, fused_max_wgs);
+    var fa: gpu.Args = .{};
+    for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.down_ptr, ex.gate_k2, ex.up_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z, sc.cnt_d, sc.fused_ctl }) |v| fa.add(v);
+    for ([_]usize{ d, i, p, cgu[2], r, slots }) |v| i32a(&fa, v);
+    fa.add(DecodeEpi{
+        .pick = pick,
+        .E = @intCast(e),
+        .svh_g = ex.svh_g,
+        .svh_u = ex.svh_u,
+        .suh_d = ex.suh_d,
+        .xd = sc.xd,
+        .limit = limit,
+        .act_mode = act_f32,
+        .svh_d = ex.svh_d,
+        .y = sc.y,
+        .wts = wts,
+        .out = out,
+        .cnt = sc.cnt_gu,
+        .ready = sc.ready,
+        .ready_cnt = sc.ready_cnt,
+        .epoch = sc.epoch,
+        .discard = @as(c_int, @intFromBool(8 * cgu[2] <= 32)) | (@as(c_int, @intFromBool(ex.strips)) << 1),
+    });
+
+    return .{
+        .prep = .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
+        .fused = .{ .range = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1])), .cfg = .{ .grid = .{ .x = @intCast(nwg) }, .block = .{ .x = 4 * 32 } }, .args = fa },
+    };
 }
 
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
@@ -537,21 +632,21 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
 
     // gate and up: grid (places, I / 128, 2 matrices x K splits x member tiles), 4 warps copying trellis words through
     // 3-stage rings, the last place first; the program completing a (place, 128 columns) sums the splits into the
-    // gate / up epilogue (xd) and the place's last such program publishes ready[place] = epoch; with discard the
-    // summed partials (8 x splits <= 32 lanes) and the place's rotated rows leave L2 unwritten
+    // gate / up epilogue (xd); ready/epoch hand-off is needed only when PDL overlaps gate_up and down (CUDA, not HIP)
+    const pdl = gpu.features.pdl;
+    const strips_bit: c_int = @as(c_int, @intFromBool(ex.strips)) << 1;
     var gu: gpu.Args = .{};
     for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.z }) |v| gu.add(v);
     for ([_]usize{ d, i, p, cgu[2], r, slots }) |v| i32a(&gu, v);
-    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(8 * cgu[2] <= 32) });
+    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @as(c_int, @intFromBool(8 * cgu[2] <= 32)) | strips_bit });
 
-    // down: grid (places, D / 128, member tiles), one split; a program copies its first trellis steps, waits for its
-    // place's ready == epoch, writes its rows' slot outputs to y, and the program completing a (row, 128 columns)
-    // combines the row's slots with wts into out, then drops their y from L2 (4 x slots <= 32 lanes); limit and
-    // act_mode keep DecodeEpi's defaults
+    // down: grid (places, D / 128, member tiles), one split; with PDL waits for its place's ready == epoch, writes
+    // its rows' slot outputs to y, and the program completing a (row, 128 columns) combines the row's slots with wts
+    // into out, then drops their y from L2 (4 x slots <= 32 lanes); limit and act_mode keep DecodeEpi's defaults
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @as(c_int, @intFromBool(4 * slots <= 32)) | strips_bit });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
@@ -604,6 +699,19 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     try std.testing.expectEqual([4]usize{ 1, 49, 14336, 8192 }, plan.grids);
     try std.testing.expectEqual(@as(u64, 11), plan.args.gate_k2);
     try std.testing.expectEqual(@as(u32, 1), plan.args.x_fmt);
+    var ex_st = ex;
+    ex_st.strips = true;
+    try std.testing.expectEqual(@as(u32, 3), pfPlan(ex_st, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?.args.x_fmt);
+    // With k2_counts populated (384 routed at K2=6 + 1 shared at K2=8/10), the shared expert's launch tightens to ceil(r/nm) jobs
+    var cnts: [2][17]u16 = .{ @splat(0), @splat(0) };
+    cnts[0][6] = 384;
+    cnts[0][8] = 1;
+    cnts[1][6] = 384;
+    cnts[1][10] = 1;
+    ex.k2_counts = cnts;
+    const tight = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 1024, 10).?;
+    try std.testing.expectEqualSlices(usize, &.{ 490, 16 }, tight.gu_jobs[0..tight.n_gu]);
+    try std.testing.expectEqualSlices(usize, &.{ 490, 16 }, tight.d_jobs[0..tight.n_d]);
     // 4,096 rows: 28,672 picks, 74 a expert: 128-row jobs
     try std.testing.expectEqual(@as(usize, 1), pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 4096, 10).?.nm);
     // scratch: jobs hold maxjobs at 64-row jobs, meta 2 x 1,025 counters, z every slot's row
@@ -627,4 +735,18 @@ test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {
     small.rows = 8;
     try std.testing.expectError(error.NotADecodeWindow, decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 9, 10));
     _ = try decodeLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+    // persistent fused decode: capped at 120 resident WGs (3 WGs/CU on gfx1151), spans union of gu & down K2 ranges
+    small.fused_ctl = 0x1000;
+    const fl = try decodeFusedLaunches(ex, small, 0, 5120, 0, 0, 0, 8, 10);
+    try std.testing.expectEqual(@as(usize, 1), fl.fused.range);
+    try std.testing.expectEqual(@as(u32, fused_max_wgs), fl.fused.cfg.grid.x);
+    try std.testing.expectEqual(@as(u32, 128), fl.fused.cfg.block.x);
+    var ex_mtp = ex;
+    ex_mtp.k2_d = .{ 8, 12 };
+    ex_mtp.strips = true;
+    const fl_mtp = try decodeFusedLaunches(ex_mtp, small, 0, 5120, 0, 0, 0, 1, 10);
+    try std.testing.expectEqual(@as(usize, 2), fl_mtp.fused.range);
+    try std.testing.expectEqual(@as(u32, fused_max_wgs), fl_mtp.fused.cfg.grid.x);
+    const ep_ptr = std.mem.bytesAsValue(DecodeEpi, fl_mtp.fused.args.storage[fl_mtp.fused.args.offsets[20]..][0..@sizeOf(DecodeEpi)]);
+    try std.testing.expect((ep_ptr.discard & 2) != 0);
 }

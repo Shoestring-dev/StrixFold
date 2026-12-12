@@ -55,9 +55,6 @@ const Batch = struct {
     first: u64, // reads [first, first + n) of the ring
     n: usize,
     left: usize, // still in flight
-    dst: []?[*]u8, // per read: where its row goes (null: nothing copied, a touch)
-    skew: []usize,
-    bytes: []usize,
     failed: bool = false,
     touch: bool = false,
 };
@@ -68,6 +65,12 @@ pub const Aio = struct {
     ctx: aio_context_t = 0,
     ring: []align(block) u8,
     slots: usize,
+    // per-slot completion metadata (exclusively owned while a live batch holds the slot) and reusable submit scratch
+    slot_dst: []?[*]u8,
+    slot_skew: []usize,
+    slot_bytes: []usize,
+    cbs: []Iocb,
+    ptrs: []*Iocb,
     head: u64 = 0, // reads issued so far (slot = index % slots)
     next_id: u64 = 1,
     batches: std.AutoHashMapUnmanaged(u64, Batch) = .empty,
@@ -78,8 +81,29 @@ pub const Aio = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io, slots: usize) !*Aio {
         const a = try gpa.create(Aio);
         errdefer gpa.destroy(a);
-        a.* = .{ .gpa = gpa, .io = io, .ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot), .slots = slots };
-        errdefer gpa.free(a.ring);
+        const ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot);
+        errdefer gpa.free(ring);
+        const slot_dst = try gpa.alloc(?[*]u8, slots);
+        errdefer gpa.free(slot_dst);
+        const slot_skew = try gpa.alloc(usize, slots);
+        errdefer gpa.free(slot_skew);
+        const slot_bytes = try gpa.alloc(usize, slots);
+        errdefer gpa.free(slot_bytes);
+        const cbs = try gpa.alloc(Iocb, slots);
+        errdefer gpa.free(cbs);
+        const ptrs = try gpa.alloc(*Iocb, slots);
+        errdefer gpa.free(ptrs);
+        a.* = .{
+            .gpa = gpa,
+            .io = io,
+            .ring = ring,
+            .slots = slots,
+            .slot_dst = slot_dst,
+            .slot_skew = slot_skew,
+            .slot_bytes = slot_bytes,
+            .cbs = cbs,
+            .ptrs = ptrs,
+        };
         // pre-faulted: an O_DIRECT read into never-touched pages went through the page cache (the M0 preflight's probe)
         @memset(a.ring, 0);
         if (linux.errno(ioSetup(@intCast(@min(slots, 65536)), &a.ctx)) != .SUCCESS) return error.AioUnavailable;
@@ -89,13 +113,19 @@ pub const Aio = struct {
     pub fn deinit(a: *Aio) void {
         // every read in flight lands before the ring goes
         a.mutex.lockUncancelable(a.io);
-        while (a.inFlight()) a.reap();
+        while (a.inFlight()) {
+            a.reap();
+            std.atomic.spinLoopHint();
+        }
         a.mutex.unlock(a.io);
         _ = ioDestroy(a.ctx);
-        var it = a.batches.valueIterator();
-        while (it.next()) |b| a.freeBatch(b.*);
         a.batches.deinit(a.gpa);
         a.live.deinit(a.gpa);
+        a.gpa.free(a.ptrs);
+        a.gpa.free(a.cbs);
+        a.gpa.free(a.slot_bytes);
+        a.gpa.free(a.slot_skew);
+        a.gpa.free(a.slot_dst);
         a.gpa.free(a.ring);
         a.gpa.destroy(a);
     }
@@ -104,12 +134,6 @@ pub const Aio = struct {
         var it = a.batches.valueIterator();
         while (it.next()) |b| if (b.left > 0) return true;
         return false;
-    }
-
-    fn freeBatch(a: *Aio, b: Batch) void {
-        a.gpa.free(b.dst);
-        a.gpa.free(b.skew);
-        a.gpa.free(b.bytes);
     }
 
     /// Whatever has completed (no wait): rows copied out, batches counted down. Holds `mutex`.
@@ -123,11 +147,12 @@ pub const Aio = struct {
                 const id = e.data >> 20;
                 const j: usize = @intCast(e.data & 0xFFFFF);
                 const b = a.batches.getPtr(id) orelse continue;
-                if (e.res < @as(i64, @intCast(b.skew[j] + b.bytes[j]))) {
+                const s: usize = @intCast((b.first + j) % a.slots);
+                if (e.res < @as(i64, @intCast(a.slot_skew[s] + a.slot_bytes[s]))) {
                     b.failed = true;
-                } else if (b.dst[j]) |d| {
-                    const at = ((b.first + j) % a.slots) * slot + b.skew[j];
-                    @memcpy(d[0..b.bytes[j]], a.ring[at..][0..b.bytes[j]]);
+                } else if (a.slot_dst[s]) |d| {
+                    const at = s * slot + a.slot_skew[s];
+                    @memcpy(d[0..a.slot_bytes[s]], a.ring[at..][0..a.slot_bytes[s]]);
                 }
                 b.left -= 1;
             }
@@ -157,22 +182,16 @@ pub const Aio = struct {
             }
             if (!busy) break;
             a.reap();
+            std.atomic.spinLoopHint();
         }
         const id = a.next_id;
         a.next_id += 1;
-        var b: Batch = .{
+        const b: Batch = .{
             .first = a.head,
             .n = reads,
             .left = reads,
             .touch = out_w == null,
-            .dst = try a.gpa.alloc(?[*]u8, reads),
-            .skew = try a.gpa.alloc(usize, reads),
-            .bytes = try a.gpa.alloc(usize, reads),
         };
-        const cbs = try a.gpa.alloc(Iocb, reads);
-        defer a.gpa.free(cbs);
-        const ptrs = try a.gpa.alloc(*Iocb, reads);
-        defer a.gpa.free(ptrs);
         for (0..reads) |j| {
             const i = j >> 1;
             const sc = j & 1 == 1;
@@ -180,25 +199,27 @@ pub const Aio = struct {
             const row: u64 = @intCast(ids[i]); // checked above
             const off = (if (sc) t.base_s else t.base_w) + row * rb;
             const lo = std.mem.alignBackward(u64, off, block);
-            b.skew[j] = @intCast(off - lo);
-            b.bytes[j] = rb;
-            b.dst[j] = if (out_w) |w| (if (sc) out_s.?[i * t.row_s ..].ptr else w[i * t.row_w ..].ptr) else null;
-            cbs[j] = .{
+            const s: usize = @intCast((a.head + j) % a.slots);
+            a.slot_skew[s] = @intCast(off - lo);
+            a.slot_bytes[s] = rb;
+            a.slot_dst[s] = if (out_w) |w| (if (sc) out_s.?[i * t.row_s ..].ptr else w[i * t.row_w ..].ptr) else null;
+            a.cbs[j] = .{
                 .data = (id << 20) | j,
                 .lio_opcode = cmd_pread,
                 .fildes = @intCast(if (sc) fd_s else fd_w),
-                .buf = @intFromPtr(a.ring[((a.head + j) % a.slots) * slot ..].ptr),
+                .buf = @intFromPtr(a.ring[s * slot ..].ptr),
                 .nbytes = std.mem.alignForward(u64, off + rb - lo, block),
                 .offset = @intCast(lo),
             };
-            ptrs[j] = &cbs[j];
+            a.ptrs[j] = &a.cbs[j];
         }
-        a.head += reads;
         try a.batches.put(a.gpa, id, b);
+        errdefer _ = a.batches.remove(id);
         try a.live.append(a.gpa, .{ id, b.first });
+        a.head += reads;
         var sent: usize = 0;
         while (sent < reads) {
-            const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
+            const r = ioSubmit(a.ctx, reads - sent, a.ptrs[sent..].ptr);
             if (r <= 0) {
                 const bp = a.batches.getPtr(id).?;
                 bp.left -= reads - sent; // never submitted
@@ -213,7 +234,7 @@ pub const Aio = struct {
             const lid = a.live.items[k][0];
             const lb = a.batches.get(lid);
             if (lb == null or (lb.?.touch and lb.?.left == 0)) {
-                if (a.batches.fetchRemove(lid)) |kv| a.freeBatch(kv.value);
+                _ = a.batches.remove(lid);
                 _ = a.live.orderedRemove(k);
             } else k += 1;
         }
@@ -240,20 +261,23 @@ pub const Aio = struct {
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
         while (true) {
-            a.mutex.lockUncancelable(a.io);
-            defer a.mutex.unlock(a.io);
-            const b = a.batches.getPtr(id) orelse return;
-            a.reap();
-            if (b.left == 0) {
-                const failed = b.failed;
-                if (a.batches.fetchRemove(id)) |kv| a.freeBatch(kv.value);
-                for (a.live.items, 0..) |l, k| if (l[0] == id) {
-                    _ = a.live.orderedRemove(k);
-                    break;
-                };
-                if (failed) return error.ReadFailed;
-                return;
+            {
+                a.mutex.lockUncancelable(a.io);
+                defer a.mutex.unlock(a.io);
+                const b = a.batches.getPtr(id) orelse return;
+                a.reap();
+                if (b.left == 0) {
+                    const failed = b.failed;
+                    _ = a.batches.remove(id);
+                    for (a.live.items, 0..) |l, k| if (l[0] == id) {
+                        _ = a.live.orderedRemove(k);
+                        break;
+                    };
+                    if (failed) return error.ReadFailed;
+                    return;
+                }
             }
+            std.atomic.spinLoopHint();
         }
     }
 };

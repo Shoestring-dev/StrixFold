@@ -65,6 +65,7 @@ pub const Phase = enum(u16) {
     round_attn, // Point.attn_gather
     round_moe, // Point.moe_gather
     round_head, // Point.head_gather
+    round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
     prompt_engram, // prompt.zig engramApply (a prompt chunk)
     prompt_attn, // prompt.gather after attention
     prompt_moe, // prompt.gather after the MoE
@@ -75,8 +76,24 @@ pub const Phase = enum(u16) {
     ring_setup, // CUDA: the RDMA rings' queue-pair infos and their start barrier
     two_parts, // CUDA world 4: prompt2d's parts
     two_pair, // CUDA world 4: prompt2d's pair exchanges
+    round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     test_only = 0xffff,
 };
+
+/// Whether a phase is one of the prompt (prefill) pass's: a host thread waiting for those may park instead of spinning
+/// (host_wait.zig), while a decode round's waits (round_*, draft_*) keep their spins on the round's critical path.
+pub fn promptPhase(p: Phase) bool {
+    return switch (p) {
+        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head => true,
+        else => false,
+    };
+}
+
+/// promptPhase for a transport's site word (phase << 16 | layer, as tcp_wire's headers carry it).
+pub fn promptSite(site: u32) bool {
+    const p = std.enums.fromInt(Phase, @as(u16, @truncate(site >> 16))) orelse return false;
+    return promptPhase(p);
+}
 
 pub const Site = struct {
     phase: Phase,
@@ -112,6 +129,16 @@ pub const Coll = struct {
         /// The all-gather in two halves (Coll.gatherBegin / gatherEnd; null: the gather runs whole at its end).
         gather_begin: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize) Error!void = null,
         gather_end: ?*const fn (ptr: *anyopaque, stream: gpu.Stream) Error!void = null,
+        /// Optional COLL_FOLD endpoints (device-proxy transports only): finish a begun slot gather by reading peer
+        /// directly from the RX slot into the consumer's op, returning true if folded (consuming the begun gather) or
+        /// false to let the caller run gatherEnd + the separate kernel.
+        gather_end_add2_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) Error!bool = null,
+        gather_end_hc_post: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) Error!bool = null,
+        gather_end_head_rows: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) Error!bool = null,
+        /// Optional COLL_DTYPE=bf16 endpoint (device-proxy transports only): stages `count` fp32 elements rounded to
+        /// bf16 into a slot (halving wire bytes) and rounds own in place to f32(bf16); finished by gatherEnd or
+        /// gatherEndHcPost. Returns false (leaving no gather pending) if unsupported or past slot_bytes.
+        gather_begin_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, count: usize) Error!bool = null,
         /// The transport's failure, if it has failed (null: it reports failures only from its calls). A transport whose
         /// gathers run without a host call (a device proxy, a captured graph) is checked after the stream synchronizes.
         check: ?*const fn (ptr: *anyopaque) Error!void = null,
@@ -170,6 +197,50 @@ pub const Coll = struct {
         const t0 = try t.start(stream);
         if (c.vtable.gather_end) |f| try f(c.ptr, stream) else try c.vtable.all_gather(c.ptr, stream, p.site, p.send, p.recv, p.bytes);
         try t.stop(stream, .prompt_gather, t0);
+    }
+
+    pub fn canFold(c: Coll) bool {
+        return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_head_rows != null);
+    }
+
+    pub fn canBf16(c: Coll) bool {
+        return c.world == 2 and c.vtable.gather_begin_bf16 != null;
+    }
+
+    /// Begins a BF16-wire gather of `count` fp32 elements when the transport supports it (finished by gatherEnd or
+    /// gatherEndHcPost); returns null (leaving no gather pending) if unsupported.
+    pub fn gatherBeginF32AsBf16(c: Coll, site: Site, send: u64, recv: u64, count: usize, stream: gpu.Stream) Error!?Pending {
+        const f = c.vtable.gather_begin_bf16 orelse return null;
+        const p: Pending = .{ .site = site, .send = send, .recv = recv, .bytes = count * 2 };
+        if (c.timer) |t| {
+            const t0 = try t.start(stream);
+            if (!try f(c.ptr, stream, site, send, recv, count)) return null;
+            try t.stopBegin(stream, t0);
+            return p;
+        }
+        if (!try f(c.ptr, stream, site, send, recv, count)) return null;
+        return p;
+    }
+
+    /// Folds gatherEnd + glue.add2_bf16 when the transport supports it; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndAdd2Bf16(c: Coll, _: Pending, own: u64, out: u64, count: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_add2_bf16 orelse return false;
+        return f(c.ptr, stream, own, out, count);
+    }
+
+    /// Folds gatherEnd + _hc_post when the transport supports it; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndHcPost(c: Coll, _: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_hc_post orelse return false;
+        return f(c.ptr, stream, own, h_in, h_out, post, comb, rows, d);
+    }
+
+    /// Folds gatherEnd + 2x copyRows head transpose when supported; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndHeadRows(c: Coll, _: Pending, own: u64, out: u64, rows: usize, row_bytes: usize, stream: gpu.Stream) Error!bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.gather_end_head_rows orelse return false;
+        return f(c.ptr, stream, own, out, rows, row_bytes);
     }
 
     /// `count` elements to rank `peer` and `rcount` from it (the four-node split's pairs).

@@ -38,6 +38,9 @@ pub const params = struct {
     pub const GatherRows = extern struct { src: u64, dst: u64, idx: u64, rows: u64, src_rows: u64, bytes: u64, invalid: u64 };
     pub const CopyRows16 = extern struct { src: u64, src_ld: u64, dst: u64, dst_ld: u64, n16: u64 };
     pub const ArgmaxRows = extern struct { logits: u64, ld: u64, n: i32, out: u64 };
+    pub const ArgmaxHalf = extern struct { logits: u64, ld: u64, n: i32, first: i32, out: u64 };
+    pub const HeadMerge = extern struct { pairs: u64, rows: u32, world: u32, half: u32, out: u64 };
+    pub const HeadTopk = extern struct { logits: u64, ld: u64, n: i32, first: i32, want: i32, out: u64, stride: u64 };
     pub const Clock = extern struct { buf: u64, tag: u32, reset: u32, cap: u32, ns_q32: u64 };
     pub const L2Prefetch = extern struct { pf: ops_mod.Prefetch, delay_ns: i64, wave_ns: i64 };
     pub const RmsNorm = extern struct { x: u64, ldx: i64, w: u64, out: u64, ldo: i64, rows: i32, d: i32, factor: f32, eps: f32 };
@@ -51,7 +54,11 @@ pub const params = struct {
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
+    pub const AuxRouteParts = tri_aux.RoutePartsArgs;
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxMarkovRacePart = tri_aux.MarkovRacePartArgs;
+    pub const AuxMarkovRaceFinish = tri_aux.MarkovRaceFinishArgs;
+    pub const AuxDraftConf = tri_aux.DraftConfArgs;
 
     // EXL3: exl3_prefill.zig
     pub const Exl3RotIn = extern struct { x: u64, x_dtype: i32, ldx: i64, suh: u64, xh: u64, k: i32 };
@@ -75,6 +82,7 @@ pub const params = struct {
     pub const DownCombine = extern struct { z: u64, pick: u64, svh_d: u64, y: u64, wts: u64, add: u64, out: u64, p: i32, d: i32, splits: i32, e: i32, slots: i32, store_y: i32 };
     pub const DecodePrep = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32, r: i32, ids: u64, count: u64, members: u64, maxm: i32, wts: u64, y: u64, add: u64, out: u64, d_out: i32, store_y: i32, epoch: u64 };
     pub const GroupedCp = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
+    pub const GroupedCpFused = extern struct { xg: u64, xu: u64, gate_ptr: u64, up_ptr: u64, down_ptr: u64, gate_k2: u64, up_k2: u64, down_k2: u64, ids: u64, count: u64, members: u64, z: u64, cnt_d: u64, ctl: u64, d: i32, i: i32, p: i32, sk_gu: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
     // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
 };
@@ -164,11 +172,14 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .block_max = try bind(kit, "aux.block_max", p.BlockMax),
         .pool_pick = try bind(kit, "aux.pool_pick", p.PoolPick),
         .apply_pool = try bind(kit, "aux.apply_pool", p.ApplyPool),
-        .to_bf16 = null, // loaded by the CUDA set, never launched by the family
+        .to_bf16 = try optional(kit, "glue.f32_to_bf16", p.Convert), // opt-in TF_DS_COLL_DTYPE=bf16
         .strided = try bind(kit, "glue.strided_copy", p.StridedCopy),
         .gather = try bind(kit, "glue.gather_rows", p.GatherRows),
         .copy16 = try bind(kit, "glue.copy_rows16", p.CopyRows16),
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
+        .argmax_half = try bind(kit, "glue.argmax_half", p.ArgmaxHalf),
+        .head_merge = try bind(kit, "glue.head_merge", p.HeadMerge),
+        .head_topk = try optional(kit, "aux.head_topk", p.HeadTopk),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -198,8 +209,13 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
         .rope = if (which.rope) (try gpu.Kernel("aux.rope_heads", p.AuxRopeHeads).bind(kit, &aux_specs.rope)).f else null,
+        .route_parts = if (!std.meta.eql(which, tri_aux.Which.triton)) try optional(kit, "aux.route_parts", p.AuxRouteParts) else null,
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
+        .markov_race_part = try optional(kit, "aux.markov_race_part", p.AuxMarkovRacePart),
+        .markov_race_finish = try optional(kit, "aux.markov_race_finish", p.AuxMarkovRaceFinish),
+        .draft_conf = try optional(kit, "aux.draft_conf", p.AuxDraftConf),
+        .draft_hip = !std.meta.eql(which, tri_aux.Which.triton),
     };
 }
 
@@ -221,7 +237,11 @@ test "the aux kernels' specs are registry.json's" {
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },    .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
         .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block }, .{ "aux.rope_heads", &aux_specs.rope, 256 },
+        .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },
         .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },
+        .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
+        .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -357,6 +377,14 @@ pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
     return k;
 }
 
+/// True when the AMD kit has both prefill prompt experts (exl3.pf_experts.*) and the Batch 4 decode experts
+/// (exl3.experts.grouped_cp_fused), which guarantees strip-layout support in both exl3.hip and exl3_pf.hip.
+pub fn kitHasExpertStrips(kit: *const gpu.Kit) bool {
+    if (kit.find("exl3.pf_experts.count", &.{}) == null) return false;
+    for (kit.entries) |e| if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp_fused")) return true;
+    return false;
+}
+
 /// The routed experts: the seven plain kernels, and the grouped GEMMs by K2 range (exl3_experts.range of {lo, hi}) for
 /// the codebook in use.
 pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
@@ -373,6 +401,17 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
         .down_combine = try bind(kit, "exl3.experts.down_combine", p.DownCombine),
         .decode_prep = try bind(kit, "exl3.experts.decode_prep", p.DecodePrep),
     };
+    const fused_on = blk: {
+        const raw = std.c.getenv("TF_DS_EXPERTS_FUSED") orelse break :blk true;
+        const s = std.mem.span(raw);
+        if (s.len == 0 or std.mem.eql(u8, s, "1")) break :blk true;
+        if (std.mem.eql(u8, s, "0")) {
+            std.log.info("dsv41: exl3.experts.grouped_cp_fused disabled (TF_DS_EXPERTS_FUSED=0)", .{});
+            break :blk false;
+        }
+        std.log.err("TF_DS_EXPERTS_FUSED must be 0 or 1 (got '{s}')", .{s});
+        return error.BadSetting;
+    };
     for (kit.entries, 0..) |*e, i| {
         const grouped = std.mem.startsWith(u8, e.k.id, "exl3.experts.grouped_");
         if (!grouped or try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
@@ -385,6 +424,8 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
             const epi = try specValue(e, "epi", 2);
             if (epi < 1) return error.KitManifest;
             k.cp[r][epi - 1] = try bindAt(kit, i, "exl3.experts.grouped_cp", p.GroupedCp);
+        } else if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp_fused")) {
+            if (fused_on) k.cp_fused[r] = try bindAt(kit, i, "exl3.experts.grouped_cp_fused", p.GroupedCpFused);
         }
     }
     k.pf = try pfExperts(kit);
@@ -489,8 +530,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
-        .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = fake(&n), .strided = fake(&n), .gather = fake(&n),
+        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
         .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
@@ -500,6 +541,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const p = params;
     try expectPacked(o.toF32(s, 16, 32, 100), .{.{ o.to_f32, p.Convert }});
     try expectPacked(o.f16ToF32(s, 16, 32, 100), .{.{ o.f16_to_f32, p.Convert }});
+    try expectPacked(o.toBf16(s, 16, 32, 100), .{.{ o.to_bf16.?, p.Convert }});
     try expectPacked(o.add2Bf16(s, 16, 32, 48, 100), .{.{ o.add2_bf16, p.Add2Bf16 }});
     try expectPacked(o.topkI64(s, 16, 4096, 2, 4096, 512, 32), .{.{ o.topk_i64, p.TopkI64 }});
     try expectPacked(o.topkIndices(s, 16, 4096, 2, 4096, 2048, 32, 48), .{.{ o.topk_indices, p.TopkIndices }});
@@ -512,6 +554,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.copyRows(s, 16, 1024, 32, 2048, 1024, 4), .{.{ o.copy16, p.CopyRows16 }});
     try expectPacked(o.copyRows(s, 16, 1000, 32, 2000, 1000, 4), .{.{ o.strided, p.StridedCopy }});
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
+    try expectPacked(o.argmaxHalf(s, 16, 64640, 64640, 2, 32, true), .{.{ o.argmax_half.?, p.ArgmaxHalf }});
+    try expectPacked(o.headMerge(s, 16, 64640, 2, 2, 64640), .{.{ o.head_merge.?, p.HeadMerge }});
+    try expectPacked(o.headTopk(s, 16, 64640, 64640, 2, true, 40, 32, 528), .{.{ o.head_topk.?, p.HeadTopk }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});
@@ -521,7 +566,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .draft_conf = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -531,8 +576,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 384)), .{.{ ax.gate.?, p.AuxGate }});
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 32)), .{.{ ax.gate32.?, p.AuxGate }});
     try expectPacked(norm.ropeHeads(t, 16, 32, 48, 64, 64, false, 2048, 32, 512), .{.{ ax.rope.?, p.AuxRopeHeads }});
+    try expectPacked(norm.route(t, 16, 20, 32, 6, 2.5, 384, 48, 64, 6, 384, 7), .{.{ ax.route_parts.?, p.AuxRouteParts }});
+    try expectPacked(norm.route(t, 16, 0, 32, 6, 2.5, 384, 48, 64, 2048, 384, 7), .{.{ ax.route_parts.?, p.AuxRouteParts }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    try expectPacked(mk.racePart(t, ax.markov_race_part.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .pv = 112, .pi = 128, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2, .n_part = 64 }), .{.{ ax.markov_race_part.?, p.AuxMarkovRacePart }});
+    try expectPacked(mk.raceFinish(t, ax.markov_race_finish.?, .{ .pv = 112, .pi = 128, .send = 144, .n_rows = 4, .n_part = 64, .id0 = 64640 }), .{.{ ax.markov_race_finish.?, p.AuxMarkovRaceFinish }});
+    try expectPacked(mk.draftConf(t, ax.draft_conf.?, .{ .xc = 16, .emb = 32, .tok = 48, .confw = 64, .out = 80, .d = 5120, .rank = 64, .block = 5, .steps = 5, .ts = 6, .n_streams = 4, .vocab = 129280 }), .{.{ ax.draft_conf.?, p.AuxDraftConf }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
@@ -623,6 +673,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
+    });
+    // persistent fused decode path: decode_prep + grouped_cp_fused (when cp_fused is bound and fused_ctl != 0)
+    xk.cp_fused[rg] = fake(&n);
+    var dsc_fused = dsc;
+    dsc_fused.fused_ctl = 0x2d0000;
+    try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
 }
 

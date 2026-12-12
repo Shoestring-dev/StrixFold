@@ -28,6 +28,8 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const coll = @import("coll.zig");
+const sampling = @import("sampling.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -99,6 +101,9 @@ pub const Rows = struct {
     bases: ?[]const i64 = null,
     ends: ?[]const i64 = null,
     windows: ?[]const Window = null,
+    /// TF_DS_HEAD_ARGMAX sampled rounds: the candidates a rank's half sends a row (the largest top_k + margin of the
+    /// round's rows; 0: the round's head mode is not .candidates).
+    want: u32 = 0,
 
     fn slotOf(r: Rows, i: usize) i64 {
         return if (r.slots) |v| v[i] else 0;
@@ -113,6 +118,102 @@ pub const Rows = struct {
 
 /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
 pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+
+/// TF_DS_HEAD_ARGMAX: how a round's head ends. full = the ranks all-gather the [R, vocab] fp32 logits (every consumer
+/// that reads them); argmax = each rank's own vocabulary half's argmax is all-gathered (8 B a row) and merged into the
+/// round's amax buffer with argmaxRows' choice; check = both, and Model.verify compares the merged ids with argmaxRows
+/// on the full logits (a mismatch fails the round); candidates = each rank's half's top `Rows.want` (value, local id)
+/// candidates are all-gathered (a small fixed stride a row) and merged on the host, which then samples exactly the
+/// candidates sampleRow would have read; check_candidates = both, and the host compares the two paths' draws and sets.
+pub const HeadMode = enum(u8) { full = 0, argmax = 1, check = 2, candidates = 3, check_candidates = 4 };
+
+/// A rank's half-argmax pair: tf_ds_glue_argmax_half's 8-byte output, tf_ds_glue_head_merge's input. A sampled
+/// round's candidate pair has the same layout.
+pub const HeadPair = extern struct { v: f32, id: u32 };
+
+/// A sampled round's candidate row: a u64 flag (rank 0's first `want` values held a NaN), then `sampling.max_candidates`
+/// (value, local id) pairs, then padding to a 16-byte multiple (the collective's stage/collect copy the whole stride).
+pub const cand_slots = sampling.max_candidates;
+pub const cand_stride = 8 + cand_slots * @sizeOf(HeadPair) + 8;
+
+/// The host's copy of tf_ds_glue_argmax_half's choice on one half of a row: the first largest, a NaN never larger;
+/// `first` (the half holds vocabulary index 0) reports a NaN value with id 0 when row[0] is NaN.
+pub fn halfArgmax(row: []const f32, first: bool) HeadPair {
+    var bv: f32 = -std.math.inf(f32);
+    var bi: u32 = 0x7fffffff;
+    for (row, 0..) |v, i| {
+        if (v == v and (v > bv or (v == bv and i < bi))) {
+            bv = v;
+            bi = @intCast(i);
+        }
+    }
+    if (first and row.len > 0 and row[0] != row[0]) return .{ .v = row[0], .id = 0 };
+    return .{ .v = bv, .id = bi };
+}
+
+/// The host's copy of tf_ds_glue_head_merge: out[0..rows] from pairs [world, rows] (a rank's (value, local id) a row),
+/// argmaxRows' answer over [rank 0 half | rank 1 half] (the larger value, the lower global id on a tie, NaN never
+/// larger, 0 when rank 0's row[0] was NaN).
+pub fn mergeHalfArgmax(pairs: []const HeadPair, rows: usize, world: usize, half: usize, out: []u32) void {
+    for (0..rows) |r| {
+        const v0 = pairs[r].v;
+        if (v0 != v0) {
+            out[r] = 0;
+            continue;
+        }
+        var bv = v0;
+        var bi: u32 = pairs[r].id;
+        for (1..world) |k| {
+            const p = pairs[k * rows + r];
+            const id: u32 = @intCast(k * half + @as(usize, p.id));
+            if (p.v > bv or (p.v == bv and id < bi)) {
+                bv = p.v;
+                bi = id;
+            }
+        }
+        out[r] = bi;
+    }
+}
+
+/// A candidate row's flag: nonzero when rank 0's half of the row held a NaN among topCandidates' first `want` values
+/// (today's sampler then sees a contaminated list; the host runs the full path).
+pub fn candFlag(recv: []const u8, rank: usize, rows: usize, r: usize) u64 {
+    const off = (rank * rows + r) * cand_stride;
+    return std.mem.readInt(u64, recv[off..][0..8], .little);
+}
+
+/// A candidate row's j-th (value, local id) pair.
+pub fn candPair(recv: []const u8, rank: usize, rows: usize, r: usize, j: usize) HeadPair {
+    const off = (rank * rows + r) * cand_stride + 8 + j * @sizeOf(HeadPair);
+    const bits = std.mem.readInt(u32, recv[off..][0..4], .little);
+    const id = std.mem.readInt(u32, recv[off + 4 ..][0..4], .little);
+    return .{ .v = @bitCast(bits), .id = id };
+}
+
+/// The host's merge of the two ranks' per-half candidate lists (each [world, rows] rows of cand_stride bytes): the
+/// `want` largest by sampling.before (the larger value, the lower global id), exactly the candidates topCandidates
+/// would take over [rank 0 half | rank 1 half]. Fills values[0..want] and ids[0..want] (global ids); returns the count.
+pub fn mergeCandidates(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, values: []f32, ids: []i64) usize {
+    std.debug.assert(values.len >= want and ids.len >= want and want <= cand_slots);
+    var n: usize = 0;
+    for (0..world) |rank| {
+        for (0..want) |j| {
+            const p = candPair(recv, rank, rows, r, j);
+            if (p.id == std.math.maxInt(u32)) continue; // an unused pair
+            const gid: i64 = @intCast(rank * half + p.id);
+            if (n == want and !sampling.before(p.v, gid, values[want - 1], ids[want - 1])) continue;
+            var pos: usize = if (n < want) n else want - 1;
+            while (pos > 0 and sampling.before(p.v, gid, values[pos - 1], ids[pos - 1])) : (pos -= 1) {
+                values[pos] = values[pos - 1];
+                ids[pos] = ids[pos - 1];
+            }
+            values[pos] = p.v;
+            ids[pos] = gid;
+            if (n < want) n += 1;
+        }
+    }
+    return n;
+}
 
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
@@ -202,6 +303,7 @@ pub const Round = struct {
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
+    g_bf16: u64 = 0, // bf16 [world, R, D]: host/fallback wire buffer for opt-in TF_DS_COLL_DTYPE=bf16
     // Engram
     e_in: u64, // bf16 [R, cols * engram_head_dim]: the rows read for this rank's hash columns
     ek: u64, // fp32 [R, engram_wkv.n]
@@ -212,6 +314,17 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    // TF_DS_HEAD_ARGMAX (Model.verify sets head per round): the half-argmax pairs' gather [world, R] (8 B a row,
+    // in-place on HIP: this rank's block is its send) and its send buffer; `amax` is the u32 [R] the merge writes
+    hp: u64,
+    hpair: u64,
+    // TF_DS_HEAD_ARGMAX sampled rounds: the half candidates' send buffer (a row cand_stride bytes) and their gather
+    // [world, R] rows; `want` is the row length (each half's top `want` pairs)
+    hc: u64,
+    hcr: u64,
+    want: u8,
+    head: HeadMode,
+    amax: u64,
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -225,6 +338,14 @@ pub const Round = struct {
     pf_fork: ?gpu.Event = null,
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
+    pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
+    pf_mode: c_int = 0, // the touch flavour of the prefetch kernel (exl3.hip; TF_DS_L2_PREFETCH_MODE: default line)
+    pf_blocks: u32 = 40, // its launch's blocks (TF_DS_L2_PREFETCH_BLOCKS: default 8 for the line flavours, else 40)
+    // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE): a compressed layer's kv source work beside q's linears
+    cside: ?gpu.Stream = null,
+    cfork: ?gpu.Event = null,
+    cjoin: ?gpu.Event = null,
+    cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -315,6 +436,11 @@ pub const Round = struct {
             try prompt.upload(e, rd.pbufs.every, &ev, R * 8);
         }
         rd.kvg = try a.take(R * 2 * hd * 4);
+        var cgz: usize = 1;
+        for (w.layers) |lay| if (lay.idx_wk) |iwk| {
+            cgz = @max(cgz, exl3_linear.zFloats(&.{iwk}, R));
+        };
+        rd.cgz = try a.take(cgz * 4);
         rd.sg = try a.take(R * 2 * hd * 4);
         rd.lat2 = try a.take(R * hd * 2);
         rd.lat = try a.take(R * hd * 2);
@@ -336,6 +462,7 @@ pub const Round = struct {
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
+        rd.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * R * d * 2) else 0;
         rd.pick_r = 0;
         rd.mw_r = 0;
         rd.sh_g = 0;
@@ -374,6 +501,13 @@ pub const Round = struct {
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
+        rd.hp = try a.take(R * 8);
+        rd.hpair = try a.take(e.world * R * 8);
+        rd.hc = try a.take(R * cand_stride);
+        rd.hcr = try a.take(e.world * R * cand_stride);
+        rd.want = 0;
+        rd.head = .full;
+        rd.amax = 0;
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
@@ -400,8 +534,19 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf_out = false;
+        rd.pf_pending = null;
+        rd.pf_mode = 0;
+        rd.pf_blocks = 40;
+        rd.cside = null;
+        rd.cfork = null;
+        rd.cjoin = null;
         rd.timer = null;
         return rd;
+    }
+
+    /// Address of the last round's [R, vocab] fp32 logits (for R == 1, rd.hg [world, 1, hh] is already [1, world, hh]).
+    pub fn logitsAddr(rd: *const Round, R: usize) u64 {
+        return if (R == 1) rd.hg else rd.logits;
     }
 
     /// The mixes' side work (the dots of the stored streams and the Sinkhorn) on a stream of its own, as the served
@@ -425,6 +570,29 @@ pub const Round = struct {
         rd.sink.s = e.s;
     }
 
+    /// The attention side stream (TF_DS_ATTN_SIDE): a compressed layer's kv source work (attention's compressKv) and the
+    /// indexer's weights forked behind attn_in's linears onto a stream of its own and joined before the indexer, while
+    /// q's norm and linears run on the main stream. The same kernels on the same inputs, so the bytes are.
+    pub fn useAttnSide(rd: *Round, e: *const Engine) !void {
+        if (rd.cside != null) return;
+        var s = try gpu.Stream.init(e.d, true);
+        errdefer s.deinit();
+        var f = try gpu.Event.init(e.d, false);
+        errdefer f.deinit();
+        rd.cjoin = try gpu.Event.init(e.d, false);
+        rd.cfork = f;
+        rd.cside = s;
+    }
+
+    pub fn dropAttnSide(rd: *Round) void {
+        if (rd.cfork) |*x| x.deinit();
+        if (rd.cjoin) |*x| x.deinit();
+        if (rd.cside) |*s| s.deinit();
+        rd.cfork = null;
+        rd.cjoin = null;
+        rd.cside = null;
+    }
+
     /// The paced L2 prefetch, as the served build's trace shows it: three launches a layer on a stream of its own, each
     /// touching the next kernels' weights into L2 while the current ones run (after the q/kv linears: wo_a and wo_b;
     /// after wo_b: the router; after the experts: the next layer's input linears). It writes nothing.
@@ -435,6 +603,29 @@ pub const Round = struct {
         rd.pf_fork = try gpu.Event.init(e.d, false);
         rd.pf_join = try gpu.Event.init(e.d, false);
         rd.pf = s;
+        rd.pf_mode = prefetchModeFromEnv();
+        rd.pf_blocks = prefetchBlocksFromEnv(rd.pf_mode);
+    }
+
+    /// TF_DS_L2_PREFETCH_MODE: the prefetch kernel's touch flavour, by name or number (exl3.hip: plain, dlc, line,
+    /// line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt). Only cache state changes. Default line: the glue test
+    /// (l2_prefetch) measures one 16-byte touch a 128-byte line filling the MALL exactly as the old every-16-bytes read
+    /// does (a nontemporal read of 16 MiB after it 30.1 vs 30.2 us) with an eighth of the load instructions.
+    fn prefetchModeFromEnv() c_int {
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_MODE") orelse return 2;
+        const s = std.mem.span(v);
+        const names = [_][]const u8{ "plain", "dlc", "line", "line_dlc", "line256", "line256_dlc", "slc", "glc_slc", "glc", "nt" };
+        for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(s, n)) return @intCast(i);
+        return std.fmt.parseInt(c_int, s, 10) catch 2;
+    }
+
+    /// TF_DS_L2_PREFETCH_BLOCKS: the launch's blocks. Unset, a line flavour takes 8 — the test's `line/8` touch runs at
+    /// the 230 GB/s pace with 8 of the 40 CUs held (the old byte read needs 40) — and the byte flavours 40, their shape.
+    fn prefetchBlocksFromEnv(mode: c_int) u32 {
+        const line = mode == 2 or mode == 3 or mode == 4 or mode == 5;
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS") orelse return if (line) 8 else 40;
+        const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 40;
+        return @min(@max(n, 1), 64);
     }
 
     pub fn dropPrefetch(rd: *Round) void {
@@ -448,10 +639,10 @@ pub const Round = struct {
 
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
-    /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
-    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
-        const s = rd.pf orelse return;
-        var a: ops_mod.Prefetch = .{};
+    /// bytes (the served launches move at most 24 MiB, 20 MiB behind wo_b).
+    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
+        if (rd.pf == null) return;
+        var a: ops_mod.Prefetch = .{ .mode = rd.pf_mode };
         var left = budget;
         for (ranges) |r| {
             if (r[1] == 0 or a.n == 16 or left == 0) continue;
@@ -462,15 +653,82 @@ pub const Round = struct {
             left -= take;
         }
         if (a.n == 0) return;
+        if (at_gather and two2d(e) == null and !gatherUsesRing(e)) {
+            if (rd.pf_pending != null) return error.PrefetchPending;
+            rd.pf_pending = a; // forked by gatherPf, between the gather's stage and collect
+            return;
+        }
+        try rd.forkPrefetch(e, a);
+    }
+
+    fn forkPrefetch(rd: *Round, e: *const Engine, a: ops_mod.Prefetch) !void {
+        const s = rd.pf.?;
         try rd.pf_fork.?.record(e.s);
         try s.wait(rd.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
+        try e.ops.l2Prefetch(s, a, rd.pf_blocks);
         try rd.pf_join.?.record(s);
         rd.pf_out = true;
     }
 
+    /// Begins a hidden gather (fp32, or bf16 wire when TF_DS_COLL_DTYPE=bf16 and proxy supports it) + deferred L2 prefetch.
+    /// Returns null (leaving pf_pending untouched) if bf16 wire is enabled on a transport without stage_f32_bf16.
+    fn gatherBeginHiddenPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !?coll.Coll.Pending {
+        const a = rd.pf_pending;
+        const p = if (e.coll_bf16)
+            (try e.comm.gatherBeginF32AsBf16(site, src, dst, count, e.s)) orelse return null
+        else
+            try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        rd.pf_pending = null;
+        if (a) |pf| rd.forkPrefetch(e, pf) catch |err| {
+            std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
+        return p;
+    }
+
+    /// A hidden gather (round_attn / round_moe) with optional TF_DS_COLL_DTYPE=bf16 wire compression + L2 prefetch fork.
+    fn gatherHiddenPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        if (!e.coll_bf16) return rd.gatherPf(e, src, dst, count, site);
+        if (try rd.gatherBeginHiddenPf(e, src, dst, count, site)) |p| {
+            try e.comm.gatherEnd(p, e.s);
+            return;
+        }
+        const a = rd.pf_pending;
+        rd.pf_pending = null;
+        const send = rd.g_bf16 + @as(u64, e.comm.rank) * count * 2;
+        try e.ops.toBf16(e.s, src, send, count);
+        if (a) |pf| {
+            const p = try e.comm.gatherBegin(site, send, rd.g_bf16, count, .bf16, e.s);
+            rd.forkPrefetch(e, pf) catch |err| {
+                std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+                e.comm.abort(.device_fault);
+                return error.CollectiveFailed;
+            };
+            try e.comm.gatherEnd(p, e.s);
+        } else {
+            try e.comm.allGather(site, send, rd.g_bf16, count, .bf16, e.s);
+        }
+        try e.ops.toF32(e.s, rd.g_bf16, dst, e.world * count);
+    }
+
+    /// A site's gather, a deferred prefetch forked between its stage and collect; a failed fork aborts the collectives.
+    fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        if (rd.pf_pending == null) return e.gatherF32(src, dst, count, site);
+        const a = rd.pf_pending.?;
+        rd.pf_pending = null;
+        const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        rd.forkPrefetch(e, a) catch |err| {
+            std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
+        try e.comm.gatherEnd(p, e.s);
+    }
+
     /// The main stream waits for the prefetches forked so far (a stretch ends joined: its graph's every stream).
     fn joinPrefetch(rd: *Round, e: *const Engine) !void {
+        if (rd.pf_pending != null) return error.PrefetchPending; // a deferred fork never met its gather
         if (!rd.pf_out) return;
         try e.s.wait(rd.pf_join.?);
         rd.pf_out = false;
@@ -625,6 +883,22 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
+    // TF_DS_ATTN_SIDE: the compressor's chain (and the indexer's weights) on the attention side stream, forked behind
+    // attn_in's linears and joined before the indexer reads their caches, while q's norm and linears run here: the
+    // same kernels on the same inputs (no buffer of one is touched by the other), only overlapped
+    const comp_side = rd.cside != null and ratio != 0 and lay.comp_wkv != null;
+    if (comp_side) {
+        const side = rd.cside.?;
+        try rd.cfork.?.record(e.s);
+        try side.wait(rd.cfork.?);
+        var es = e.*;
+        es.s = side;
+        es.t.stream = side;
+        try compressKv(&es, rd, ch, cs, rd.cgz, lay, li, rope);
+        sh.kv_layer = li;
+        if (need_iq) try tri_norm.rowmmWts(es.t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, c.index_heads);
+        try rd.cjoin.?.record(side);
+    }
     // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
     // the ring in one launch; wq_b's epilogue applies q's RoPE
     {
@@ -649,7 +923,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
         r[4] = linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, prefetch_budget);
+        try rd.prefetch(e, &r, prefetch_budget_wide, false);
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -658,33 +932,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if (ratio != 0) {
         const cb_k: Glue = if (ratio == 1) .cbase1 else .cbase2;
         cbase = rd.g(cb_k);
-        if (lay.comp_wkv != null) {
-            if (ratio == 1) {
-                try tri_basic.rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
-            } else if (ratio == 2) {
-                // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
-                // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
-                try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
-                try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
-                try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
-                try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
-                try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
-                try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
-                try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
-            } else return notPorted(@src());
+        if (comp_side) {
+            try e.s.wait(rd.cjoin.?);
+        } else if (lay.comp_wkv != null) {
+            try compressKv(e, rd, ch, cs, ch.gz, lay, li, rope);
             sh.kv_layer = li;
-            const ctarget = rd.g(if (ratio == 1) .ctarget1 else .ctarget2);
-            const gpos = rd.g(if (ratio == 1) .gpos1 else .gpos2);
-            if (lay.idx_wk) |iwk| {
-                const id = c.index_head_dim;
-                try prompt.grouped(e, ch, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
-                try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
-                try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
-                try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
-            }
-            // the latent rotated in place (it is not read again), then stored
-            try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
-            try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
         }
         const src = sh.kv_layer orelse return error.NoKvSource;
         const vis = rd.g(if (ratio == 1) .vis1 else .vis2);
@@ -700,7 +952,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
             try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
-            try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
+            if (!comp_side) try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
             const kk = @min(c.index_topk, nb);
             const pow2 = kk & (kk - 1) == 0;
             const after_src = c.candidate_source < li;
@@ -805,8 +1057,48 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
+    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit)
+    const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
+    const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
+    const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
+}
+
+/// A compressed layer's kv source work: the compressor's latent (ratio 1: its RMSNorm; ratio 2: the pair's positional
+/// store, gather, softmax-weighted sum and RMSNorm) rotated and stored into the layer's FP4 caches, and the indexer's
+/// keys likewise; on e's stream (TF_DS_ATTN_SIDE: the attention side stream, with gz its own split-K partials).
+fn compressKv(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, gz: u64, lay: weights.Layer, li: usize, rope: prompt.Rope) !void {
+    const c = e.c;
+    const t = e.t;
+    const R = rd.r;
+    const hd = c.head_dim;
+    const rd_dim = c.rope_dim;
+    const ratio: usize = lay.ratio;
+    if (ratio == 1) {
+        try tri_basic.rmsnorm(t, rd.ckv, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
+    } else if (ratio == 2) {
+        // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
+        // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
+        try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
+        try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
+        try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
+        try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
+        try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
+        try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
+        try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
+    } else return notPorted(@src());
+    const ctarget = rd.g(if (ratio == 1) .ctarget1 else .ctarget2);
+    const gpos = rd.g(if (ratio == 1) .gpos1 else .gpos2);
+    if (lay.idx_wk) |iwk| {
+        const id = c.index_head_dim;
+        try prompt.groupedZ(e, ch, gz, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
+        try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
+        try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
+        try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
+    }
+    // the latent rotated in place (it is not read again), then stored
+    try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
+    try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ctarget, R, hd, 16, true);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
@@ -836,16 +1128,15 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
-    // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
-    // 4 MiB of its wkv), after the last layer the head
+    // the prefetch behind the experts: the next layer's attention mix and input linears (or Engram wkv / the head)
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4);
+            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget, true);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget);
+            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget_wide, true);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget_wide, true);
 }
 
 /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
@@ -854,9 +1145,12 @@ fn linearBytes(l: weights.Linear) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
-/// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
-/// layer).
-const prefetch_budget: u64 = 16 << 20;
+/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL. After wo_b the window reads hc_ffn (24 * hc *
+/// hidden * 4 = 2.0 MB), the router (experts * hidden * 2 = 3.9 MB) and the shared expert (13.3 MB: gate, up, down):
+/// 19.2 MB, so 20 MiB covers the down projection the old 16 MiB cap cut; it was the only range the caps clipped (the
+/// wide sites' ranges total 23-24 MB).
+const prefetch_budget: u64 = 20 << 20;
+const prefetch_budget_wide: u64 = 24 << 20;
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
 fn hcFnBytes(c: anytype) u64 {
@@ -927,6 +1221,11 @@ const Carry = struct {
     has_cblk: bool = false,
 };
 
+/// Whether gatherF32 may take a configured RDMA ring (CUDA); a gather site's prefetch then forks at once.
+fn gatherUsesRing(e: *const Engine) bool {
+    return gpu.features.verbs_rdma and e.ring != null;
+}
+
 /// The rounds' stretches as CUDA graphs (the served graph.py: one capture a rows and context bucket, the round cut
 /// before each Engram layer, whose rows the host reads between the stretches): a stretch is captured the first time
 /// its (rows, bucket, stretch) comes up and replayed after, with what it leaves. The same launches with the same
@@ -943,7 +1242,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1001,6 +1300,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
     rd.r = R;
+    rd.want = @intCast(@min(rows.want, std.math.maxInt(u8)));
     // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
     const bound = tri.decode_rows;
     tri.decode_rows = e.round_rows;
@@ -1011,6 +1311,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
+    // a failed round's deferred ranges dropped (host metadata, never launched)
+    rd.pf_pending = null;
     try setGlue(e, rd, rows);
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
@@ -1035,7 +1337,12 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
+            // stretches are different graphs (the key), never one replayed for the other
+            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
+            // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
+            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1046,7 +1353,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         li = end;
     }
     if (graphs != null) {
-        try Probe.check(probe, .logits, w.layers.len, rd.logits);
+        try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
     }
 }
@@ -1071,12 +1378,21 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
+    var pending_fold: ?coll.Coll.Pending = null;
+    const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
         if (try Probe.reanchor(probe, l, h, pre)) pending = null;
         if (lay.engram_wkv) |ew| {
-            if (pending) |gp| {
+            if (pending_fold) |pf| {
+                try rd.joinSide(e);
+                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf, e.s);
+                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                }
+                pending_fold = null;
+            } else if (pending) |gp| {
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                 pending = null;
             }
@@ -1084,10 +1400,23 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, ek);
             const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n;
-            if (two2d(e)) |tw| try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
-            try Probe.check(probe, .engram_gather, l, rd.ekg);
-            if (e.world != 2) return notPorted(@src());
-            try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            if (two2d(e)) |tw| {
+                try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4);
+                try Probe.check(probe, .engram_gather, l, rd.ekg);
+                if (e.world != 2) return notPorted(@src());
+                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            } else if (can_fold) {
+                const p = try e.comm.gatherBegin(.at(.round_engram, l), ek, rd.ekg, R * ew.n, .f32, e.s);
+                if (!try e.comm.gatherEndAdd2Bf16(p, ek, rd.ekv, R * en, e.s)) {
+                    try e.comm.gatherEnd(p, e.s);
+                    try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+                }
+            } else {
+                try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
+                try Probe.check(probe, .engram_gather, l, rd.ekg);
+                if (e.world != 2) return notPorted(@src());
+                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+            }
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
             try rd.mark(e, .engram);
@@ -1106,7 +1435,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherHiddenPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
@@ -1119,16 +1448,34 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
-        try rd.mark(e, .gather_m);
-        if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
-        try Probe.check(probe, .moe_gather, l, rd.gm);
-        pending = rd.gm;
+        if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
+            if (try rd.gatherBeginHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l))) |p| {
+                pending_fold = p;
+                pending = null;
+            } else {
+                try rd.gatherHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+                pending = rd.gm;
+            }
+        } else {
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherHiddenPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+            try rd.mark(e, .gather_m);
+            if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
+            try Probe.check(probe, .moe_gather, l, rd.gm);
+            pending = rd.gm;
+        }
         std.mem.swap(u64, &pre, &pre_f);
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
+    if (pending_fold) |pf| {
+        if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
+            try e.comm.gatherEnd(pf, e.s);
+            try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+        }
+        pending_fold = null;
+    } else if (pending) |gp| {
+        try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+    }
     try rd.joinPrefetch(e);
-    if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
@@ -1139,11 +1486,51 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    // a probe or the 2D split reads (or writes) the full logits: they keep the full gather whatever the round's mode
+    const head_mode: HeadMode = if (probe != null or two2d(e) != null) .full else rd.head;
+    if (head_mode == .full or head_mode == .check or head_mode == .check_candidates) {
+        if (two2d(e)) |tw| {
+            try tw.quarters(e, hl, rd.hg, R, tw.hw, 4);
+            try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+            if (R > 1) {
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
+        } else if (R > 1 and can_fold) {
+            const p = try e.comm.gatherBegin(.at(.round_head, w.layers.len), hl, rd.hg, R * hn, .f32, e.s);
+            if (!try e.comm.gatherEndHeadRows(p, hl, rd.logits, R, hh * 4, e.s)) {
+                try e.comm.gatherEnd(p, e.s);
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
+        } else {
+            try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+            try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+            if (R > 1) {
+                for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            }
+        }
+    }
+    if (head_mode == .argmax or head_mode == .check) {
+        // TF_DS_HEAD_ARGMAX: this rank's own half (hl, its vocabulary columns) as a (value, id) pair a row, the ranks'
+        // pairs all-gathered (8 B a row), and the merge into the round's amax with argmaxRows' choice over
+        // [rank 0 half | rank 1 half]. The head GEMM and hl are the full path's; no logit is computed differently.
+        if (e.world != 2) return notPorted(@src());
+        const pair = e.sendOf(rd.hp, rd.hpair, R * 8);
+        try e.ops.argmaxHalf(e.s, hl, hn, hn, R, pair, e.comm.rank == 0);
+        try e.comm.allGather(.at(.round_head_amax, w.layers.len), pair, rd.hpair, R, .u64, e.s);
+        try e.ops.headMerge(e.s, rd.hpair, R, e.world, hh, rd.amax);
+    }
+    if (head_mode == .candidates or head_mode == .check_candidates) {
+        // TF_DS_HEAD_ARGMAX sampled rows: this rank's own half's top `want` (value, local id) candidates, all-gathered
+        // (a cand_stride-byte row; 528 B at want 64, instead of the half's 258 KiB of fp32 a row). Merging the two
+        // ranks' lists on the host with sampling.before yields exactly topCandidates' first `want` over the full row;
+        // the logits themselves and hl are the full path's, no value is computed differently.
+        if (e.world != 2 or rd.want == 0) return notPorted(@src());
+        const send = e.sendOf(rd.hc, rd.hcr, R * cand_stride);
+        try e.ops.headTopk(e.s, hl, hn, hn, R, e.comm.rank == 0, rd.want, send, cand_stride);
+        try e.comm.allGather(.at(.round_head_cand, w.layers.len), send, rd.hcr, R * cand_stride / 8, .u64, e.s);
+    }
     try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    if (head_mode == .full or head_mode == .check or head_mode == .check_candidates) try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
@@ -1264,4 +1651,217 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     // refused before it reads the round or the engine
     var rd: Round = undefined;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
+}
+
+test "logitsAddr skips the transpose buffer at R == 1" {
+    var rd: Round = undefined;
+    rd.hg = 0x1000;
+    rd.logits = 0x2000;
+    try std.testing.expectEqual(@as(u64, 0x1000), rd.logitsAddr(1));
+    try std.testing.expectEqual(@as(u64, 0x2000), rd.logitsAddr(2));
+    try std.testing.expectEqual(@as(u64, 0x2000), rd.logitsAddr(6));
+}
+
+test "TF_DS_HEAD_ARGMAX: the halves' argmax and their merge take argmaxRows' choice" {
+    const half = 41;
+    const world = 2;
+    const vocab = world * half;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const rows = 11;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261210);
+    for (&x) |*r| {
+        for (r) |*v| v.* = rng.random().floatNorm(f32) * 8;
+    }
+    x[1][5] = 7.0;
+    x[1][half + 9] = 7.0; // equal maxima across the halves: the lower id
+    x[2][half - 1] = -3.0;
+    x[2][half] = -3.0; // equal at the boundary
+    @memset(&x[3], -1.0);
+    x[3][3] = -0.0;
+    x[3][7] = 0.0; // -0.0 before +0.0: equal, the first
+    x[4][0] = nan;
+    x[4][half + 1] = 1e9; // a leading NaN: 0, whatever the rest
+    x[5][11] = nan;
+    x[5][half + 4] = nan; // NaNs never win
+    @memset(&x[6], -inf); // all -inf: 0
+    @memset(&x[7], nan); // all NaN: 0
+    x[8][12] = inf;
+    x[8][half + 2] = inf; // +inf twice: the lower id
+    @memset(&x[9], 3.5); // all equal: 0
+    @memset(x[10][half..], nan); // rank 1's half all NaN: nothing from it can win
+    var pairs: [world * rows]HeadPair = undefined; // [rank, rows]
+    for (0..rows) |r| {
+        pairs[r] = halfArgmax(x[r][0..half], true);
+        pairs[rows + r] = halfArgmax(x[r][half..], false);
+    }
+    var got: [rows]u32 = undefined;
+    mergeHalfArgmax(&pairs, rows, world, half, &got);
+    for (0..rows) |r| try std.testing.expectEqual(@as(u32, @intCast(sampling.argmax(&x[r]))), got[r]);
+}
+
+test "candidate merge: the per-half top lists' union is topCandidates' first want, and draws as sampleRow" {
+    const half = 97;
+    const world = 2;
+    const vocab = world * half;
+    const want = 64; // >= every top_k + margin the test draws with
+    const rows = 5;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261210);
+    for (&x) |*row| {
+        for (row) |*v| v.* = rng.random().floatNorm(f32) * 8;
+    }
+    x[1][3] = 7.0;
+    x[1][4] = 7.0; // ties inside a half
+    x[2][half - 1] = -3.0;
+    x[2][half] = -3.0; // equal at the boundary: the lower global id
+    x[3][half + 2] = 9.0; // the top on rank 1
+    @memset(&x[4], -1.0);
+    x[4][5] = -0.0;
+    x[4][6] = 0.0; // -0.0 == +0.0: the lower id
+    var recv: [world * rows * cand_stride]u8 = @splat(0);
+    for (0..rows) |r| {
+        for (0..world) |rank| {
+            var cv: [sampling.max_candidates]f32 = undefined;
+            var ci: [sampling.max_candidates]i64 = undefined;
+            const n = sampling.topCandidates(x[r][rank * half ..][0..half], want, &cv, &ci);
+            const base = (rank * rows + r) * cand_stride;
+            for (0..want) |j| {
+                const off = base + 8 + j * @sizeOf(HeadPair);
+                const v: f32 = if (j < n) cv[j] else -std.math.inf(f32);
+                const id: u32 = if (j < n) @intCast(ci[j]) else std.math.maxInt(u32);
+                std.mem.writeInt(u32, recv[off..][0..4], @bitCast(v), .little);
+                std.mem.writeInt(u32, recv[off + 4 ..][0..4], id, .little);
+            }
+        }
+        var values: [sampling.max_candidates]f32 = undefined;
+        var ids: [sampling.max_candidates]i64 = undefined;
+        const n = mergeCandidates(&recv, rows, r, world, half, want, &values, &ids);
+        var ev: [sampling.max_candidates]f32 = undefined;
+        var ei: [sampling.max_candidates]i64 = undefined;
+        const en = sampling.topCandidates(&x[r], want, &ev, &ei);
+        try std.testing.expectEqual(en, n);
+        for (0..n) |j| {
+            try std.testing.expectEqual(ei[j], ids[j]);
+            try std.testing.expectEqual(@as(u32, @bitCast(ev[j])), @as(u32, @bitCast(values[j])));
+        }
+        for ([_]usize{ 1, 5, 20, 56 }) |top_k| {
+            const s: sampling.Sampling = .{ .seed = 0xabc + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
+            const pos: u64 = 400 + 3 * r;
+            try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
+        }
+    }
+}
+
+test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
+    // refused before it reads the engine or the prefetch stream
+    var rd: Round = undefined;
+    rd.pf_pending = .{};
+    try std.testing.expectError(error.PrefetchPending, rd.joinPrefetch(undefined));
+}
+
+test "a gather site's prefetch forks between its gather's begin and end; a failed fork aborts the begun gather" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        const Ev = struct { k: u8, a: usize = 0, b: usize = 0 };
+        var log: [32]Ev = undefined;
+        var n: usize = 0;
+        var fail: bool = false;
+        var driver: gpu.Driver = undefined;
+        fn push(k: u8, a: usize, b: usize) void {
+            log[n] = .{ .k = k, .a = a, .b = b };
+            n += 1;
+        }
+        fn h(x: ?*anyopaque) usize {
+            return if (x) |q| @intFromPtr(q) else 0;
+        }
+        fn record(ev: gpu.abi.Event, st: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            push('R', h(ev), h(st));
+            return 0;
+        }
+        fn wait(st: gpu.abi.Stream, ev: gpu.abi.Event, _: c_uint) callconv(.c) gpu.abi.Result {
+            push('W', h(st), h(ev));
+            return 0;
+        }
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            push('L', h(st), h(f));
+            return 0;
+        }
+        fn before(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {
+            if (fail) return error.OutOfDeviceMemory; // a GPU failure lanes.zig does not count as the pair's
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, site: coll.Site, _: u64, _: u64, bytes: usize) coll.Error!void {
+            push('G', site.layer, bytes);
+        }
+        fn begin(_: *anyopaque, _: gpu.Stream, site: coll.Site, _: u64, _: u64, bytes: usize) coll.Error!void {
+            push('B', site.layer, bytes);
+        }
+        fn end(_: *anyopaque, _: gpu.Stream) coll.Error!void {
+            push('E', 0, 0);
+        }
+        fn abort(_: *anyopaque, r: coll.Reason) void {
+            push('A', @intFromEnum(r), 0);
+        }
+        fn close(_: *anyopaque) void {}
+        fn expect(want: []const Ev) !void {
+            defer n = 0;
+            try std.testing.expectEqual(want.len, n);
+            for (want, log[0..n]) |x, y| try std.testing.expectEqual(x, y);
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = F.before;
+    F.driver.api.hipEventRecord = F.record;
+    F.driver.api.hipStreamWaitEvent = F.wait;
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    const d = &F.driver;
+    var fk: u8 = 0;
+    const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close, .gather_begin = F.begin, .gather_end = F.end };
+    const c: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    var o: ops_mod.Ops = undefined;
+    o.l2_prefetch = .{ .d = d, .handle = @ptrFromInt(0x90) };
+    var e: Engine = undefined;
+    e.s = .{ .d = d, .handle = @ptrFromInt(0x10) }; // the main stream
+    e.comm = &c;
+    e.ops = &o;
+    e.ring = null;
+    e.two = null;
+    var rd: Round = undefined;
+    rd.pf = .{ .d = d, .handle = @ptrFromInt(0x20) }; // the prefetch stream, its fork (0x30) and join (0x40) events
+    rd.pf_fork = .{ .d = d, .handle = @ptrFromInt(0x30) };
+    rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
+    rd.pf_out = false;
+    rd.pf_pending = null;
+    rd.pf_mode = 0;
+    rd.pf_blocks = 40;
+    const ranges = [_][2]u64{ .{ 0x1000, 6 << 20 }, .{ 0x2000, 4 << 20 }, .{ 0, 0 }, .{ 0x3000, 1 << 20 } };
+
+    // a gather site: nothing launched yet, the ranges packed (the budget cuts the second); a second one refused
+    try rd.prefetch(&e, &ranges, 8 << 20, true);
+    try F.expect(&.{});
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @intCast(rd.pf_pending.?.n)));
+    try std.testing.expectEqual(@as(u64, 2 << 20), rd.pf_pending.?.bytes[1]);
+    try std.testing.expectError(error.PrefetchPending, rd.prefetch(&e, &ranges, 8 << 20, true));
+    // its gather: begin, the fork (main -> prefetch stream), the launch, the join recorded, end; then the join
+    try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
+    try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try rd.joinPrefetch(&e);
+    try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
+    try std.testing.expect(!rd.pf_out);
+    // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
+    try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
+    try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
+    try rd.joinPrefetch(&e);
+    F.n = 0;
+
+    // the fork's launch fails inside the begun gather: the collectives aborted (device_fault), no end, the pair's error
+    try rd.prefetch(&e, &ranges, 8 << 20, true);
+    F.fail = true;
+    defer F.fail = false;
+    try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
+    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
+    try std.testing.expect(rd.pf_pending == null);
 }

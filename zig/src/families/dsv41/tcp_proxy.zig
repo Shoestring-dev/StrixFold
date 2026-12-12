@@ -25,6 +25,7 @@ const coll = @import("coll.zig");
 const Fan = @import("fan.zig").Fan;
 const wire = @import("tcp_wire.zig");
 const tcp_coll = @import("tcp_coll.zig");
+const host_wait = @import("host_wait.zig");
 
 const c = std.c;
 pub const max_slots = 16;
@@ -61,6 +62,9 @@ comptime {
 pub const params = struct {
     pub const Stage = extern struct { s: u64, send: u64, tx: u64, own: u64, bytes: u64, slot_bytes: u64, nslot: u32, site: u32, deadline: u64 };
     pub const Collect = extern struct { s: u64, rx: u64, peer: u64, bytes: u64, slot_bytes: u64, nslot: u32, deadline: u64 };
+    pub const CollectAdd2Bf16 = extern struct { s: u64, rx: u64, own: u64, out: u64, count: u64, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
+    pub const CollectHcPost = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
+    pub const CollectHeadRows = extern struct { s: u64, rx: u64, own: u64, out: u64, row_bytes: u64, slot_bytes: u64, rows: u32, nslot: u32, deadline: u64, rank: u32 };
 };
 
 /// An idle proxy thread spins for `idle_spin_ns`, then sleeps `idle_sleep_ns` per check, past `idle_deep_ns` longer.
@@ -83,6 +87,12 @@ pub fn idleWait(idle_since: *u64) void {
 
 const StageK = gpu.Kernel("coll.stage", params.Stage);
 const CollectK = gpu.Kernel("coll.collect", params.Collect);
+const CollectAdd2Bf16K = gpu.Kernel("coll.collect_add2_bf16", params.CollectAdd2Bf16);
+const CollectHcPostK = gpu.Kernel("coll.collect_hc_post", params.CollectHcPost);
+const CollectHeadRowsK = gpu.Kernel("coll.collect_head_rows", params.CollectHeadRows);
+const StageF32Bf16K = gpu.Kernel("coll.stage_f32_bf16", params.Stage);
+const CollectBf16F32K = gpu.Kernel("coll.collect_bf16_f32", params.Collect);
+const CollectBf16HcPostK = gpu.Kernel("coll.collect_bf16_hc_post", params.CollectHcPost);
 
 /// The proxy's loop on a slab, GPU-free (the host test drives it with threads standing in for the kernels): wait for
 /// slot q's ready, exchange its transmit half with the peer into its receive half, publish done, next q. A gather of
@@ -104,6 +114,8 @@ pub const Core = struct {
     /// for the log lines: this rank, and an exchange longer than this is logged (0: never)
     rank: u32 = 0,
     warn_ns: u64 = 0,
+    /// TF_COLL_DECODE_WAIT (host_wait.zig): spin, the default, or mwaitx on the slot's ready word
+    wait: host_wait.Plan = host_wait.spin_plan,
 
     pub fn run(k: Core) u32 {
         var q: u64 = 1;
@@ -120,7 +132,7 @@ pub const Core = struct {
                     deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
                 }
-                idleWait(&idle_since);
+                if (k.wait.mwaitx) k.waitReady(slot, q, &idle_since) else idleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
@@ -141,13 +153,17 @@ pub const Core = struct {
                 return k.fail(wireCode(e));
             };
             if (second) |s| {
-                while (s.done.load(.acquire) != q) {
+                while (true) {
+                    const cur = @atomicLoad(u64, &s.done, .acquire);
+                    if (cur == q) break;
                     if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
                         deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for the second cable's half of gather");
                         return k.fail(2);
                     }
                     if (k.stop.load(.acquire) != 0) return 0;
-                    std.atomic.spinLoopHint();
+                    // mwaitx: the second thread's completion store wakes this monitor at once (decode waits are this
+                    // round's critical path, so only an explicit TF_COLL_DECODE_WAIT=mwaitx changes them)
+                    if (k.wait.mwaitx) _ = host_wait.waitWord64(&s.done, cur, k.wait.budget_ns) else std.atomic.spinLoopHint();
                 }
             }
             if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) logExchange(k.w, k.rank, 1, q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
@@ -156,6 +172,20 @@ pub const Core = struct {
             q += 1;
         }
         return 0;
+    }
+
+    /// Waits for slot q's ready word — the stage kernel's store into the mapped coherent slab — with MONITORX/MWAITX:
+    /// the store wakes it at once, so a decode round's gather starts without this thread spinning a core. The 20 ms
+    /// window after a gather stays as it was (no deep sleep in a round's idle gaps); past it the thread idles as before
+    /// (idleWait's sleeps), so a server with no request in flight still sleeps deeply.
+    fn waitReady(k: Core, slot: usize, q: u64, idle_since: *u64) void {
+        const now = wire.monotonicNs();
+        if (idle_since.* == 0) idle_since.* = now;
+        if (now -% idle_since.* > idle_spin_ns) return idleWait(idle_since);
+        const ready = &k.shared.slot[slot].ready;
+        const v = @atomicLoad(u64, ready, .acquire);
+        if (v == q) return;
+        _ = host_wait.waitWord64(ready, v, k.wait.budget_ns);
     }
 
     fn fail(k: Core, code: u32) u32 {
@@ -226,35 +256,37 @@ pub const Second = struct {
     shared: *Shared,
     stop: *std.atomic.Value(u32),
     /// the gather handed over (0: none yet); off, len and site are written before its release store
-    todo: std.atomic.Value(u64) = .init(0),
+    todo: u64 = 0,
     off: usize = 0,
     len: usize = 0,
     site: u32 = 0,
     /// the last gather whose second half has crossed both ways
-    done: std.atomic.Value(u64) = .init(0),
+    done: u64 = 0,
     /// for the log lines (Core's)
     rank: u32 = 0,
     warn_ns: u64 = 0,
     nslot: u32 = 1,
+    /// TF_COLL_DECODE_WAIT (host_wait.zig): spin, the default, or mwaitx on the hand-off word
+    wait: host_wait.Plan = host_wait.spin_plan,
 
     fn hand(s: *Second, q: u64, site: u32, off: usize, len: usize) void {
         s.off = off;
         s.len = len;
         s.site = site;
-        s.todo.store(q, .release);
+        @atomicStore(u64, &s.todo, q, .release);
     }
 
     pub fn run(s: *Second) u32 {
         var last: u64 = 0;
         var idle_since: u64 = 0;
         while (s.stop.load(.acquire) == 0) {
-            const q = s.todo.load(.acquire);
+            const q = @atomicLoad(u64, &s.todo, .acquire);
             if (q == last) {
                 if (@atomicLoad(u32, &s.shared.abort, .acquire) != 0) {
                     deviceGaveUp(s.shared, s.rank, last + 1, s.nslot, "(second cable) idle before gather");
                     return s.fail(2);
                 }
-                idleWait(&idle_since);
+                if (s.wait.mwaitx) s.waitTodo(q, &idle_since) else idleWait(&idle_since);
                 continue;
             }
             idle_since = 0;
@@ -265,10 +297,20 @@ pub const Second = struct {
                 return s.fail(wireCode(e));
             };
             if (s.warn_ns > 0 and wire.monotonicNs() -| t0 > s.warn_ns) logExchange(s.w, s.rank, 2, q, s.site, s.len, t0, "done");
-            s.done.store(q, .release);
+            @atomicStore(u64, &s.done, q, .release);
             last = q;
         }
         return 0;
+    }
+
+    /// Waits for the first thread's hand-off (a store to `todo`) with MONITORX/MWAITX; past the 20 ms idle window it
+    /// falls back to idleWait's sleeps as the spin version did.
+    fn waitTodo(s: *Second, seen: u64, idle_since: *u64) void {
+        const now = wire.monotonicNs();
+        if (idle_since.* == 0) idle_since.* = now;
+        if (now -% idle_since.* > idle_spin_ns) return idleWait(idle_since);
+        if (@atomicLoad(u64, &s.todo, .acquire) != seen) return;
+        _ = host_wait.waitWord64(&s.todo, seen, s.wait.budget_ns);
     }
 
     fn fail(s: *Second, code: u32) u32 {
@@ -293,6 +335,12 @@ pub const TcpProxy = struct {
     deadline_ticks: u64,
     stage: StageK,
     collect: CollectK,
+    collect_add2_bf16: ?CollectAdd2Bf16K = null,
+    collect_hc_post: ?CollectHcPostK = null,
+    collect_head_rows: ?CollectHeadRowsK = null,
+    stage_f32_bf16: ?StageF32Bf16K = null,
+    collect_bf16_f32: ?CollectBf16F32K = null,
+    collect_bf16_hc_post: ?CollectBf16HcPostK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
     /// split gathers (TF_COLL_PROXY_STRIPE_KIB > 0 with a second cable): the second cable's wire and thread
@@ -302,6 +350,8 @@ pub const TcpProxy = struct {
     proxy_cpu2: i32 = -1,
     thread2: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
+    /// TF_COLL_DECODE_WAIT (host_wait.zig): what the two proxy threads' waits do (spin by default)
+    decode: host_wait.Plan = host_wait.spin_plan,
     /// the proxy's failure (wire.Error as State + 1), 0 while healthy
     failed: std.atomic.Value(u32) = .init(0),
     /// gathers the proxy has completed (diagnostics)
@@ -309,8 +359,20 @@ pub const TcpProxy = struct {
     /// the gather begun by gatherBegin: staged into a slot (collected at the end), or tcp_host's when it is larger
     begun: ?Begun = null,
 
-    const Begun = struct { host: bool, recv: u64, bytes: usize };
-    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
+    const Begun = struct { host: bool, bf16: bool = false, recv: u64, bytes: usize };
+    const vtable: coll.Coll.VTable = .{
+        .all_gather = allGather,
+        .abort = abort,
+        .close = close,
+        .gather_begin = gatherBegin,
+        .gather_end = gatherEnd,
+        .gather_end_add2_bf16 = gatherEndAdd2Bf16,
+        .gather_end_hc_post = gatherEndHcPost,
+        .gather_end_head_rows = gatherEndHeadRows,
+        .gather_begin_bf16 = gatherBeginBf16,
+        .check = check,
+        .counts = counts,
+    };
 
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
@@ -364,6 +426,7 @@ pub const TcpProxy = struct {
     }
 
     fn proxyLoop(t: *TcpProxy) void {
+        host_wait.nameThread("tf-proxy");
         pin(t.proxy_cpu);
         const core: Core = .{
             .shared = t.shared,
@@ -378,12 +441,14 @@ pub const TcpProxy = struct {
             .stripe_min = t.stripe_min,
             .rank = t.rank,
             .warn_ns = t.host.gpu_warn_ns,
+            .wait = t.decode,
         };
         const code = core.run();
         if (code != 0) t.poison(code);
     }
 
     fn secondLoop(t: *TcpProxy) void {
+        host_wait.nameThread("tf-proxy2");
         pin(t.proxy_cpu2);
         const code = t.second.run();
         if (code != 0) t.poison(code);
@@ -443,10 +508,94 @@ pub const TcpProxy = struct {
         if (b.bytes == 0) return;
         const peer: u64 = 1 - t.rank;
         const cfg: gpu.Config = .{ .grid = .{ .x = blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        if (b.bf16) {
+            const count = b.bytes / 2;
+            t.collect_bf16_f32.?.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .peer = b.recv + peer * count * 4, .bytes = count, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks }) catch {
+                t.poison(5);
+                return error.CollectiveFailed;
+            };
+            return;
+        }
         t.collect.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .peer = b.recv + peer * b.bytes, .bytes = b.bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .deadline = t.deadline_ticks }) catch {
             t.poison(5);
             return error.CollectiveFailed;
         };
+    }
+
+    fn gatherBeginBf16(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, count: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const st = t.stage_f32_bf16 orelse return false;
+        if (t.collect_bf16_f32 == null) return false;
+        if (t.status()) |e| return e;
+        if (t.begun != null) return t.misuse("a gather begun while another is pending");
+        const wire_bytes = count * 2;
+        if (wire_bytes > t.slot_bytes) return false;
+        t.begun = .{ .host = false, .bf16 = true, .recv = recv, .bytes = wire_bytes };
+        if (count == 0) return true;
+        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(wire_bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        st.launch(stream, cfg, .{ .s = t.dev, .send = send, .tx = t.dev + t.tx_off, .own = recv + @as(u64, t.rank) * count * 4, .bytes = count, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .site = site_word, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
+    fn gatherEndAdd2Bf16(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_add2_bf16 orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bf16 or b.bytes == 0 or b.bytes != count * 4) return false;
+        t.begun = null;
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .count = count, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
+    fn gatherEndHcPost(ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        const want_bytes = if (b.bf16) rows * d * 2 else rows * d * 4;
+        if (b.host or b.bytes == 0 or b.bytes != want_bytes or (d & 3) != 0 or (own & 15) != 0 or ((h_in | h_out) & 7) != 0) return false;
+        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        const p: params.CollectHcPost = .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks };
+        if (b.bf16) {
+            const k = t.collect_bf16_hc_post orelse return false;
+            t.begun = null;
+            if (t.status()) |e| return e;
+            k.launch(stream, cfg, p) catch {
+                t.poison(5);
+                return error.CollectiveFailed;
+            };
+            return true;
+        }
+        const k = t.collect_hc_post orelse return false;
+        t.begun = null;
+        if (t.status()) |e| return e;
+        k.launch(stream, cfg, p) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
+    fn gatherEndHeadRows(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_head_rows orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bf16 or b.bytes == 0 or b.bytes != rows * row_bytes or (row_bytes & 15) != 0 or ((own | out) & 15) != 0) return false;
+        t.begun = null;
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = blocks(b.bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .out = out, .row_bytes = row_bytes, .slot_bytes = t.slot_bytes, .rows = @intCast(rows), .nslot = t.nslot, .deadline = t.deadline_ticks, .rank = t.rank }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
@@ -484,7 +633,6 @@ pub fn envU(name: [:0]const u8, default: u64) !u64 {
 }
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
-    _ = io;
     const d = ctx.d;
     const nslot: u32 = @intCast(try envU("TF_COLL_SLOTS", 8));
     if (nslot < 2 or nslot > max_slots) return error.BadSetting;
@@ -496,19 +644,28 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     var extra_buf: [128]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, "kind=proxy slots={d} slot_kib={d} proxy_stripe_kib={d}", .{ nslot, slot_kib, stripe_kib });
     const se = try tcp_coll.handshake(fan, id, extra);
+    const decode = host_wait.resolve(se.settings.decode);
     // the proxy's own links past tcp_host's data ports: thunderbolt0 (the control link's address), and with a stripe
     // size the session's second cable, its own wire for the second thread
-    var w = try wire.Wire.open(@intCast(id.rank), se.addrs[0..1], se.settings.data_port + 8, se.epoch, se.settings.opt);
+    var opt = se.settings.opt;
+    opt.decode = decode;
+    var w = try wire.Wire.open(@intCast(id.rank), se.addrs[0..1], se.settings.data_port + 8, se.epoch, opt);
     errdefer w.close(std.time.ns_per_s);
     var w2: ?wire.Wire = if (stripe_kib > 0 and se.links > 1)
-        try wire.Wire.open(@intCast(id.rank), se.addrs[1..2], se.settings.data_port + 9, se.epoch, se.settings.opt)
+        try wire.Wire.open(@intCast(id.rank), se.addrs[1..2], se.settings.data_port + 9, se.epoch, opt)
     else
         null;
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
-    const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
+    const host = try tcp_coll.openHost(gpa, io, ctx, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
+    const collect_add2_bf16: ?CollectAdd2Bf16K = if (kit.find("coll.collect_add2_bf16", &.{}) != null) try CollectAdd2Bf16K.bind(kit, &.{}) else null;
+    const collect_hc_post: ?CollectHcPostK = if (kit.find("coll.collect_hc_post", &.{}) != null) try CollectHcPostK.bind(kit, &.{}) else null;
+    const collect_head_rows: ?CollectHeadRowsK = if (kit.find("coll.collect_head_rows", &.{}) != null) try CollectHeadRowsK.bind(kit, &.{}) else null;
+    const stage_f32_bf16: ?StageF32Bf16K = if (kit.find("coll.stage_f32_bf16", &.{}) != null) try StageF32Bf16K.bind(kit, &.{}) else null;
+    const collect_bf16_f32: ?CollectBf16F32K = if (kit.find("coll.collect_bf16_f32", &.{}) != null) try CollectBf16F32K.bind(kit, &.{}) else null;
+    const collect_bf16_hc_post: ?CollectBf16HcPostK = if (kit.find("coll.collect_bf16_hc_post", &.{}) != null) try CollectBf16HcPostK.bind(kit, &.{}) else null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
     const rx_off: u64 = tx_off + nslot * slot_bytes;
@@ -533,13 +690,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .deadline_ticks = deadlineTicks(caps.wall_clock_hz, se.settings.gpu_wait_ns),
         .stage = stage,
         .collect = collect,
+        .collect_add2_bf16 = collect_add2_bf16,
+        .collect_hc_post = collect_hc_post,
+        .collect_head_rows = collect_head_rows,
+        .stage_f32_bf16 = stage_f32_bf16,
+        .collect_bf16_f32 = collect_bf16_f32,
+        .collect_bf16_hc_post = collect_bf16_hc_post,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
         .stripe_min = if (w2 != null) stripe_kib << 10 else std.math.maxInt(u64),
         .proxy_cpu2 = proxy_cpu2,
+        .decode = decode,
     };
     if (t.w2) |*x| {
-        t.second = .{ .w = x, .tx = t.slab.bytes[tx_off..][0 .. nslot * slot_bytes], .rx = t.slab.bytes[rx_off..][0 .. nslot * slot_bytes], .shared = t.shared, .stop = &t.stop, .rank = id.rank, .warn_ns = se.settings.gpu_warn_ns, .nslot = nslot };
+        t.second = .{ .w = x, .tx = t.slab.bytes[tx_off..][0 .. nslot * slot_bytes], .rx = t.slab.bytes[rx_off..][0 .. nslot * slot_bytes], .shared = t.shared, .stop = &t.stop, .rank = id.rank, .warn_ns = se.settings.gpu_warn_ns, .nslot = nslot, .wait = decode };
         t.thread2 = try std.Thread.spawn(.{}, TcpProxy.secondLoop, .{t});
     }
     errdefer if (t.thread2) |th| {
@@ -548,9 +712,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     };
     t.thread = try std.Thread.spawn(.{}, TcpProxy.proxyLoop, .{t});
     if (t.w2 != null) {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host; decode-phase waits {s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib, @tagName(t.decode.mode) });
     } else {
-        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu });
+        std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host; decode-phase waits {s}", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, @tagName(t.decode.mode) });
     }
     return t.coll_();
 }
