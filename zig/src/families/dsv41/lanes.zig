@@ -1011,7 +1011,7 @@ pub const Lanes = struct {
         errdefer _ = self.streams.remove(a);
         try self.streams.put(gpa, b, .{ .slot = slot_b, .base = base_b, .end = base_b + size });
         errdefer _ = self.streams.remove(b);
-        for ([_]struct { s: *lanes.Stream, slot: usize }.{ .{ .s = a, .slot = slot_a }, .{ .s = b, .slot = slot_b } }) |x| {
+        for ([_]struct { s: *lanes.Stream, slot: usize }{ .{ .s = a, .slot = slot_a }, .{ .s = b, .slot = slot_b } }) |x| {
             const seq = &self.seqs[x.slot];
             try seq.resize(gpa, n);
             for (seq.items, x.s.prompt()) |*q, id| q.* = @intCast(id);
