@@ -654,7 +654,7 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     const p0: IsoPtrs = .{ .h = m.ch.h, .alt = m.ch.h_alt, .pre = m.ch.pre, .pre_f = m.ch.pre_f };
     m.aux.hc_mix = null;
     dsv41.prompt.skip_engram = std.c.getenv("TF_DS_MERGE_NO_ENGRAM") != null;
-    if (std.c.getenv("TF_DS_BENCH_PDL")) |v| m.eng.t.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+    if (std.c.getenv("TF_DS_MERGE_NOPDL") != null) dsv41.prompt.grouped_pdl = false;
 
     const count: usize = @as(usize, e.world) * e.w.head.n;
     const la_m = try a.alloc(f32, count);
