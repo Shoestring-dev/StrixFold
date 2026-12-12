@@ -2574,6 +2574,9 @@ pub fn stageX(e: *const Engine, ch: *const Chunk, li: usize) !void {
     try e.s.synchronize();
 }
 
+pub const StageRaw = struct { layer: usize, row: usize, out: []f32 };
+pub var stage_moe_raw: ?*StageRaw = null;
+
 pub const StageRoute = struct { layer: usize, row: usize, pick: []i32, wts: []f32 };
 pub var stage_route: ?*StageRoute = null;
 pub fn stageRoute(e: *const Engine, ch: *const Chunk, li: usize) !void {

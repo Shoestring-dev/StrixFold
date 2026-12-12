@@ -1297,6 +1297,11 @@ pub const Model = struct {
                     v.pm = if (m.ch.pm != 0) m.ch.pm + rm * c.hidden * 4 else 0;
                     v.gm = m.ch.hc_g;
                     try prompt.moe(e, &v, li);
+                    if (prompt.stage_moe_raw) |sr| if (li == sr.layer and sr.row >= rm and sr.row < rm + sg.n) {
+                        try m.stream.synchronize();
+                        try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(sr.out[0..c.hidden]), v.moeOut(e) + (sr.row - rm) * c.hidden * 4);
+                        try m.stream.synchronize();
+                    };
                     try prompt.gather(e, &v, v.moeOut(e), m.ch.hc_g, .at(.prompt_moe, li));
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.gm + (q * m.ch.n + rm) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
@@ -1430,6 +1435,11 @@ pub const Model = struct {
             try prompt.stageState(e, ch, li);
             if (pt) |t| try t.mark(m.stream, .mix_ffn);
             try prompt.moe(e, ch, li);
+            if (prompt.stage_moe_raw) |sr| if (li == sr.layer and sr.row < ch.n) {
+                try e.s.synchronize();
+                try gpu.copyD2H(e.d, std.mem.sliceAsBytes(sr.out[0..e.c.hidden]), ch.moeOut(e) + sr.row * e.c.hidden * 4);
+                try e.s.synchronize();
+            };
             try prompt.stageFfnMoe(e, ch, li);
             try prompt.stageRoute(e, ch, li);
             if (prompt.bench_sync >= 3) try m.stream.synchronize();
