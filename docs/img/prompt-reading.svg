@@ -21,7 +21,7 @@
 <text x="28.0" y="292" font-size="15" font-weight="600" fill="#1b2130" text-anchor="start">2 × DGX Spark</text>
 <text x="28.0" y="309" font-size="12" font-weight="400" fill="#5d6576" text-anchor="start">reference, 11,592 tokens</text>
 <rect x="210" y="280" width="350.0" height="26" rx="4" fill="none" stroke="#9aa3b4" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="570.0" y="298" font-size="15" font-weight="500" fill="#1b2130" text-anchor="start">2,180 (main 71%, fork 77%)</text>
+<text x="570.0" y="298" font-size="15" font-weight="500" fill="#1b2130" text-anchor="start">2,180 (main 71%, fork 79%)</text>
 <text x="28.0" y="354" font-size="12" font-weight="400" fill="#5d6576" text-anchor="start">StrixFold main: 11,594-token prompt, Oct 2026. This fork: same-size prompt, TTFT 5.3 s (Dec 2026).</text>
 <text x="28.0" y="372" font-size="12" font-weight="400" fill="#5d6576" text-anchor="start">This fork at 8K: 1,721 tok/s; at 32K: 1,815 tok/s. Spark from its published TP2 run.</text>
 </svg>
