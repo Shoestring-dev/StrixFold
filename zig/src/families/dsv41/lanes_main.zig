@@ -671,9 +671,9 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(la_m), m.ch.head_b);
 
     const nb = dsv41.tri_basic.hc_blocks * 32;
-    const xb_m = try a.alloc(u16, c.hidden);
+    const xb_m = try a.alloc(u16, n * c.hidden);
     defer a.free(xb_m);
-    const xb_r = try a.alloc(u16, c.hidden);
+    const xb_r = try a.alloc(u16, n * c.hidden);
     defer a.free(xb_r);
     const qb_m = try a.alloc(f32, hc);
     defer a.free(qb_m);
@@ -700,8 +700,8 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     const gb_r = try a.alloc(f32, @as(usize, e.world) * c.hidden);
     defer a.free(gb_r);
 
-    var sx_bm = dsv41.prompt.StageX{ .layer = 0, .row = 2 * n - 1, .out = xb_m };
-    var sx_br = dsv41.prompt.StageX{ .layer = 0, .row = n - 1, .out = xb_r };
+    var sx_bm = dsv41.prompt.StageX{ .layer = 0, .row = n, .rows = n, .out = xb_m };
+    var sx_br = dsv41.prompt.StageX{ .layer = 0, .row = 0, .rows = n, .out = xb_r };
     var ss_bm = dsv41.prompt.StageState{ .layer = 0, .row = 2 * n - 1, .pre = qb_m, .prea = qb_m, .post = sb_m, .comb = ob_m, .part = pb_m, .pre19 = &.{}, .post19 = &.{} };
     var ss_br = dsv41.prompt.StageState{ .layer = 0, .row = n - 1, .pre = qb_r, .prea = qb_r, .post = sb_r, .comb = ob_r, .part = pb_r, .pre19 = &.{}, .post19 = &.{} };
     var sa_bm = dsv41.prompt.StageAttn{ .layer = 0, .row = 2 * n - 1, .out = ab_m };

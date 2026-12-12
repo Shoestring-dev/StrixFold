@@ -2531,18 +2531,18 @@ pub fn stagePre(e: *const Engine, ch: *const Chunk, li: usize) !void {
     try e.s.synchronize();
 }
 
-pub const StageX = struct { layer: usize, row: usize, out: []u16 };
+pub const StageX = struct { layer: usize, row: usize, out: []u16, rows: usize = 1 };
 pub var stage_x: ?*StageX = null;
 pub fn stageX(e: *const Engine, ch: *const Chunk, li: usize) !void {
     const s = stage_x orelse return;
     if (li != s.layer) return;
     const d = e.c.hidden;
-    if (s.out.len < d) {
+    if (s.out.len < d * s.rows) {
         std.debug.print("TraceFull {s}\n", .{@src().fn_name});
         return error.TraceFull;
     }
     try e.s.synchronize();
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.out[0..d]), ch.x + s.row * d * 2);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.out[0 .. d * s.rows]), ch.x + s.row * d * 2);
     try e.s.synchronize();
 }
 
