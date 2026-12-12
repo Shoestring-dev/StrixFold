@@ -65,7 +65,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         derived = tmp / "derived.json"
-        run([sys.executable, HERE / "variants.py", "--inventory", a.inventory, "--config", a.config,
+        run([a.triton_python, HERE / "variants.py", "--inventory", a.inventory, "--config", a.config,
              "--decode-rows", str(a.rows), "--out", derived])
         add = tmp / "add"
         run([a.triton_python, HERE / "aot_build.py", FIXTURES / "launches.json", add,
