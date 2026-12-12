@@ -2666,18 +2666,18 @@ pub fn stageHpost(e: *const Engine, ch: *const Chunk, li: usize) !void {
     try e.s.synchronize();
 }
 
-pub const StageFfn = struct { layer: usize, row: usize, x: []u16, moe: []f32 };
+pub const StageFfn = struct { layer: usize, row: usize, x: []u16, moe: []f32, rows: usize = 1 };
 pub var stage_ffn: ?*StageFfn = null;
 pub fn stageFfnX(e: *const Engine, ch: *const Chunk, li: usize) !void {
     const s = stage_ffn orelse return;
     if (s.layer != li) return;
     const d = e.c.hidden;
-    if (s.x.len < d) {
+    if (s.x.len < d * s.rows) {
         std.debug.print("TraceFull {s}\n", .{@src().fn_name});
         return error.TraceFull;
     }
     try e.s.synchronize();
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.x[0..d]), ch.x + s.row * d * 2);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(s.x[0 .. d * s.rows]), ch.x + s.row * d * 2);
     try e.s.synchronize();
 }
 pub fn stageFfnMoe(e: *const Engine, ch: *const Chunk, li: usize) !void {

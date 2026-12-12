@@ -1297,6 +1297,7 @@ pub const Model = struct {
                     v.logits = m.ch.logits + rm * c.experts * 4;
                     v.pm = if (m.ch.pm != 0) m.ch.pm + rm * c.hidden * 4 else 0;
                     v.gm = m.ch.hc_g;
+                    if (std.c.getenv("TF_DS_MERGE_ZERO_GL") != null) try prompt.fill(e, v.gl, 0, 16 * (c.hidden / 256) * c.experts * 4);
                     try prompt.moe(e, &v, li);
                     if (prompt.stage_moe_raw) |sr| if (li == sr.layer and sr.row >= rm and sr.row < rm + sg.n) {
                         try m.stream.synchronize();
