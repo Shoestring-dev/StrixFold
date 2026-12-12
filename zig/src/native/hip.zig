@@ -249,6 +249,12 @@ const Host = struct {
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
                 }
             }.f else null,
+            .prefill_pair = if (v.prefill_pair != null) struct {
+                fn f(p: *anyopaque, a: *lanes.Stream, b: *lanes.Stream, budget_ns: u64) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, a, b, budget_ns);
+                }
+            }.f else null,
             .first = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
                     const x = bind(p);
