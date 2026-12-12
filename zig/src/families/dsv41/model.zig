@@ -1299,6 +1299,7 @@ pub const Model = struct {
                     try prompt.moe(e, &v, li);
                     try prompt.gather(e, &v, v.moeOut(e), m.ch.hc_g, .at(.prompt_moe, li));
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.gm + (q * m.ch.n + rm) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
+                    if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
                     rm += sg.n;
                 }
             } else {
