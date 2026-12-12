@@ -1203,6 +1203,7 @@ pub const Model = struct {
             // ring path (its own cache view and ring), then a compact gather copied into the merged ga. A longer
             // segment keeps the whole-chunk compact-window path.
             const ring_segs = blk: {
+                if (std.c.getenv("TF_DS_MERGE_COMPACT") != null) break :blk false;
                 if (!prompt.batchChunk(&m.ch) or prompt.basedChunk(&m.ch)) break :blk false;
                 var rr: usize = 0;
                 while (rr < n) {
