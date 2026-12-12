@@ -1027,6 +1027,7 @@ pub const Lanes = struct {
             try self.wire.ids(gpa, self.seqs[slot_b].items);
             try self.flush();
         }
+        std.log.info("lanes: rank 0 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, slot_a, slot_b, base_a, base_b });
         try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
         m.fill_seq = &.{};
         const la = try m.promptLogitsHostAt(m.ch.head_b);
@@ -2704,6 +2705,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 if (seqs[sa].items.len != n or seqs[sb].items.len != n) return error.BadFrame;
                 passes.paused = false;
                 slot = sa;
+                std.log.info("lanes: rank 1 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, sa, sb, ba, bb });
                 m.fillMerged(seqs[sa].items, seqs[sb].items, sa, ba, sb, bb) catch |err| try refused(m, err);
             },
             .fill_chunk => {
