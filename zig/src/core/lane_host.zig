@@ -456,6 +456,77 @@ pub const LaneHost = struct {
         return false;
     }
 
+    /// The merged fast path's gate: TF_DS_PROMPT_BATCH on, the backend has a pair prefill, and both prompts are fresh
+    /// text of the same length within TF_DS_PROMPT_BATCH_MAX (8).
+    const pair_max = 8;
+    fn pairCap() usize {
+        const v = std.c.getenv("TF_DS_PROMPT_BATCH_MAX") orelse return pair_max;
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch pair_max;
+    }
+    fn pairOn() bool {
+        const v = std.c.getenv("TF_DS_PROMPT_BATCH") orelse return false;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
+    fn pairable(h: *LaneHost, job: *const Job, cap: usize) bool {
+        const r = job.request;
+        return r.images.len == 0 and r.prompt.len >= 1 and r.prompt.len <= cap;
+    }
+    /// The first two queued cut-ins that may share a pass (their indices), the lock held.
+    fn pairAt(h: *LaneHost, at: usize, cap: usize) ?[2]usize {
+        const a = h.queued.items[at];
+        if (!pairable(h, a, cap)) return null;
+        for (h.queued.items[at + 1 ..], at + 1..) |b, i| {
+            if (b.waits_pass == h.passes) continue;
+            if (b.request.prompt.len != a.request.prompt.len) continue;
+            if (!pairable(h, b, cap)) continue;
+            return .{ at, i };
+        }
+        return null;
+    }
+    /// Two short cut-ins in one merged pass: both streams started, one fillPair, both first tokens delivered.
+    fn admitPair(h: *LaneHost, a: *Job, b: *Job) bool {
+        const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
+        for ([_]*Job{ a, b }) |job| {
+            const r = job.request;
+            job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus }) catch return h.drop(job, "the drafter could not start");
+            job.stream = lanes.Stream.init(h.gpa, .{
+                .id = "request",
+                .prompt = r.prompt,
+                .max_new = r.max_tokens,
+                .eos = r.eos,
+                .sampling = r.sampling,
+                .drafts = r.drafts,
+                .proposer = job.proposer.proposer(),
+                .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+                .cancel_check = .{ .ptr = job, .check = cancelled },
+                .think_budget = r.think_budget,
+                .think_close = r.think_close,
+                .think_end = if (r.think_end) |t| t else -1,
+                .loop_guard = r.loop_guard,
+                .chunks = r.chunks,
+                .reuse = .{},
+                .images = r.images,
+                .cache_key = job.key orelse &.{},
+                .cache_spans = job.spans,
+                .structure = r.structure,
+            }) catch {
+                job.proposer.deinit();
+                return h.drop(job, "out of memory");
+            };
+            job.started = true;
+            job.began = began;
+        }
+        const done = h.core.fillPair(&a.stream, &b.stream, std.math.maxInt(u64)) catch |e| {
+            _ = h.failedPass(a, e);
+            _ = h.failedPass(b, e);
+            return true;
+        };
+        if (!done) return true;
+        _ = h.entered(a, false);
+        _ = h.entered(b, false);
+        return true;
+    }
+
     /// Between two slices of the paused pass, the first queued prompt with at most fill_cut_in tokens to read, whole.
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
@@ -472,6 +543,28 @@ pub const LaneHost = struct {
                 if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
+            const cap = pairCap();
+            if (pairOn() and h.core.backend.vtable.prefill_pair != null and at + 1 < h.queued.items.len and h.admitted.items.len + 1 < h.info_.lanes) {
+                if (pairAt(h, at, cap)) |ij| {
+                    const j1 = h.queued.items[ij[0]];
+                    const j2 = h.queued.items[ij[1]];
+                    _ = h.queued.orderedRemove(ij[1]);
+                    _ = h.queued.orderedRemove(ij[0]);
+                    h.admitted.append(h.gpa, j1) catch {
+                        h.unlock();
+                        return h.finish(j1, .failed, "out of memory");
+                    };
+                    h.admitted.append(h.gpa, j2) catch {
+                        h.unlock();
+                        return h.finish(j2, .failed, "out of memory");
+                    };
+                    h.unlock();
+                    _ = h.admitPair(j1, j2);
+                    admitted += 2;
+                    if (admitted >= max) return;
+                    continue;
+                }
+            }
             const job = h.queued.items[at];
             h.unlock();
             h.filling.?.reported(); // the paused pass restored at its start: this lookup or its keeps may evict that entry
