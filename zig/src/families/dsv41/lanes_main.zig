@@ -670,9 +670,40 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     try isoAllFill(m, ids_a, ids_b, n, base_b, 0, &m_a.tr, p0);
     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(la_m), m.ch.head_b);
 
+    const nb = dsv41.tri_basic.hc_blocks * 32;
+    const xb_m = try a.alloc(u16, c.hidden);
+    defer a.free(xb_m);
+    const xb_r = try a.alloc(u16, c.hidden);
+    defer a.free(xb_r);
+    const qb_m = try a.alloc(f32, hc);
+    defer a.free(qb_m);
+    const qb_r = try a.alloc(f32, hc);
+    defer a.free(qb_r);
+    const sb_m = try a.alloc(f32, hc);
+    defer a.free(sb_m);
+    const sb_r = try a.alloc(f32, hc);
+    defer a.free(sb_r);
+    const ob_m = try a.alloc(f32, hc * hc);
+    defer a.free(ob_m);
+    const ob_r = try a.alloc(f32, hc * hc);
+    defer a.free(ob_r);
+    const pb_m = try a.alloc(f32, nb);
+    defer a.free(pb_m);
+    const pb_r = try a.alloc(f32, nb);
+    defer a.free(pb_r);
+
+    var sx_bm = dsv41.prompt.StageX{ .layer = 0, .row = 2 * n - 1, .out = xb_m };
+    var sx_br = dsv41.prompt.StageX{ .layer = 0, .row = n - 1, .out = xb_r };
+    var ss_bm = dsv41.prompt.StageState{ .layer = 0, .row = 2 * n - 1, .pre = qb_m, .prea = qb_m, .post = sb_m, .comb = ob_m, .part = pb_m, .pre19 = &.{}, .post19 = &.{} };
+    var ss_br = dsv41.prompt.StageState{ .layer = 0, .row = n - 1, .pre = qb_r, .prea = qb_r, .post = sb_r, .comb = ob_r, .part = pb_r, .pre19 = &.{}, .post19 = &.{} };
+
     var m_b = try IsoRun.init(a, steps, hcd, hc, 2 * n - 1);
     defer m_b.deinit(a);
+    dsv41.prompt.stage_x = &sx_bm;
+    dsv41.prompt.stage_state = &ss_bm;
     try isoAllFill(m, ids_a, ids_b, n, base_b, 0, &m_b.tr, p0);
+    dsv41.prompt.stage_x = null;
+    dsv41.prompt.stage_state = null;
     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(lb_m), m.ch.head_g);
 
     var r_a = try IsoRun.init(a, steps, hcd, hc, n - 1);
@@ -682,7 +713,11 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
 
     var r_b = try IsoRun.init(a, steps, hcd, hc, n - 1);
     defer r_b.deinit(a);
+    dsv41.prompt.stage_x = &sx_br;
+    dsv41.prompt.stage_state = &ss_br;
     try isoAllFill(m, ids_a, ids_b, n, base_b, 2, &r_b.tr, p0);
+    dsv41.prompt.stage_x = null;
+    dsv41.prompt.stage_state = null;
     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(lb_r), m.ch.head_g);
 
     dsv41.prompt.force_batch = null;
@@ -694,6 +729,18 @@ fn mergeIsoAll(m: *dsv41.model.Model, len: usize, w: anytype, a: std.mem.Allocat
     for (lb_m, lb_r) |x, y| hb = @max(hb, @abs(x - y));
     const ea = std.mem.eql(u8, std.mem.sliceAsBytes(la_m), std.mem.sliceAsBytes(la_r));
     const eb = std.mem.eql(u8, std.mem.sliceAsBytes(lb_m), std.mem.sliceAsBytes(lb_r));
+    var xd: f32 = 0;
+    for (xb_m, xb_r) |x, y| xd = @max(xd, @abs(bf16f(x) - bf16f(y)));
+    var qd: f32 = 0;
+    for (qb_m, qb_r) |x, y| qd = @max(qd, @abs(x - y));
+    var sd: f32 = 0;
+    for (sb_m, sb_r) |x, y| sd = @max(sd, @abs(x - y));
+    var od: f32 = 0;
+    for (ob_m, ob_r) |x, y| od = @max(od, @abs(x - y));
+    var pd: f32 = 0;
+    for (pb_m, pb_r) |x, y| pd = @max(pd, @abs(x - y));
+    try w.print("{{\"rank\": {d}, \"iso_all_b0\": {{\"x\": {d:.9}, \"prea\": {d:.9}, \"post\": {d:.9}, \"comb\": {d:.9}, \"part\": {d:.9}}}}}\n", .{ rank, xd, qd, sd, od, pd });
+    try w.flush();
     try isoCmp(w, rank, "A-merged-vs-ref", &m_a, &r_a, steps, hcd, hc);
     try isoCmp(w, rank, "B-merged-vs-ref", &m_b, &r_b, steps, hcd, hc);
     try w.print("{{\"rank\": {d}, \"iso_all_heads\": {{\"len\": {d}, \"a_exact\": {}, \"a_max\": {d:.9}, \"b_exact\": {}, \"b_max\": {d:.9}, \"exact\": {}}}}}\n", .{ rank, len, ea, ha, eb, hb, ea and eb });
