@@ -102,14 +102,19 @@ many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measure
 three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
 1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
 
-`FILL_ROUNDS_AUTO=1` gives every decoding stream a round between two slices (up to 8), so a read beside several chats
-does not starve them; 0 keeps the fixed `FILL_ROUNDS` cadence.
+`FILL_ROUNDS_AUTO=1` gives every decoding stream **two** rounds between two slices (up to 8), so a read beside several
+chats does not starve them; 0 keeps the fixed `FILL_ROUNDS` cadence. With three chats that is six rounds a slice.
 
-Measured on the 4-stream/1M pair (three chats decoding, a 65K cold read, `b41ac622`): the others' decode during the
-read is **2.4 / 7.7 / 12.9 tok/s** at `FILL_ROUNDS` 1 / 4 / 8, and the read takes **41.8 / 48.4 / 57.6 s**. A 2,000 ms
-slice instead (rounds 1) reads in 40.0 s and leaves the others 1.2 tok/s. With `FILL_ROUNDS_AUTO=1` and three chats the
-others get **6.3 tok/s** and the read takes 45.4 s. Pick by workload: 1 (auto off) for batch prefill, auto or 4 for a
-busy agent pair, 8 when the answering chats matter more than the read. The live pair runs auto on.
+Measured on the 4-stream/1M pair (three chats decoding, a 65K cold read): the others' decode during the read is
+**2.4 / 7.7 / 10.2 / 12.9 tok/s** at one round / `FILL_ROUNDS=4` / auto (6) / 8, and the read takes
+**41.8 / 48.4 / 54.5 / 56.9 s**. A 2,000 ms slice instead (one round) reads in 40.0 s and leaves the others 1.2 tok/s.
+Pick by workload: auto off for batch prefill, auto (the live pair) for a busy agent pair, 8 when the answering chats
+matter more than the read.
+
+`FILL_ROWS` (a smaller chunk while another stream decodes, so a round runs after each chunk) trades much more read time
+for the chats: 256/512/1024-row chunks gave **14.8 / 12.8 / 9.3 tok/s** during the read but **155 / 90 / 62 s** for it,
+worse than auto at either end. It stays off; keep 2,048-row chunks and tune the rounds. The chunk size does not change
+bits: a 4,073-token prompt's greedy 16 tokens were identical at 2,048 and 512 rows a chunk.
 
 A request that arrives while such a prompt is being read waits for the whole read, minutes for a very long one.
 `FILL_CUT_IN=4096` lets a waiting request with at most that many tokens to read, without images, go first: between two
