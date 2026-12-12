@@ -1027,7 +1027,7 @@ pub const Lanes = struct {
             try self.wire.ids(gpa, b.prompt());
             try self.flush();
         }
-        try m.fillMerged(a.prompt(), b.prompt(), slot_a, base_a, slot_b, base_b);
+        try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
         m.fill_seq = &.{};
         const la = try m.promptLogitsHostAt(m.ch.head_b);
         const lb = try m.promptLogitsHost();
