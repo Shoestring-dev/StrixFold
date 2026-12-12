@@ -1219,7 +1219,7 @@ pub const Model = struct {
                 const id = c.index_head_dim;
                 var seg_starts: [2]usize = .{ 0, n };
                 if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts = .{ n, 0 };
-                for (seg_starts) |rr| {
+                for (seg_starts, 0..) |rr, si| {
                     const sg = m.ch.rows.segAt(rr);
                     var v = m.ch;
                     v.n = sg.n;
@@ -1265,7 +1265,7 @@ pub const Model = struct {
                         st.row = keep;
                     };
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.ga + (q * m.ch.n + rr) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
-                    if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
+                    if (si + 1 < seg_starts.len and std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
                 }
             } else {
                 try prompt.attention(e, &m.ch, &m.caches, &shared, li, m.rings[li], 0, false);
@@ -1285,7 +1285,7 @@ pub const Model = struct {
                 const sl = e.slots();
                 var seg_starts_m: [2]usize = .{ 0, n };
                 if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts_m = .{ n, 0 };
-                for (seg_starts_m) |rm| {
+                for (seg_starts_m, 0..) |rm, si| {
                     const sg = m.ch.rows.segAt(rm);
                     var v = m.ch;
                     v.n = sg.n;
@@ -1306,7 +1306,7 @@ pub const Model = struct {
                     };
                     try prompt.gather(e, &v, v.moeOut(e), m.ch.hc_g, .at(.prompt_moe, li));
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.gm + (q * m.ch.n + rm) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
-                    if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
+                    if (si + 1 < seg_starts_m.len and std.c.getenv("TF_DS_MERGE_MOESYNC") != null) try m.stream.synchronize();
                 }
             } else {
                 try prompt.moe(e, &m.ch, li);
