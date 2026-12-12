@@ -985,7 +985,8 @@ pub const Lanes = struct {
     fn prefillPair(self: *Lanes, a: *lanes.Stream, b: *lanes.Stream) !bool {
         const m = self.m;
         const gpa = self.gpa;
-        if (!prompt.envBatch()) return error.NeedsPromptBatch;
+        const on = if (std.c.getenv("TF_DS_PROMPT_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+        if (!on) return error.NeedsPromptBatch;
         const n = a.prompt().len;
         if (n == 0 or b.prompt().len != n or n > prompt.batch_max_rows) return error.MergeTooLong;
         if (a.images.len > 0 or b.images.len > 0) return error.MergeNeedsText;
@@ -1032,6 +1033,9 @@ pub const Lanes = struct {
             try self.flush();
         }
         std.log.info("lanes: rank 0 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, slot_a, slot_b, base_a, base_b });
+        const saved = prompt.force_batch;
+        prompt.force_batch = true;
+        defer prompt.force_batch = saved;
         try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
         m.fill_seq = &.{};
         const la = try m.promptLogitsHostAt(m.ch.head_b);
@@ -1064,6 +1068,7 @@ pub const Lanes = struct {
     }
 
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
+        prompt.force_batch = false; // single prompts keep the served (unbatched) path; only a pair takes the merged one
         const t0 = self.m.now();
         if (self.m.coll.timer) |t| t.in_pass = true; // TF_DS_COLL_TIME: this slice's collectives are the pass's
         defer if (self.m.coll.timer) |t| {
@@ -2711,6 +2716,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 passes.paused = false;
                 slot = sa;
                 std.log.info("lanes: rank 1 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, sa, sb, ba, bb });
+                const saved = prompt.force_batch;
+                prompt.force_batch = true;
+                defer prompt.force_batch = saved;
                 m.fillMerged(seqs[sa].items, seqs[sb].items, sa, ba, sb, bb) catch |err| try refused(m, err);
             },
             .fill_chunk => {
@@ -2722,6 +2730,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     plan_diffs += 1;
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
+                prompt.force_batch = false;
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {

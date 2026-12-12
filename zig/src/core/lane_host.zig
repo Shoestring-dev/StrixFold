@@ -434,6 +434,38 @@ pub const LaneHost = struct {
             }
             h.finish_until = null;
         }
+        if (pairOn() and h.core.backend.vtable.prefill_pair != null and h.queued.items.len >= 2 and h.admitted.items.len + 1 < h.info_.lanes) {
+            const cap = pairCap();
+            var pair: ?[2]usize = null;
+            for (h.queued.items, 0..) |a, i| {
+                if (!pairable(a, cap) or a.waits_pass == h.passes) continue;
+                for (h.queued.items[i + 1 ..], i + 1..) |b, j| {
+                    if (b.waits_pass == h.passes or b.request.prompt.len != a.request.prompt.len or !pairable(b, cap)) continue;
+                    pair = .{ i, j };
+                    break;
+                }
+                if (pair != null) break;
+            }
+            if (pair) |ij| {
+                const j1 = h.queued.items[ij[0]];
+                const j2 = h.queued.items[ij[1]];
+                _ = h.queued.orderedRemove(ij[1]);
+                _ = h.queued.orderedRemove(ij[0]);
+                h.admitted.append(h.gpa, j1) catch {
+                    h.unlock();
+                    h.finish(j1, .failed, "out of memory");
+                    return true;
+                };
+                h.admitted.append(h.gpa, j2) catch {
+                    h.unlock();
+                    h.finish(j2, .failed, "out of memory");
+                    return true;
+                };
+                h.unlock();
+                _ = h.admitPair(j1, j2);
+                return true;
+            }
+        }
         const job = h.queued.orderedRemove(h.firstReady() orelse {
             h.unlock();
             return false;
