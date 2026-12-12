@@ -225,6 +225,10 @@ fn evenRows(r: usize) usize {
 }
 
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
+/// TF_DS_SHARED_OVERLAP=1 (both ranks, decode): the shared expert's gate/up/down on a side stream beside the routed
+/// experts, joined before the fp32 sum; 0 (the served default) runs it after them.
+pub var shared_overlap = false;
+
 pub const Round = struct {
     r: usize = 0,
     bucket: usize = 0,
@@ -301,6 +305,7 @@ pub const Round = struct {
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [R, D]; zero when no block is edited)
+    sh_out: u64 = 0, // SHARED_OVERLAP: the shared expert's fp32 down [R, D] on the side stream, added after the join
     pm: u64, // fp32 [R, D]
     gm: u64, // fp32 [world, R, D]
     g_bf16: u64 = 0, // bf16 [world, R, D]: host/fallback wire buffer for opt-in TF_DS_COLL_DTYPE=bf16
@@ -346,6 +351,11 @@ pub const Round = struct {
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
     cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
+    // the shared expert's side stream (SHARED_OVERLAP): its gate/up/down forked behind the routed experts and joined
+    // before the fp32 sum
+    sside: ?gpu.Stream = null,
+    sfork: ?gpu.Event = null,
+    sjoin: ?gpu.Event = null,
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -403,6 +413,7 @@ pub const Round = struct {
         const hc_cnt = try a.take(64 * 4); // _hc_fused's arrival counters (tri_hc.Sink.cnt), zero; launches leave them zero
         try prompt.fill(e, hc_cnt, 0, 64 * 4);
         if (std.c.getenv("TF_HC_FUSE")) |v| tri_hc.fuse = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike (default off)
+        if (std.c.getenv("TF_DS_SHARED_OVERLAP")) |v| shared_overlap = !std.mem.eql(u8, std.mem.span(v), "0"); // both ranks alike
         rd.pre = try a.take(R * hc * 4);
         rd.pre_a = try a.take(R * hc * 4);
         rd.pre_f = try a.take(R * hc * 4);
@@ -476,6 +487,7 @@ pub const Round = struct {
             rd.sh_g = try a.take(R * sh.w1.n * 4);
             rd.sh_u = try a.take(R * sh.w3.n * 4);
             rd.sh_h = try a.take(R * sh.w1.n * 2);
+            rd.sh_out = try a.take(R * d * 4);
             break;
         }
         // an edited down's rows before their edit (prompt.SharedBufs.y)
@@ -541,6 +553,7 @@ pub const Round = struct {
         rd.cfork = null;
         rd.cjoin = null;
         rd.timer = null;
+        if (shared_overlap) try rd.useSharedSide(e);
         return rd;
     }
 
@@ -591,6 +604,28 @@ pub const Round = struct {
         rd.cfork = null;
         rd.cjoin = null;
         rd.cside = null;
+    }
+
+    /// The shared expert's side stream (TF_DS_SHARED_OVERLAP): its gate/up/down forked behind the routed experts and
+    /// joined before the fp32 sum; the side's output lives in rd.sh_out, so the routed experts' moeOut is untouched.
+    pub fn useSharedSide(rd: *Round, e: *const Engine) !void {
+        if (rd.sside != null) return;
+        var s = try gpu.Stream.init(e.d, true);
+        errdefer s.deinit();
+        var f = try gpu.Event.init(e.d, false);
+        errdefer f.deinit();
+        rd.sjoin = try gpu.Event.init(e.d, false);
+        rd.sfork = f;
+        rd.sside = s;
+    }
+
+    pub fn dropSharedSide(rd: *Round) void {
+        if (rd.sfork) |*x| x.deinit();
+        if (rd.sjoin) |*x| x.deinit();
+        if (rd.sside) |*s| s.deinit();
+        rd.sfork = null;
+        rd.sjoin = null;
+        rd.sside = null;
     }
 
     /// The paced L2 prefetch, as the served build's trace shows it: three launches a layer on a stream of its own, each
@@ -1113,13 +1148,29 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
     if (lay.shared) |sh| {
-        // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
+        // the routed slots through the table, then the shared expert: SHARED_OVERLAP runs its gate/up/down on a side
+        // stream beside the routed experts and adds its fp32 row buffer after the join (the same add as the served path)
         if (two2d(e) != null) return error.NotPortedYet;
+        const side = shared_overlap and rd.sside != null and rd.sh_out != 0;
+        if (side) {
+            try prompt.fill(e, rd.sh_out, 0, R * c.hidden * 4);
+            try rd.sfork.?.record(e.s);
+            try rd.sside.?.wait(rd.sfork.?);
+            var se = e.*;
+            se.s = rd.sside.?;
+            se.t.stream = rd.sside.?;
+            se.t.pdl = false;
+            try prompt.sharedExpert(&se, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.sh_out, true);
+            try rd.sjoin.?.record(rd.sside.?);
+        }
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
-        try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+        if (side) {
+            try e.s.wait(rd.sjoin.?);
+            try e.ops.addF32(e.s, rd.moeOut(e), rd.sh_out, rd.moeOut(e), R * c.hidden);
+        } else try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);

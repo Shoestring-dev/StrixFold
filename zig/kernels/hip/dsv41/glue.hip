@@ -119,6 +119,28 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add2_bf16(const flo
     }
 }
 
+// out = a + b, one fp32 add each (the shared expert's overlap buffer; out may alias a). Vectorized 4-wide when aligned.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add_f32(const float* a, const float* b, float* output,
+                                                                     uint64_t count) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)output) & 15) == 0) {
+        const uint64_t n4 = count >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(a);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        float4* o4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 x = a4[i], y = b4[i];
+            o4[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = a[i] + b[i];
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = a[i] + b[i];
+    }
+}
+
 // t[idx] = rows of whole rows (index_put_ with distinct indices: the window ring's and the positional store's slots):
 // dst row idx[r] = src row r, `bytes` bytes a row (16-byte words when the rows are aligned so), a row a block.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_scatter_rows(const uint8_t* src, int64_t src_ld, const int64_t* idx,

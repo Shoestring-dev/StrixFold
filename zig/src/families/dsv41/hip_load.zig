@@ -26,6 +26,7 @@ const vit_hip = @import("vit_hip.zig");
 pub const params = struct {
     pub const Convert = extern struct { in: u64, out: u64, count: u64 };
     pub const Add2Bf16 = extern struct { g0: u64, g1: u64, out: u64, count: u64 };
+    pub const AddF32 = extern struct { a: u64, b: u64, out: u64, count: u64 };
     pub const TopkI64 = extern struct { keys: u64, ks: i64, n: i32, k: i32, top: u64 };
     pub const TopkIndices = extern struct { score: u64, ss: i64, n: i32, k: i32, vis: u64, out: u64 };
     pub const ScatterRows = extern struct { src: u64, src_ld: i64, idx: u64, dst: u64, dst_ld: i64, bytes: i64, rows: i32 };
@@ -163,6 +164,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .to_f32 = try bind(kit, "glue.bf16_to_f32", p.Convert),
         .f16_to_f32 = try bind(kit, "glue.f16_to_f32", p.Convert),
         .add2_bf16 = try bind(kit, "glue.add2_bf16", p.Add2Bf16),
+        .add_f32 = try bind(kit, "glue.add_f32", p.AddF32),
         .topk_i64 = try bind(kit, "aux.topk_i64", p.TopkI64),
         .topk_indices = try bind(kit, "aux.topk_indices", p.TopkIndices),
         .scatter = try bind(kit, "glue.scatter_rows", p.ScatterRows),
@@ -528,7 +530,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
         .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
-        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
+        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .add_f32 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = fake(&n), .strided = fake(&n), .gather = fake(&n),
         .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
@@ -543,6 +545,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.f16ToF32(s, 16, 32, 100), .{.{ o.f16_to_f32, p.Convert }});
     try expectPacked(o.toBf16(s, 16, 32, 100), .{.{ o.to_bf16.?, p.Convert }});
     try expectPacked(o.add2Bf16(s, 16, 32, 48, 100), .{.{ o.add2_bf16, p.Add2Bf16 }});
+    try expectPacked(o.addF32(s, 16, 32, 48, 100), .{.{ o.add_f32, p.AddF32 }});
     try expectPacked(o.topkI64(s, 16, 4096, 2, 4096, 512, 32), .{.{ o.topk_i64, p.TopkI64 }});
     try expectPacked(o.topkIndices(s, 16, 4096, 2, 4096, 2048, 32, 48), .{.{ o.topk_indices, p.TopkIndices }});
     try expectPacked(o.scatterRows(s, 16, 1024, 32, 48, 1024, 1024, 4), .{.{ o.scatter, p.ScatterRows }});

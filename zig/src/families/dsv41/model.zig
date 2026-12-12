@@ -777,6 +777,7 @@ pub const Model = struct {
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropAttnSide();
+        m.rd.dropSharedSide();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.ecache) |x| x.deinit();

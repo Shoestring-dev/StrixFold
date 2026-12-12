@@ -24,6 +24,7 @@ pub const Ops = struct {
     to_f32: gpu.Function,
     f16_to_f32: gpu.Function,
     add2_bf16: gpu.Function,
+    add_f32: gpu.Function,
     topk_i64: gpu.Function,
     topk_indices: gpu.Function,
     scatter: gpu.Function,
@@ -127,6 +128,18 @@ pub const Ops = struct {
         a.add(@as(u64, count));
         const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
         try go(o.add2_bf16, s, blocks(n, 256), 256, &a);
+    }
+
+    /// out = a + b, one fp32 add each (the shared expert's overlap buffer; out may alias a).
+    pub fn addF32(o: *const Ops, s: gpu.Stream, a: u64, b: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        var x: gpu.Args = .{};
+        x.add(a);
+        x.add(b);
+        x.add(out);
+        x.add(@as(u64, count));
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.add_f32, s, blocks(n, 256), 256, &x);
     }
 
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no
