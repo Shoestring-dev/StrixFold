@@ -76,6 +76,13 @@ The boxes serve at the default balanced power setting. The CPU's performance set
 With drafting on, identical prompts decode in lockstep, and leftover drafts break that. Turning drafting off from six
 chats at once (`DRAFT_BYPASS_AT=6`) raised eight chats from 97.8 to 108 tok/s, with the output unchanged.
 
+`STREAMS`/`PARALLEL` set how many chats the pair runs at once. Measured back to back on `b41ac622`, eight chats
+aggregate **100.8 tok/s** at 4 streams (four at a time, 34.6 each, the second four waiting) and **101.0** at 8 streams
+(13.7 each): the same total, spread out. Four chats keep more of their speed at 4 streams (137.5 against 125.4), so the
+live pair runs 4. A larger `ROUND_ROWS` (32) is not usable yet: it needs a proxy slot of 8,704 KiB, and then the rounds
+hit `InCapture` (a stream query during graph capture) and, with graphs off, `MissingTritonVariant` at 32 rows; the kits
+would need those variants built first.
+
 A long new prompt beside chats that are answering is read in slices (`FILL_SLICE_MS`, 1,000 by default), with a round
 for the others between slices. Beside three answering chats, a 100K prompt left them waiting at most 2 s at a time,
 against 71 s when read whole, and itself took 76 s instead of 72. A shorter slice gives the others more rounds, down to
@@ -90,15 +97,23 @@ many rounds, so a long read always ends. `tools/dsv41-hip/bench_fill.py` measure
 three chats decoding while a 32K prompt reads, their tokens a second during the read and its time to first token, at
 1, 2, 4 and 8. It needs `FILL_SLICE_MS` above 0.
 
+Measured on the 4-stream/1M pair (three chats decoding, a 65K cold read, `b41ac622`): the others' decode during the
+read is **2.4 / 7.7 / 12.9 tok/s** at `FILL_ROUNDS` 1 / 4 / 8, and the read takes **41.8 / 48.4 / 57.6 s**. A 2,000 ms
+slice instead (rounds 1) reads in 40.0 s and leaves the others 1.2 tok/s. Pick by workload: 1 for batch prefill, 4 for
+a busy agent pair, 8 when the answering chats matter more than the read.
+
 A request that arrives while such a prompt is being read waits for the whole read, minutes for a very long one.
 `FILL_CUT_IN=4096` lets a waiting request with at most that many tokens to read, without images, go first: between two
 slices its prompt is read whole and it starts answering, then the long read goes on. The tokens to read are the prompt
 past the longest state the prompt cache resumes for it, so an agent's next turn on a long kept history counts only its
 new tail; a turn whose state went stale, or is lost when its pass is placed, waits for the long read instead. One
-request cuts in per round between two slices (one per slice while `FILL_ROUNDS` is 1), so the long read never stops, and
+request cuts in per round between two slices (one per slice while `FILL_ROUNDS` is 1; `CUTIN_GROUP_MAX` raises the
+group a scan admits), so the long read never stops, and
 it needs a free stream slot and room in the pool like any request. The others wait for the short prompt's read on top of
-the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
-that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
+the slice, so keep the size small. Measured: with three chats and the read using all four slots, a short waits **23.8 s**
+(no slot to cut in); with a slot free (`STREAMS=8`) it cuts in at **2.6-2.7 s**, and two prompts of at most eight tokens
+that arrive together run as **one merged pass** (`fill_merged`) instead of two. With it set, a long prompt is read in
+slices even when nothing else is answering, so a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
 ## Prompt reading and the drive
 
