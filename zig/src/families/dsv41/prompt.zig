@@ -395,7 +395,12 @@ pub var bench_sync: u8 = 0;
 pub var force_compact = false;
 
 /// Read TF_DS_PROMPT_BATCH (0/1) into prompt_batch (the served env -i passes SERVE_ENV's value).
+pub var force_batch: ?bool = null; // a test-only override (the isolated full-pass harness)
 pub fn envBatch() bool {
+    if (force_batch) |b| {
+        prompt_batch = b;
+        return b;
+    }
     if (std.c.getenv("TF_DS_PROMPT_BATCH")) |v| prompt_batch = !std.mem.eql(u8, std.mem.span(v), "0");
     return prompt_batch;
 }
