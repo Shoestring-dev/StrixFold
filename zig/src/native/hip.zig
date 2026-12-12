@@ -204,6 +204,8 @@ const Host = struct {
         if (getenv("TF_FILL_ROUNDS")) |v| served.fill_rounds = try std.fmt.parseInt(u32, v, 10);
         // TF_FILL_ROUNDS_AUTO=1: at least one round a decoding stream between two slices (up to 8)
         if (getenv("TF_FILL_ROUNDS_AUTO")) |v| served.fill_rounds_auto = !std.mem.eql(u8, v, "0");
+        // TF_FILL_ROUNDS_STREAM=N: with auto, N rounds a decoding stream between two slices (up to 8)
+        if (getenv("TF_FILL_ROUNDS_STREAM")) |v| served.fill_rounds_stream = std.fmt.parseInt(u32, v, 10) catch served.fill_rounds_stream;
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
