@@ -1185,6 +1185,7 @@ pub const Model = struct {
         try prompt.beginMerged(e, &m.ch, m.ids64[0..n], m.ids64[n .. 2 * n], m.host_pos, slot_a, base_a, slot_b, base_b);
         try prompt.traceStep(e, &m.ch);
         var shared: prompt.Shared = .{};
+        var shared_b: prompt.Shared = .{}; // each ring segment carries its own indexer/kv-source state, as its own fill would
         for (0..c.layers) |li| {
             if (!prompt.skip_engram and e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
@@ -1247,7 +1248,7 @@ pub const Model = struct {
                     v.ik = m.ch.ik + rr * id * 2;
                     const slot: usize = @intCast(sg.slot);
                     var cs_v = try m.caches.view(e, slot, @intCast(sg.base));
-                    try prompt.attention(e, &v, &cs_v, &shared, li, m.rings[li] + slot * e.ringBytes(), 0, false);
+                    try prompt.attention(e, &v, &cs_v, if (rr == 0) &shared else &shared_b, li, m.rings[li] + slot * e.ringBytes(), 0, false);
                     // a stage snapshot's row is the chunk's: a later segment's snapshots read it relative to the segment
                     if (prompt.stage_attn) |st| if (li == st.layer and st.row >= rr and st.row < rr + sg.n) {
                         const keep = st.row;
