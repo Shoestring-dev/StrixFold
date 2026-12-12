@@ -79,12 +79,14 @@ chats at once (`DRAFT_BYPASS_AT=6`) raised eight chats from 97.8 to 108 tok/s, w
 `STREAMS`/`PARALLEL` set how many chats the pair runs at once. Measured back to back on `b41ac622`, eight chats
 aggregate **100.8 tok/s** at 4 streams (four at a time, 34.6 each, the second four waiting) and **101.0** at 8 streams
 (13.7 each): the same total, spread out. Four chats keep more of their speed at 4 streams (137.5 against 125.4), so the
-live pair runs 4. `ROUND_ROWS=32` works once the kit carries the 32-row window variants and `COLL_SLOT_KIB=8704` (the
-head gather fits): build them with `tri/variants.py --decode-rows 32`, compile `_rowmm_parts` with
-`tri/aot_build.py zig/src/families/dsv41/fixtures/launches.json OUT --extra derived32.json --only _rowmm_parts`, and
-fold `OUT` in with `-Dhip-triton-kit`. Measured warm on the pair: four chats 138.2 -> 145.1 tok/s, eight 138.7 -> 144.6
-(+5%), one unchanged, the first cold runs a little lower (86.9 against 86.7 at four; 109.3 against 116.8 at eight). The
-live pair runs 32 rows; a stock kit has the 16-row variants only, so a fresh deployment keeps 16 unless it builds them.
+live pair runs 4. `ROUND_ROWS=32` is possible once the kit carries the 32-row window variants and `COLL_SLOT_KIB=8704`
+(the head gather fits): `tools/dsv41-hip/tri/kit_rows.py --base KIT --out KIT-rows32` builds them (it derives and
+compiles `_rowmm_parts` for 17..32 rows and merges them; verified to reproduce the 234-variant kit from the stock 202),
+then build with `-Dhip-triton-kit=KIT-rows32`. It helps only when rounds actually carry more than 16 rows: on greedy
+7-token bursts four chats go 138.2 -> 145.1 tok/s and eight 138.7 -> 144.6 (+5%), one unchanged. On sampled multi-turn
+agent traffic (three sessions, cached transcripts, temperature 0.6) it is flat to slightly worse: aggregate 48.1 -> 48.6
+tok/s, per-token decode 26.6 -> 24.5, median TTFT 0.757 -> 0.750 s, with occasional 1.2 s TTFT outliers. The live pair
+keeps 16 rows; raise it for greedy, draft-heavy batch workloads.
 
 A long new prompt beside chats that are answering is read in slices (`FILL_SLICE_MS`, 1,000 by default), with a round
 for the others between slices. Beside three answering chats, a 100K prompt left them waiting at most 2 s at a time,

@@ -44,22 +44,23 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 
 ### Latest live pair (2026-12-12)
 
-On `main` at `4a036868` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, the shared expert's side stream
-`SHARED_OVERLAP=1`, the grouped short-prompt cut-in `CUTIN_GROUP_MAX=3`, the shared pass for two short prompts, 32-row
-rounds, and auto fill rounds), 4 streams / 1M context, the same `hb.py` six-prompt suite gives:
+On `main` (the measured `COPY_WIDTH=16` and `FILL_CUT_IN=4096` wins, the shared expert's side stream
+`SHARED_OVERLAP=1`, the grouped short-prompt cut-in `CUTIN_GROUP_MAX=3`, the shared pass for two short prompts, and
+auto fill rounds), 4 streams / 1M context, the same `hb.py` six-prompt suite gives:
 
-- One chat, 400 tokens: **68.5 tok/s** aggregate (code 85.3 / prose 49.1 / JSON 83.3)
-- Prompt reading, real text: **1,685.4 tok/s** at 8K, **1,814.2 tok/s** at 32K
+- One chat, 400 tokens: **67.7 tok/s** aggregate (code 84.7 / prose 48.3 / JSON 82.7)
+- Prompt reading, real text: **1,616.3 tok/s** at 8K, **1,779.8 tok/s** at 32K
 - Grouped cut-in: four shorts behind a 32K cold read **3.05 s median / 5.47 s max** (6.39 / 9.90 one at a time)
-- Eight chats: **109.3 tok/s** aggregate cold, **143.7** warm; four chats **144.9** warm. `STREAMS=8` gave the same
-  cold total as 4 streams and lost ~9% at four chats, so the pair runs 4
+- Eight chats: **100.8 tok/s** aggregate cold, **138.7** warm; four chats **138.2** warm. `STREAMS=8` gave the same
+  cold total as 4 streams and lost ~9% at four chats, so the pair runs 4. `ROUND_ROWS=32` adds ~5% on greedy bursts
+  but not on sampled multi-turn sessions, so the pair keeps 16
 - A cold read beside three answering chats leaves them **6.3 tok/s** (`FILL_ROUNDS_AUTO=1`), against 2.4 with one round
   a slice, and the read takes 45.4 s instead of 41.8
 - Two short prompts (at most 8 tokens each) in one shared pass: a burst of eight deterministic 7-token prompts
   **0.524 s -> 0.419 s** (1.25x), the same text either way; the same text on `PROMPT_BATCH=0`
 
-The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw runs
-`20261212T170304Z` (this row) and `20261212T160840Z` (the previous), deploy `4a03686813f3`.
+The 2026-12-10 table above is the published comparison; this is the current build's run of the same suite. Raw run
+`20261212T175735Z`, deploy on `main` (32-row variants available but not selected).
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
