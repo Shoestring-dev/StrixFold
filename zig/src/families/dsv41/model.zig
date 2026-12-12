@@ -1283,8 +1283,9 @@ pub const Model = struct {
             if (ring_segs) {
                 // each <=16-row segment's MoE through the served decode router and expert path (M = the segment's rows)
                 const sl = e.slots();
-                var rm: usize = 0;
-                while (rm < n) {
+                var seg_starts_m: [2]usize = .{ 0, n };
+                if (std.c.getenv("TF_DS_MERGE_SWAP") != null) seg_starts_m = .{ n, 0 };
+                for (seg_starts_m) |rm| {
                     const sg = m.ch.rows.segAt(rm);
                     var v = m.ch;
                     v.n = sg.n;
@@ -1305,7 +1306,6 @@ pub const Model = struct {
                     try prompt.gather(e, &v, v.moeOut(e), m.ch.hc_g, .at(.prompt_moe, li));
                     for (0..e.world) |q| try gpu.copyD2DAsync(m.ctx.d, m.stream.handle, m.ch.gm + (q * m.ch.n + rm) * c.hidden * 4, m.ch.hc_g + q * sg.n * c.hidden * 4, sg.n * c.hidden * 4);
                     if (std.c.getenv("TF_DS_MERGE_SEGSYNC") != null) try m.stream.synchronize();
-                    rm += sg.n;
                 }
             } else {
                 try prompt.moe(e, &m.ch, li);
