@@ -36,6 +36,24 @@ machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX
 - How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
 - Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
 
+### December 2026: this tree, measured
+
+These are protocol and host-memory numbers, not decode speed. The table above predates this tree, and the two new
+engine switches keep the same bytes and were not timed on the pair, so re-run the pair before comparing throughput.
+
+| Change | Before | After | Measured with |
+|---|---|---|---|
+| A replayed assistant turn's thinking sent as `reasoning` (vLLM, LiteLLM's `hosted_vllm`) | read as nothing: 26 prompt tokens | read as `reasoning_content`: 94 | `fake_serve`, the same history with and without the field |
+| `--drop-reasoning-history` | — | 26 prompt tokens, the reply's own reasoning still streams | the same request, flag on |
+| A stream silent before its first token | nothing for 126 s, which a proxy cuts | `: keepalive` at 25 s, on by default | `curl -N` with timestamps, a scripted 26 s wait |
+| Six pictures, each preparing 4 MiB of scratch | 25.2 MB retained for the request | 6.9 MB peak, 0.6 MB retained | accounting allocator in `image_scratch_test.zig` |
+| The rounds' graph cache | unbounded for the process's life | 128 stretches, the least recently replayed evicted | host test in `round.zig` |
+| A multi-turn tool loop | — | 3/3 dry run | `tools/dsv41-hip/agentic_eval.py --dry-run` |
+
+The 4 MiB per picture is the test's synthetic preparation; a full-size screenshot prepares more, so the pair's saving
+is larger. The three tasks are a smoke test of the harness, not a model score. The raw tables and what changed in
+this tree are in [docs/RESULTS.md](docs/RESULTS.md#december-2026-host-side-changes).
+
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
 fresh pair. Tell us where it gets stuck.
@@ -71,6 +89,13 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
   running.
 - Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
 - Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
+- A replayed assistant turn's thinking is read where the template expects it (`reasoning` as well as
+  `reasoning_content`), and `--drop-reasoning-history` hides it from the template for long agent runs.
+- An SSE keepalive on by default at 25 s, so a long cold prompt behind a proxy is not cut as an idle stream.
+- A bounded round-graph cache (`TF_DS_GRAPH_CAP`) and a rank-cache read-ahead (`TF_DS_LOAD_PREFETCH`), both keeping
+  the same bytes and output.
+- A multi-turn tool-use harness with three real repo-fix tasks and a dry run against the local fake server:
+  [tools/dsv41-hip/AGENTIC.md](tools/dsv41-hip/AGENTIC.md).
 
 The full list, file by file, is in [CHANGES.md](CHANGES.md).
 

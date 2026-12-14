@@ -136,3 +136,23 @@ reads decoded at about 3 tok/s. How a harness keeps its prompts cached: [api.md]
 sharing an M5 pair decoded at a median of 27.3 and 27.6 tok/s each, against 21.2 and 23.5 before.
 
 The older, more detailed engineering results (19 Oct, per-category tables) are in `tools/dsv41-hip/RESULTS.md`.
+
+## December 2026: host-side changes
+
+The tables above come from the 18–22 October run and are unchanged. This tree adds protocol and host-memory work
+whose numbers are below; none of it is a decode-speed claim, and the engine switches keep the same bytes, so the pair
+still has to be re-run before comparing throughput.
+
+| Change | Before | After | Measured with |
+|---|---|---|---|
+| A replayed assistant turn's thinking sent as `reasoning` (vLLM, LiteLLM's `hosted_vllm`) | read as nothing: 26 prompt tokens | read as `reasoning_content`: 94 | `fake_serve`, the same history with and without the field |
+| `--drop-reasoning-history` (`DROP_REASONING_HISTORY=1`) | — | 26 prompt tokens, the reply's own reasoning still streams | the same request, flag on |
+| A stream silent before its first token | nothing for 126 s, which a proxy cuts | `: keepalive` at 25 s, on by default | `curl -N` with timestamps, a scripted 26 s wait |
+| Six pictures, each preparing 4 MiB of scratch | 25.2 MB retained for the request | 6.9 MB peak, 0.6 MB retained | accounting allocator in `image_scratch_test.zig` |
+| The rounds' graph cache | unbounded for the process's life | 128 stretches, the least recently replayed evicted | host test in `round.zig` |
+| A multi-turn tool loop | — | 3/3 dry run | `tools/dsv41-hip/agentic_eval.py --dry-run` |
+
+The 4 MiB per picture is the test's synthetic preparation; a full-size screenshot prepares more, so the saving on the
+pair is larger. The three tasks are a smoke test of the harness, not a model score. What each change does, and the
+loop and indexer-split work still to be wired, are in [CHANGES.md](../CHANGES.md) and
+[LOOP-PORT.md](LOOP-PORT.md).
