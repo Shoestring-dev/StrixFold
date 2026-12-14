@@ -25,17 +25,63 @@ fn HistogramType(comptime edges: []const f64) type {
             };
             h.counts[edges.len] += 1;
         }
+
+        pub fn mean(h: *const @This()) f64 {
+            if (h.n == 0) return 0;
+            return h.total / @as(f64, @floatFromInt(h.n));
+        }
+
+        /// Prometheus-style linear interpolation across histogram bucket edges.
+        pub fn quantile(h: *const @This(), q: f64) f64 {
+            if (h.n == 0) return 0;
+            const clamped = std.math.clamp(q, 0.0, 1.0);
+            const rank = clamped * @as(f64, @floatFromInt(h.n));
+            var prev_cum: u64 = 0;
+            var prev_edge: f64 = 0.0;
+            for (edges, 0..) |edge, i| {
+                const cum = prev_cum + h.counts[i];
+                if (@as(f64, @floatFromInt(cum)) >= rank) {
+                    const count = h.counts[i];
+                    if (count == 0) return edge;
+                    const frac = (rank - @as(f64, @floatFromInt(prev_cum))) / @as(f64, @floatFromInt(count));
+                    return prev_edge + (edge - prev_edge) * std.math.clamp(frac, 0.0, 1.0);
+                }
+                prev_cum = cum;
+                prev_edge = edge;
+            }
+            return edges[edges.len - 1];
+        }
     };
 }
 
 pub const Histogram = HistogramType(&buckets);
 pub const TpotHistogram = HistogramType(&tpot_buckets);
 
+pub const recent_cap = 24;
+
+/// Anonymized operational summary of one finished request for /stats (zero prompt or reply text).
+pub const RecentRequest = struct {
+    seq: u64 = 0,
+    finished_epoch_s: i64 = 0,
+    prompt_tokens: u32 = 0,
+    cached_tokens: u32 = 0,
+    generated_tokens: u32 = 0,
+    ttft_s: f64 = 0,
+    prefill_s: f64 = 0,
+    decode_s: f64 = 0,
+    latency_s: f64 = 0,
+    drafted: u32 = 0,
+    accepted: u32 = 0,
+    rounds: u32 = 0,
+    reason: api.Reason = .stop,
+};
+
 /// Counters of finished requests; gauges are read from the engine at scrape time.
 pub const Metrics = struct {
     gpa: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
     prompt: u64 = 0,
+    cached_prompt: u64 = 0,
     generation: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
@@ -46,12 +92,21 @@ pub const Metrics = struct {
     decode: Histogram = .{},
     prefill: Histogram = .{},
     tpot: TpotHistogram = .{},
+    recent: [recent_cap]RecentRequest = @splat(.{}),
+    recent_head: usize = 0,
+    recent_len: usize = 0,
+    recent_seq: u64 = 0,
     requests: std.ArrayList(struct { key: []const u8, status: u16, count: u64 }) = .empty,
 
     pub fn note(m: *Metrics, io: std.Io, prompt: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
+        m.noteFull(io, prompt, 0, generation, drafted, accepted, rounds, latency, ttft, decode, prefill, tpot, 0, .stop);
+    }
+
+    pub fn noteFull(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64, finished_epoch_s: i64, reason: api.Reason) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.prompt += prompt;
+        m.cached_prompt += @min(cached, prompt);
         m.generation += generation;
         m.drafted += drafted;
         m.accepted += accepted;
@@ -61,6 +116,34 @@ pub const Metrics = struct {
         if (decode) |d| m.decode.observe(d);
         if (prefill) |p| m.prefill.observe(p);
         if (tpot) |t| m.tpot.observe(t);
+        m.recent_seq += 1;
+        m.recent[m.recent_head] = .{
+            .seq = m.recent_seq,
+            .finished_epoch_s = finished_epoch_s,
+            .prompt_tokens = @intCast(@min(prompt, std.math.maxInt(u32))),
+            .cached_tokens = @intCast(@min(@min(cached, prompt), std.math.maxInt(u32))),
+            .generated_tokens = @intCast(@min(generation, std.math.maxInt(u32))),
+            .ttft_s = @max(0, ttft orelse 0),
+            .prefill_s = @max(0, prefill orelse 0),
+            .decode_s = @max(0, decode orelse 0),
+            .latency_s = @max(0, latency),
+            .drafted = @intCast(@min(drafted, std.math.maxInt(u32))),
+            .accepted = @intCast(@min(accepted, std.math.maxInt(u32))),
+            .rounds = @intCast(@min(rounds, std.math.maxInt(u32))),
+            .reason = reason,
+        };
+        m.recent_head = (m.recent_head + 1) % recent_cap;
+        if (m.recent_len < recent_cap) m.recent_len += 1;
+    }
+
+    /// Copy the newest finished requests into `out` (newest first); caller holds `m.mutex`.
+    pub fn copyRecentLocked(m: *const Metrics, out: *[recent_cap]RecentRequest) []const RecentRequest {
+        const n = m.recent_len;
+        for (0..n) |i| {
+            const idx = (m.recent_head + recent_cap - 1 - i) % recent_cap;
+            out[i] = m.recent[idx];
+        }
+        return out[0..n];
     }
 
     pub fn tpotValue(_: *const Metrics, first: ?i96, last: ?i96, generated: usize) ?f64 {
@@ -322,4 +405,28 @@ test "request counter append failure frees its label" {
     m.httpRequest(std.testing.io, "client", 200);
     try std.testing.expectEqual(@as(u64, 2), m.requests.items[0].count);
     try std.testing.expectEqual(allocations, failing.allocations);
+}
+
+test "histogram quantiles and recent ring buffer wrap cleanly" {
+    var h: Histogram = .{};
+    try std.testing.expectEqual(@as(f64, 0), h.quantile(0.5));
+    h.observe(0.08); // bucket (0.05, 0.1]
+    h.observe(0.09);
+    h.observe(0.8); // bucket (0.5, 1.0]
+    h.observe(2.0); // bucket (1.0, 2.5]
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), h.quantile(0.5), 1e-6);
+    try std.testing.expect(h.quantile(0.95) > 1.0 and h.quantile(0.95) <= 2.5);
+    try std.testing.expectApproxEqAbs(@as(f64, (0.08 + 0.09 + 0.8 + 2.0) / 4.0), h.mean(), 1e-6);
+
+    var m: Metrics = .{ .gpa = std.testing.allocator };
+    for (0..30) |i| {
+        m.noteFull(std.testing.io, 100 + i, 50, 20, 10, 8, 5, 1.2, 0.3, 0.9, 0.25, 0.04, @intCast(1700000000 + i), .stop);
+    }
+    try std.testing.expectEqual(@as(u64, 30 * 50), m.cached_prompt);
+    var out: [recent_cap]RecentRequest = undefined;
+    const recent = m.copyRecentLocked(&out);
+    try std.testing.expectEqual(@as(usize, recent_cap), recent.len);
+    try std.testing.expectEqual(@as(u64, 30), recent[0].seq);
+    try std.testing.expectEqual(@as(u32, 129), recent[0].prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 7), recent[recent_cap - 1].seq);
 }
