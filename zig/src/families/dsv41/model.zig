@@ -273,6 +273,9 @@ pub const Model = struct {
         m.dk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
+        // TF_DS_IDX_SPLIT=1: the prefill indexer's row split (indexer_split.zig); every rank alike, in the plan text
+        // only when on. Off by default; other values keep it off.
+        prompt.idx_split = if (std.c.getenv("TF_DS_IDX_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         m.spans = .empty;
         m.img_buf = null;
         m.host = std.heap.ArenaAllocator.init(gpa);
@@ -680,6 +683,7 @@ pub const Model = struct {
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
+            .idx_split = prompt.idx_split,
         });
         return id;
     }
@@ -709,6 +713,7 @@ pub const Model = struct {
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
+        idx_split: bool = false, // TF_DS_IDX_SPLIT (prompt.idx_split): " idx_split=1" last, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
     };
 
@@ -718,12 +723,13 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
+            if (p.idx_split) " idx_split=1" else "",
         });
     }
 
@@ -1499,6 +1505,11 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     try std.testing.expectEqualStrings(stock ++ " disk=1 edit=0123456789abcdef image_tokens=32768", try Model.planText(&buf, p));
     p.disk = false;
     p.edit = "";
+    try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
+    // the indexer split comes last, only when on: a peer with the switch off refuses it at the handshake
+    p.idx_split = true;
+    try std.testing.expectEqualStrings(stock ++ " image_tokens=32768 idx_split=1", try Model.planText(&buf, p));
+    p.idx_split = false;
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
 }

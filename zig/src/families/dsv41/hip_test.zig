@@ -40,6 +40,7 @@ test {
     _ = @import("rdma_proxy.zig");
     _ = @import("fan.zig");
     _ = @import("config.zig");
+    _ = @import("indexer_split.zig");
     _ = @import("plan.zig");
     _ = @import("rank_cache.zig");
     _ = @import("checkpoint.zig");

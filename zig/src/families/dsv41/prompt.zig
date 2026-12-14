@@ -35,6 +35,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
+const indexer_split = @import("indexer_split.zig");
 
 /// The four-node 2D split (prompt2d.zig) and the verbs RDMA ring (rdma.zig) exist in CUDA builds only
 /// (gpu.features): on HIP their types are empty and two2d() is null at compile time, so none of their code is built.
@@ -821,6 +822,15 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
 
+/// TF_DS_IDX_SPLIT=1 (model.zig sets it on every rank; off by default): TP2 splits the prompt_keys indexer's row blocks
+/// between the ranks and all-gathers their selections (indexer_split.zig, docs/INDEXER-SPLIT.md). Below the threshold
+/// and on every path the split does not cover, the replicated loop runs exactly as it did. The collective is not wired
+/// in this spike: an eligible chunk is refused, never served a partial selection.
+pub var idx_split = false;
+/// The compressed keys a chunk's end must reach for the split: 65,536, i.e. token 131,072 of this checkpoint's keyed
+/// (ratio-2) layers.
+pub var idx_split_min_comp: usize = indexer_split.default_min_comp;
+
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
@@ -1073,6 +1083,37 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const pooled = !keyed and nbk > c.candidate_blocks;
     if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
+    // TF_DS_IDX_SPLIT: TP2 gives each rank one contiguous half of the row blocks, split at the block boundary that
+    // evens their rows most, and all-gathers the selections once the blocks are done (indexer_split.zig,
+    // docs/INDEXER-SPLIT.md). Eligibility is the reference recipe's: the keyed path, world 2, a chunk ending at 65,536
+    // compressed keys or more, at least two row blocks, and [2, big, kk] int64 fitting ch.keys. Off: the loop below
+    // runs every block on every rank, as before.
+    const ke: usize = @min(ch.cap * ch.max_comp, key_elems); // ch.keys' elements (Chunk.init)
+    const plan = indexer_split.splitOf(.{
+        .enabled = idx_split and two2d(e) == null and e.comm.world == 2,
+        .world = e.comm.world,
+        .keyed = keyed,
+        .n = n,
+        .n_comp_end = n_comp_end,
+        .block_rows = rb,
+        .kk = kk,
+        .capacity = ke,
+        .threshold = idx_split_min_comp,
+    });
+    if (plan.split) {
+        // TODO(indexer-split): the wiring this spike leaves out, with the loop below running only plan.rows[rank]:
+        //   const big = @max(plan.rows[0].len(), plan.rows[1].len());
+        //   const row = kk * 8;
+        //   const send = if (e.comm.rank == 0) ch.cidx else ch.cidx + (n - big) * row;
+        //   try e.comm.allGather(.at(.prompt_idx, li), send, ch.keys, big * kk, .i64, e.s);
+        //   rank 0: copyRows(keys + (plan.rows[0].len() + 2 * big - n) * row, cidx + h0 * row, n - h0 rows)
+        //   rank 1: copyRows(keys, cidx, h0 rows)
+        // (coll.Phase.prompt_idx and the switch's plan-text field are already in place.) ch.keys is free by then (the
+        // blocks' launches before the gather are done with it, same stream) and holds ke int64, the fit checked above.
+        // Until the gather is wired, an eligible chunk is refused: a rank that ran only its own blocks would attend to
+        // an incomplete selection, which is worse than not reading.
+        return error.IndexerSplitNotWired;
+    }
     var r0: usize = 0;
     while (r0 < n) : (r0 += rb) {
         // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
