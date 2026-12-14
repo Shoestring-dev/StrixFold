@@ -311,7 +311,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
     const hip_gpu_host = gpuModule(b, host, .Debug, o);
     const hip_lanes_host = lanesModule(b, host, .Debug);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
+    const family_host_tests = b.addTest(.{ .max_rss = 1792 << 20, .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") });
+    const run_family_host_tests = b.addRunArtifact(family_host_tests);
+    // The suite contains strict host-wake latency probes. Run them after device compilation and the large native
+    // compile, instead of measuring scheduler contention with those compiler processes on a bounded build machine.
+    run_family_host_tests.step.dependOn(&isa_lint.step);
+    host_test.dependOn(&run_family_host_tests.step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),
@@ -327,7 +332,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const hip_gpu = gpuModule(b, target, optimize, o);
     const hip_lanes = lanesModule(b, target, optimize);
     // Reserve a conservative compiler working set so --maxrss serializes the large native links on loaded APUs.
-    const native_compile_rss = 1536 << 20;
+    const native_compile_rss = 1792 << 20;
     const rank1 = b.addExecutable(.{ .max_rss = native_compile_rss, .name = "tf-dsv41-lanes", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"),
         .target = target,
@@ -335,6 +340,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = hip_gpu }, .{ .name = "dsv41", .module = familyModule(b, target, optimize, o, hip_gpu, hip_lanes, "zig/src/families/dsv41/dsv41.zig") }, .{ .name = "lanes", .module = hip_lanes } },
     }) });
+    run_family_host_tests.step.dependOn(&rank1.step);
     host_test.dependOn(&rank1.step);
     host_test.dependOn(noNvidia(b, rank1));
     // the server's way out after hipBLAS was opened and closed (no device): its status and its C stdio line arrive

@@ -45,9 +45,16 @@ fn finish(e: *const prompt.Engine, previous: *?coll.Coll.Pending, plan: Plan) !v
 }
 pub fn attention(e: *const prompt.Engine, ch: *prompt.Chunk, cs: *const prompt.Caches, sh: *prompt.Shared, li: usize, ring: u64, previous: *?coll.Coll.Pending) !bool {
     if (e.w.layers[li].wo_b_edit != null) return false;
-    const plan = try begin(e, ch, previous.*, .at(.prompt_attn, li), ch.attnOut(e), ch.ga) orelse return false;
     errdefer e.comm.abort(.device_fault);
-    try prompt.attentionPrepare(e, ch, cs, sh, li, ring, 0, false);
+    const split_index = (try prompt.indexRowPlan(e, ch, li)) != null;
+    if (split_index) try prompt.attentionPreparePending(e, ch, cs, sh, li, ring, 0, false, previous);
+    const plan = try begin(e, ch, previous.*, .at(.prompt_attn, li), ch.attnOut(e), ch.ga) orelse {
+        if (!split_index) return false;
+        try prompt.attentionOutputRange(e, ch, li, 0, ch.n);
+        previous.* = try e.comm.gatherBegin(.at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * e.c.hidden, .f32, e.s);
+        return true;
+    };
+    if (!split_index) try prompt.attentionPrepare(e, ch, cs, sh, li, ring, 0, false);
     var first: usize = 0;
     for (plan.ends[0..plan.count], 0..) |end, tile| {
         try prompt.attentionOutputRange(e, ch, li, first, end - first);

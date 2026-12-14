@@ -121,6 +121,8 @@ serve_load() {
   [[ $CUTIN_GROUP_MAX =~ ^[1-8]$ ]] || die "CUTIN_GROUP_MAX must be 1..8, not $CUTIN_GROUP_MAX"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
+  PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
+  case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   COLL_DTYPE=${COLL_DTYPE:-}
   case "$COLL_DTYPE" in ""|f32|bf16) ;; *) die "COLL_DTYPE must be empty, f32, or bf16, not $COLL_DTYPE";; esac
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
@@ -313,6 +315,7 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
+  [ -n "${PREFILL_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_INDEX_ROWS="$PREFILL_INDEX_ROWS")
   [ -n "${PREFILL_CHUNK_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_CHUNK_ROWS="$PREFILL_CHUNK_ROWS")
   # An alternate ROCm runtime (e.g. 10.1 on a box that has it side by side); empty keeps the system /opt/rocm.
   [ -n "$ROCM_PATH" ] && SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ROCM_PATH="$ROCM_PATH" HIP_PATH="$ROCM_PATH")

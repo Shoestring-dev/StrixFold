@@ -1,0 +1,330 @@
+{
+  "schema": "strixfold-experimental-optimization/1",
+  "base_commit": "0500a6660635f4cd523fdc867bd93b0919a302f2",
+  "status": "pilot-numerics-pass-observed-small-gain-confidence-gate-inconclusive",
+  "enabled_by_default": false,
+  "measured_tps_gain": 1.3753552902006903,
+  "measured_ttft_gain": 1.3559420545623497,
+  "current_production_native": "7c845b73210d63aa71094fb6385dc3afce703ac8",
+  "configuration": {
+    "TF_DS_PREFILL_INDEX_ROWS": [
+      "0",
+      "check",
+      "1"
+    ],
+    "requires": "TP2 HIP DMA-BUF",
+    "min_query_rows": 256,
+    "min_compressed_keys": 32768,
+    "eligible_model_layers": [
+      2,
+      8,
+      14
+    ],
+    "index_topk": 512,
+    "precision_changes": false,
+    "native_score_kernel_required": true
+  },
+  "source": [
+    {
+      "file": "zig/src/families/dsv41/prefill_index_rows.zig",
+      "function": "init",
+      "first_line": 35,
+      "last_line": 42
+    },
+    {
+      "file": "zig/src/families/dsv41/prefill_index_rows.zig",
+      "function": "exchange",
+      "first_line": 47,
+      "last_line": 55
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "initSharing",
+      "first_line": 354,
+      "last_line": 610
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "attentionPreparePending",
+      "first_line": 925,
+      "last_line": 1053
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "indexer",
+      "first_line": 1128,
+      "last_line": 1169
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "indexRowPlan",
+      "first_line": 1173,
+      "last_line": 1187
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "indexSelectRows",
+      "first_line": 1206,
+      "last_line": 1243
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt.zig",
+      "function": "checkIndexRows",
+      "first_line": 1189,
+      "last_line": 1204
+    },
+    {
+      "file": "zig/src/families/dsv41/prompt_tiles.zig",
+      "function": "attention",
+      "first_line": 46,
+      "last_line": 66
+    },
+    {
+      "file": "zig/src/families/dsv41/rdma_proxy.zig",
+      "function": "bulkFor",
+      "first_line": 74,
+      "last_line": 76
+    },
+    {
+      "file": "zig/src/families/dsv41/rdma_proxy.zig",
+      "function": "gatherSubmit0",
+      "first_line": 113,
+      "last_line": 132
+    },
+    {
+      "file": "zig/src/families/dsv41/rdma_proxy.zig",
+      "function": "gatherBegin",
+      "first_line": 255,
+      "last_line": 303
+    },
+    {
+      "file": "zig/src/families/dsv41/model.zig",
+      "function": "planText",
+      "first_line": 908,
+      "last_line": 924
+    }
+  ],
+  "validation": {
+    "host_build_steps_passed": 80,
+    "host_build_steps_total": 80,
+    "executed_host_tests_passed": 324,
+    "real_hardware_tests_skipped": 14,
+    "GPU_tests_executed": 18,
+    "kernel_source_changes": false,
+    "host_tests_including_hardware_skips": 338,
+    "CPU_build_steps_passed": 33,
+    "CPU_tests_passed": 302,
+    "CPU_tests_skipped": 2,
+    "python_tests_passed": 77,
+    "earlier_CPU_timing_failure": {
+      "test": "MONITORX/MWAITX store-to-wake",
+      "observed_max_ms": 5.32825,
+      "limit_ms": 5,
+      "preserved": true
+    },
+    "evidence": "performance/snapshots/dma-index-rows-20261210/README.md",
+    "real_model_requests": 40,
+    "model_output_contexts": [
+      4096,
+      32768,
+      131072
+    ],
+    "exact_generated_tokens": true,
+    "full_prompt_end_FP32_equal": true,
+    "selected_index_checks_per_rank": 198,
+    "normal_index_exchanges_per_rank_per_process": 198,
+    "index_bytes_per_rank_per_process": 830472192,
+    "actual_index_route_both_ranks": "bulk_dmabuf",
+    "api_cases_passed": 19,
+    "concurrent_short_streams_passed": 8,
+    "synthetic_vision_cases_passed": 2,
+    "all_four_windows_restored": true,
+    "final_native_and_journal_audit_passed": true,
+    "GPU_test_units": "18 tiny index correctness cases:9perhost, independent of the earlier14hardware-suite skips"
+  },
+  "acceptance": {
+    "require_exact_selected_indices": true,
+    "require_full_FP32_and_generated_token_equality_in_unsynchronized_split_mode": true,
+    "require_zero_cached_tokens": true,
+    "require_actual_bulk_dmabuf_index_traffic_both_ranks": true,
+    "require_AB_and_BA_windows": true,
+    "preserve_original_production_reference": true
+  },
+  "remaining": [
+    "More independent paired windows for stronger performance confidence",
+    "Odd eligible model tails and cache/ZIP boundary coverage",
+    "262K and longer contexts, including near1M, only in appropriately bounded approved windows",
+    "Long concurrent prefill and mixed-decode correctness/performance",
+    "Persistent cache restart compatibility before any rollout",
+    "Production-versus-new-source reversed control before cumulative performance claim"
+  ],
+  "native_commit": "01cbd3e6a0bdd803c25a28f2f16b8497e9236ce9",
+  "artifact": {
+    "name": "dma-index-rows-01cbd3e6a0bd",
+    "native_files_per_host": 177,
+    "launcher_files_per_host": 279,
+    "source_and_manifests_verified_on_both_hosts": true,
+    "qualified": false,
+    "activated": false,
+    "archive_sha256": "d2afa1ee57753cf749c1ebdf6729af40339f5dd6d5eee44625d582b053f138c6"
+  },
+  "measured_gain_units": "percent at131072tokens; paired window geometric effects, not a production-qualified gain",
+  "measured_results": [
+    {
+      "tokens": 4096,
+      "off": {
+        "engine_prefill_tps": 1690.7475847628248,
+        "ttft_seconds": 2.4236432905308902,
+        "tps_range": [
+          1686.0733878261053,
+          1695.4217816995445
+        ],
+        "ttft_range": [
+          2.416951362043619,
+          2.4303352190181613
+        ]
+      },
+      "on": {
+        "engine_prefill_tps": 1691.566375409225,
+        "ttft_seconds": 2.4224119595019147,
+        "tps_range": [
+          1689.3501239997843,
+          1693.7826268186657
+        ],
+        "ttft_range": [
+          2.419281848007813,
+          2.4255420709960163
+        ]
+      },
+      "paired_throughput_gain": {
+        "percent": 0.04872418891202224,
+        "clusters": 2,
+        "ci95_percent": [
+          -1.7831918979092076,
+          1.9148087303389658
+        ],
+        "stage_adjusted_ci_percent": [
+          -5.3566244222878785,
+          5.762787418861018
+        ]
+      },
+      "paired_ttft_change": {
+        "percent": -0.05050740813056586,
+        "clusters": 2,
+        "ci95_percent": [
+          -1.8987561818894314,
+          1.8325627745804103
+        ],
+        "stage_adjusted_ci_percent": [
+          -5.5030491087853015,
+          5.7166498511955215
+        ]
+      }
+    },
+    {
+      "tokens": 32768,
+      "off": {
+        "engine_prefill_tps": 1768.148230606251,
+        "ttft_seconds": 18.537450353440363,
+        "tps_range": [
+          1755.4916437354857,
+          1780.8048174770163
+        ],
+        "ttft_range": [
+          18.40471728995908,
+          18.670183416921645
+        ]
+      },
+      "on": {
+        "engine_prefill_tps": 1769.105581424096,
+        "ttft_seconds": 18.526687790988944,
+        "tps_range": [
+          1764.0391932384673,
+          1774.1719696097248
+        ],
+        "ttft_range": [
+          18.47366255999077,
+          18.579713021987118
+        ]
+      },
+      "paired_throughput_gain": {
+        "percent": 0.056297365140951315,
+        "clusters": 2,
+        "ci95_percent": [
+          -5.25705085698039,
+          5.667627332446335
+        ],
+        "stage_adjusted_ci_percent": [
+          -15.077733018960895,
+          17.887369217978623
+        ]
+      },
+      "paired_ttft_change": {
+        "percent": -0.05590575706432857,
+        "clusters": 2,
+        "ci95_percent": [
+          -5.36795638825002,
+          5.554330148699716
+        ],
+        "stage_adjusted_ci_percent": [
+          -15.185520217188028,
+          17.772602032337005
+        ]
+      }
+    },
+    {
+      "tokens": 131072,
+      "off": {
+        "engine_prefill_tps": 1694.9806036894943,
+        "ttft_seconds": 77.34324842249043,
+        "tps_range": [
+          1692.7532925725282,
+          1697.2079148064606
+        ],
+        "ttft_range": [
+          77.2416586780455,
+          77.44483816693537
+        ]
+      },
+      "on": {
+        "engine_prefill_tps": 1718.2958291301984,
+        "ttft_seconds": 76.29466167249484,
+        "tps_range": [
+          1714.2753483367565,
+          1722.3163099236401
+        ],
+        "ttft_range": [
+          76.1162108379649,
+          76.47311250702478
+        ]
+      },
+      "paired_throughput_gain": {
+        "percent": 1.3753552902006903,
+        "clusters": 2,
+        "ci95_percent": [
+          0.06266667990270376,
+          2.705264622719866
+        ],
+        "stage_adjusted_ci_percent": [
+          -2.5189215670102554,
+          5.425204823508297
+        ]
+      },
+      "paired_ttft_change": {
+        "percent": -1.3559420545623497,
+        "clusters": 2,
+        "ci95_percent": [
+          -2.632932737348593,
+          -0.06220335573980082
+        ],
+        "stage_adjusted_ci_percent": [
+          -5.144328747670433,
+          2.583746859562549
+        ]
+      }
+    }
+  ],
+  "performance_acceptance": "inconclusive_stage_adjusted_CI_includes_zero",
+  "production_promoted": false,
+  "pilot_evidence": "performance/snapshots/dma-index-rows-20261211/README.md"
+}

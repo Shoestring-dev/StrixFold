@@ -78,6 +78,7 @@ pub const Phase = enum(u16) {
     two_pair, // CUDA world 4: prompt2d's pair exchanges
     round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     prompt_idx, // prompt.zig indexer: the prefill indexer's row selections (TF_DS_IDX_SPLIT; not wired yet)
+    prompt_index, // opt-in query-row partition: selected int64 indices, always DMA-BUF
     test_only = 0xffff,
 };
 
@@ -85,7 +86,7 @@ pub const Phase = enum(u16) {
 /// (host_wait.zig), while a decode round's waits (round_*, draft_*) keep their spins on the round's critical path.
 pub fn promptPhase(p: Phase) bool {
     return switch (p) {
-        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head, .prompt_idx => true,
+        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head, .prompt_idx, .prompt_index => true,
         else => false,
     };
 }

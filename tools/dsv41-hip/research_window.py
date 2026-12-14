@@ -62,13 +62,13 @@ def terminate_owned(state):
             os.killpg(pid, signal.SIGKILL)
 
 
-def lifecycle(config, action, run=None):
+def lifecycle(config, action, run=None, tools=TOOLS):
     env = os.environ.copy()
     env['TF_SERVE_CONF'] = str(config)
     env.pop('RUN_ID', None)
     if run:
         env['RUN_ID'] = run
-    return (['bash', '-c', 'source "$HOME/tfp/env.sh"; exec ./first_light.sh "$1"', 'lifecycle', action], TOOLS, env)
+    return (['bash', '-c', 'source "$HOME/tfp/env.sh"; exec ./first_light.sh "$1"', 'lifecycle', action], Path(tools), env)
 
 
 def invoke(args, log, timeout, cwd=None, env=None, state=None):
@@ -197,13 +197,18 @@ class Window:
         update(self.path, operation=name)
         invoke(args, self.path.with_name(self.path.stem+'-'+name+'.log'), min(timeout,left), cwd, env, self.path)
 
-    def start(self, config, rid):
+    def start(self, config, rid, launcher=None):
         config = Path(config).resolve()
         if not config.is_relative_to((self.root/'config').resolve()):
             raise ValueError('Only private investigation configs may be started')
+        if launcher is not None:
+            launcher = Path(launcher).resolve()
+            if not launcher.is_relative_to((self.root/'deploy').resolve()) or not (launcher/'first_light.sh').is_file():
+                raise ValueError('Candidate launcher must be inside an investigation bundle')
         s = json.loads(self.path.read_text())
         update(self.path, private_runs=s['private_runs']+[[str(config),rid]])
-        a,cwd,env = lifecycle(config,'up',rid)
+        # Recovery and stop continue using the immutable original launcher and recorded run/configuration.
+        a,cwd,env = lifecycle(config,'up',rid,tools=launcher if launcher is not None else TOOLS)
         self.run(a,'start-'+rid,180,cwd,env,minimum=120)
 
     def sample(self, rid):

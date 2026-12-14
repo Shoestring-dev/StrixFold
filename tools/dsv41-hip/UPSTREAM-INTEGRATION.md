@@ -1,5 +1,7 @@
 # Integration of orenaksakal/StrixFold, 2026-12-10
 
+Latest index-row pilot: [DMA-on measured results](DMA-INDEX-ROWS-RESULTS.md). Same-artifact off/on observed +1.375% at131K; stricter confidence remains inconclusive. Original references and historical tables below are unchanged.
+
 The source merge imports [orenaksakal/StrixFold main at 1a221753](https://github.com/orenaksakal/StrixFold/commit/1a221753e3d335500e265542a8c7b51222f464b8)
 into `jmejiaperez`, starting from a5f68799def8235ab1b3bb9eff74274dc61fefd9.
 The common ancestor is 89dd6b715f69d6d56035bcca03f87a040d91db54.
@@ -142,3 +144,5 @@ cache boundaries, eight streams, vision and API behavior before timed DMA-off/on
 comparisons. The incoming `HEAD_ARGMAX=check` provides an additional decode
 head comparison. Qualify prompt `spin` and `mwaitx` separately; the restricted
 host validation has not established the new wait mode's latency guarantee.
+
+The subsequent opt-in [index-row experiment](DMA-INDEX-ROWS.md) targets replicated long-context scoring. It remains unqualified and off by default; the active 7c deployment and original performance tables are unchanged.

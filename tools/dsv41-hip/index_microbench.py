@@ -83,11 +83,22 @@ class Hip:
         for m in reversed(self.modules):self.call('hipModuleUnload',m)
 
 
-def make_inputs(rows,n,seed=404,edges=False):
+def make_inputs(rows,n,seed=404,edges=False,query_qd=False):
     rng=random.Random(seed+rows+n)
     # Exactly representable finite BF16 values, mixed signs and zero.
     values=[0x0000,0x3D80,0x3E00,0x3E80,0x3F00,0x3F40,0x3F80,0xBD80,0xBE80,0xBF00,0x3EF3,0x3F35,0xBE4B,0xBF17]
-    q=array('H',(rng.choice(values)for _ in range(rows*32*128))).tobytes()
+    if query_qd:
+        # Production fp4QdP2 stores quantize/dequantize results as BF16, not packed FP4 queries.
+        # One common power-of-two scale per 32 elements; q still has an 8192-byte row stride.
+        fp4=(0x0000,0x3F00,0x3F80,0x3FC0,0x4000,0x4040,0x4080,0x40C0)
+        quantized=array('H')
+        for _ in range(rows*32*128//32):
+            offset=(rng.choice((122,125,127,129,132))-127)<<7
+            for _ in range(32):
+                code=rng.randrange(16);magnitude=code&7
+                quantized.append((fp4[magnitude]+(offset if magnitude else 0))|((code&8)<<12))
+        q=quantized.tobytes()
+    else:q=array('H',(rng.choice(values)for _ in range(rows*32*128))).tobytes()
     w=array('H',(rng.choice(values)for _ in range(rows*32))).tobytes()
     codes=rng.randbytes(n*64)
     scales=rng.randbytes(n*4).translate(bytes(118+i%7 for i in range(256)))
@@ -150,10 +161,31 @@ def cpu_bound(raw,inputs,rows,n,flags):
     return {'elements':checked,'max_error_over_fp32_bound':worst}
 
 
+def require_idle_gpu(device=Path('/sys/class/drm/card0/device'), proc=Path('/proc')):
+    """The advisory lock alone is insufficient when a running engine has lost its helper."""
+    available = int(next(line.split()[1] for line in (proc/'meminfo').read_text().splitlines()
+                         if line.startswith('MemAvailable:'))) * 1024
+    gtt = int((device/'mem_info_gtt_used').read_text())
+    if available < 8 * 2**30 or gtt >= 2 * 2**30:
+        raise RuntimeError('GPU microbenchmark refused: model/device memory is resident or available memory is below 8 GiB')
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            executable = (entry/'exe').readlink().name
+        except OSError:
+            continue
+        if executable in ('tf-dsv41-lanes', 'tensorfold-native'):
+            raise RuntimeError('GPU microbenchmark refused: an inference engine is still running')
+    return dict(available_bytes=available, gtt_bytes=gtt)
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--variants',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--reps',type=int,default=5)
-    p.add_argument('--targets',default='120,240,480,960');args=p.parse_args()
+    p.add_argument('--targets',default='120,240,480,960')
+    p.add_argument('--correctness-only',action='store_true',help='Run only small parity/mask/bounds cases, without production-size buffers or event timings')
+    args=p.parse_args()
     if not 1<=args.reps<=15:raise ValueError('reps outside bounded range')
     targets=[int(x)for x in args.targets.split(',')];assert all(1<=x<=3840 for x in targets)
     specs=json.loads(args.variants.read_text());assert specs[0]['label']=='reference'
@@ -164,14 +196,18 @@ def main():
     # Nonblocking: never wait behind or share a GPU with the production model.
     with open('/var/tmp/halo-gpu.lock','a')as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        idle = require_idle_gpu()
         h=Hip();records=[]
         with args.output.open('x')as out:
             def emit(r):out.write(json.dumps(r)+'\n');out.flush();print(json.dumps(r),flush=True);records.append(r)
             try:
                 variants=[h.load(s)for s in specs]
-                emit({'kind':'identity','pid':os.getpid(),'variants':[{k:v for k,v in x.items()if k!='fn'}for x in variants]})
-                for rows,n,flags,edges in [(1,17,0,False),(9,73,3,False),(17,65,1,False),(33,257,3,False),(5,130,0,True),(19,193,3,True)]:
-                    inputs=make_inputs(rows,n,edges=edges)
+                emit({'kind':'identity','idle_gpu_preflight':idle,'pid':os.getpid(),'variants':[{k:v for k,v in x.items()if k!='fn'}for x in variants]})
+                cases=[(1,17,0,False,False),(9,73,3,False,False),(17,65,1,False,False),
+                       (33,257,3,False,False),(5,130,0,True,False),(19,193,3,True,False),
+                       (5,130,0,False,True),(17,65,1,False,True),(9,73,3,False,True)]
+                for rows,n,flags,edges,query_qd in cases:
+                    inputs=make_inputs(rows,n,edges=edges,query_qd=query_qd)
                     bufs=[h.buffer(len(b),b)for b in inputs];output=h.buffer(rows*n*(8 if flags&1 else 4));maxima=h.buffer(rows*((n+63)//64)*8)
                     a=Args(*[b[1]for b in bufs],output[1],maxima[1],rows,n,(n+63)//64,flags)
                     vis=array('q');vis.frombytes(inputs[-1]);reference=None
@@ -197,9 +233,31 @@ def main():
                             if flags&3==3:
                                 tm=h.download(maxima)
                                 assert tm[row*a.nt*8:(row+1)*a.nt*8]==reference[1][row*a.nt*8:(row+1)*a.nt*8],'row tile maxima'
+                    # The new TP2 path uses contiguous half-row views. Check the exact query/weight/visibility
+                    # offsets, uneven tails and tile maxima against one full-row launch before any timing claim.
+                    for v in variants:
+                        h.call('hipMemset',output[1],0x5A,output[2])
+                        h.call('hipMemset',maxima[1],0x5A,maxima[2])
+                        half=(rows+1)//2
+                        for first,last in ((0,half),(half,rows)):
+                            if first==last:continue
+                            part=Args.from_buffer_copy(a)
+                            part.q+=first*32*128*2;part.w+=first*32*2;part.vis+=first*8
+                            part.out+=first*n*item;part.tmax+=first*a.nt*8;part.rows=last-first
+                            groups=(part.rows+v['rows_per_group']-1)//v['rows_per_group']
+                            h.launch(v,part,max(1,min(a.nt,240//groups)))
+                        h.call('hipDeviceSynchronize')
+                        assert h.download(output)==reference[0],'TP2 half-row scores/keys differ'
+                        if flags&3==3:assert h.download(maxima)==reference[1],'TP2 half-row tile maxima differ'
+                        for b in bufs+[output,maxima]:h.guards(b)
                     bound=cpu_bound(reference[0],inputs,rows,n,flags)if not edges else None
-                    emit({'kind':'correctness','rows':rows,'n':n,'flags':flags,'edge_scales':edges,'exact':True,'cpu_bound':bound})
+                    emit({'kind':'correctness','rows':rows,'n':n,'flags':flags,'edge_scales':edges,
+                          'query_format':'fp4_qd_bf16'if query_qd else'bf16',
+                          'tp2_partition_exact':True,'exact':True,'cpu_bound':bound})
                     h.release_buffers()
+                if args.correctness_only:
+                    emit({'kind':'complete','passed':True,'correctness_only':True})
+                    return
                 # Full production-sized compressed prefixes with bounded score workspace.
                 for rows,n in [(512,8192),(256,32768),(128,131072),(64,262144),(32,524224)]:
                     inputs=make_inputs(rows,n);bufs=[h.buffer(len(b),b)for b in inputs]
