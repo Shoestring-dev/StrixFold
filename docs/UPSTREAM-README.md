@@ -118,6 +118,7 @@ The binary's `capabilities --json` response lists its supported flags and platfo
 | `--loop-guard` | Close a short repeated reasoning cycle where the engine supports it. |
 | `--no-drafts` | Produce the plain reference through the same engine. |
 | `--keep-warm SECONDS` | Keep the Metal GPU active while idle for this long after a request, default 900; zero disables it. |
+| `--sse-keepalive SECONDS` | Write an SSE `: keepalive` comment when a stream is silent this long, default 25; zero disables it. `TENSORFOLD_SSE_KEEPALIVE` sets it when the flag is absent. |
 | `--parallel N` | Admit up to N requests where the engine shares lanes; `auto` is the default. |
 | `--prompt-cache-gib GIB` | Flash Next and GLM retained-prefix budget; zero disables retention. |
 | `--prompt-cache-over-cap` | Permit an explicit Flash Next prefix budget above its default allowance. |

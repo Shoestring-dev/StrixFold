@@ -97,9 +97,9 @@ serve_load() {
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
-  # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
+  # the SSE keepalive (rank 0; empty: the server's own 25 s default; 0: off)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
-    die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
+    die "SSE_KEEPALIVE must be a whole number of seconds (empty: the server's 25 s default; 0: off), not $SSE_KEEPALIVE"
   # sf-disk (off unless PROMPT_DISK_GIB > 0): it writes what the memory tier keeps, so that must be on
   [[ $PROMPT_DISK_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "PROMPT_DISK_GIB must be a number of GiB (0: off), not $PROMPT_DISK_GIB"
   if serve_disk_on; then
@@ -316,6 +316,8 @@ serve_cmd() {
     [ -z "$MAX_IMAGES" ] || SERVE_CMD+=(--vision-max-images "$MAX_IMAGES")
     # (0: the flag is left out, the argv of a build without it)
     [ "$IMAGE_MEMO" = 0 ] || SERVE_CMD+=(--vision-image-memo "$IMAGE_MEMO")
+    # (empty: the flag is left out, the server's 25 s default; 0: off)
+    [ -z "${SSE_KEEPALIVE:-}" ] || SERVE_CMD+=(--sse-keepalive "$SSE_KEEPALIVE")
   else
     serve_lanes_cmd
     [ -n "${LOGITS_SHA:-}" ] && SERVE_CMD+=(--logits-sha "$LOGITS_SHA")
