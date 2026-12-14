@@ -1,0 +1,10 @@
+{
+ "id": "invoice-two-files",
+ "prompt": "This small invoice package has two bugs, one in report.py and one in money.py. invoice_lines() must return one line per item, including the last one. format_cents() must always show two decimal places, so 5 cents is $0.05 and 1205 cents is $12.05. invoice_total() is already correct. Fix both files, run the tests, and stop when they pass.",
+ "tools": ["read_file", "write_file", "run_tests"],
+ "max_steps": 12,
+ "timeout_s": 240,
+ "test_timeout_s": 30,
+ "test": ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+ "grade": ["python3", "{task}/hidden/test_invoice_hidden.py", "{workspace}"]
+}

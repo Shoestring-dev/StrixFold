@@ -139,9 +139,9 @@ serve_load() {
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
     die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB up to 65536 (empty or 0: none), not $ENGRAM_ROW_CACHE_MIB"
-  # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
+  # the SSE keepalive (rank 0; empty: the server's own 25 s default; 0: off)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
-    die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
+    die "SSE_KEEPALIVE must be a whole number of seconds (empty: the server's 25 s default; 0: off), not $SSE_KEEPALIVE"
   # sf-disk (off unless PROMPT_DISK_GIB > 0): it writes what the memory tier keeps, so that must be on
   [[ $PROMPT_DISK_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "PROMPT_DISK_GIB must be a number of GiB (0: off), not $PROMPT_DISK_GIB"
   if serve_disk_on; then
@@ -292,6 +292,10 @@ serve_env() {
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # forked graph branches (L2_PREFETCH, HC_SIDE, ATTN_SIDE) overlap the main stream only with HIP's segment scheduling
   if [ "$L2_PREFETCH" = 1 ] || [ "$HC_SIDE" = 1 ] || [ "$ATTN_SIDE" = 1 ] || [ "$SHARED_OVERLAP" = 1 ]; then SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1); fi
+  [ -n "${GRAPH_CAP:-}" ] && SERVE_ENV+=(TF_DS_GRAPH_CAP="$GRAPH_CAP")
+  [ -n "${LOAD_PREFETCH:-}" ] && SERVE_ENV+=(TF_DS_LOAD_PREFETCH="$LOAD_PREFETCH")
+  # the prefetch's forked stream overlaps the graph's main branch only with HIP's segment scheduling (a debug variable)
+  [ "$L2_PREFETCH" = 1 ] && SERVE_ENV+=(DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1)
   # the split doubles Chunk's cap-independent buffers (+474 MB at 16K, +0.62-0.68 GiB per rank at 63,488): serve.conf keeps it on (PREFILL_SPLIT_LARGE=1); LARGE=0 clears it above 16384
   if [ -n "${PREFILL_SPLIT:-}" ] && [ "$PREFILL_SPLIT" != 0 ] && [ "$CONTEXT" -gt 16384 ] && [ "${PREFILL_SPLIT_LARGE:-0}" != 1 ]; then
     echo "serve_lib: PREFILL_SPLIT off at CONTEXT $CONTEXT (> 16384, arena cost unmeasured; PREFILL_SPLIT_LARGE=1 keeps it)" >&2
@@ -311,6 +315,8 @@ serve_env() {
   [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
   [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
   [ -n "${COPY_CORPUS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TENSORFOLD_COPY_CORPUS="$COPY_CORPUS")
+  # the prefill indexer's row split (both ranks alike; off when empty): the spike refuses eligible chunks, never serves
+  [ -n "${IDX_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_IDX_SPLIT="$IDX_SPLIT")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
@@ -382,6 +388,8 @@ serve_cmd() {
     [ -z "$MAX_IMAGES" ] || SERVE_CMD+=(--vision-max-images "$MAX_IMAGES")
     # (0: the flag is left out, the argv of a build without it)
     [ "$IMAGE_MEMO" = 0 ] || SERVE_CMD+=(--vision-image-memo "$IMAGE_MEMO")
+    # (empty: the flag is left out, the server's 25 s default; 0: off)
+    [ -z "${SSE_KEEPALIVE:-}" ] || SERVE_CMD+=(--sse-keepalive "$SSE_KEEPALIVE")
   else
     serve_lanes_cmd
     [ -n "${LOGITS_SHA:-}" ] && SERVE_CMD+=(--logits-sha "$LOGITS_SHA")

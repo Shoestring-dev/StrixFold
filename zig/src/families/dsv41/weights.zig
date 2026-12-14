@@ -8,6 +8,7 @@ const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
 const edit_mod = @import("edit.zig");
+const prefetch = @import("prefetch.zig");
 const dio = @import("core").direct_io;
 const load_ring = @import("load_ring.zig");
 
@@ -152,6 +153,16 @@ pub const Source = union(enum) {
             .shards => |sh| try checkpoint.read(sh, key, out),
         }
     }
+
+    /// The entry's [offset, end) in the one file it comes from; null for the checkpoint's shards.
+    pub fn extent(s: Source, key: []const u8) ?[2]u64 {
+        const c = switch (s) {
+            .cache => |x| x,
+            .shards => return null,
+        };
+        const e = c.index.get(key) orelse return null;
+        return .{ e.offset, e.offset + e.bytes };
+    }
 };
 
 /// Trellis int16 [kt, nt, w16] as int32 words [nt / 8, kt, 8, w16 / 2] (linear.py strips): each 128-column block's
@@ -261,8 +272,10 @@ const Loader = struct {
     entry_bytes: u64 = 0,
     entry_ns: u64 = 0,
     trace: bool = false, // TF_DS_LOAD_TRACE: a line for every layer's experts
+    pf: ?*prefetch.Prefetch = null, // the read-ahead threads (TF_DS_LOAD_PREFETCH); stopped in deinit
 
     fn deinit(L: *Loader) void {
+        if (L.pf) |p| p.stop();
         if (L.stream) |s| s.synchronize() catch {};
         if (L.ring) |*r| r.deinit();
         if (L.stream) |*s| s.deinit();
@@ -382,11 +395,19 @@ const Loader = struct {
         }
         const t0 = nowNs();
         try L.host.resize(L.gpa, try L.src.size(key));
+        L.reached(key);
         try L.src.read(key, L.host.items);
         L.entry_ns += nowNs() - t0;
         L.entry_reads += 1;
         L.entry_bytes += L.host.items.len;
         return L.host.items;
+    }
+
+    /// Where the loader is reading, for the read-ahead (it stays a window behind this; it only reads the one file).
+    fn reached(L: *const Loader, key: []const u8) void {
+        const p = L.pf orelse return;
+        const x = L.src.extent(key) orelse return;
+        p.reach(x[1]);
     }
 
     /// The entry's bytes in the span, when it lies inside it.
@@ -432,6 +453,8 @@ const Loader = struct {
             .shards => return,
         };
         if (hi <= lo or hi - lo > max_span) return;
+        // the pool skips these bytes (it plans from the index alone); the loader's own position still moves to hi
+        if (L.pf) |p| p.reach(hi);
         const direct = try L.directCache();
         const base = std.mem.alignBackward(u64, lo, dio.alignment);
         const need = dio.span(lo, @intCast(hi - lo));
@@ -450,6 +473,15 @@ const Loader = struct {
 
     fn endSpan(L: *Loader) void {
         L.span = &.{};
+    }
+
+    /// The pool that preads the cache's entries ahead of this loader (TF_DS_LOAD_PREFETCH, 0 to turn it off).
+    fn readAhead(L: *Loader) void {
+        const c = switch (L.src) {
+            .cache => |x| x,
+            .shards => return,
+        };
+        L.pf = prefetch.start(L.gpa, c.file.handle, c.index);
     }
 
     /// plain(name, dtype).cuda(): the entry as it is.
@@ -959,6 +991,7 @@ pub fn loadWith(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Co
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .expert_strips = expert_strips, .ring_on = ring_on, .trace = trace };
     defer L.deinit();
+    L.readAhead();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);

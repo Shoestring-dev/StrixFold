@@ -45,9 +45,13 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
     loop_guard: bool = false,
+    /// DROP_REASONING_HISTORY=1 (--drop-reasoning-history): an assistant turn's replayed thinking never reaches the
+    /// template. A reply's own reasoning is unaffected.
+    drop_reasoning_history: bool = false,
     /// Seconds the idle keepalive runs after the last request ends (0: off).
     keep_warm_s: i64 = 900,
-    /// TENSORFOLD_SSE_KEEPALIVE (s): a stream silent this long (a long prefill) sends an SSE comment; 0: never.
+    /// --sse-keepalive or TENSORFOLD_SSE_KEEPALIVE (s): a stream silent this long (a long prefill) sends an SSE
+    /// comment; 0: never. serve.zig resolves the flag over the environment over its 25 s default.
     sse_keepalive_ms: u32 = 0,
     dashboard: bool = false,
     /// Sampling when a request names none (generation_config.json and the serve flags), or null for greedy.

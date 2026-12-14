@@ -14,6 +14,7 @@ pub const vision = @import("vision.zig");
 pub const pil = @import("pil.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const weights = @import("weights.zig");
+pub const prefetch = @import("prefetch.zig");
 pub const engram_io = @import("engram_io.zig");
 pub const engram_cache = @import("engram_cache.zig");
 pub const engram_aio = @import("engram_aio.zig");
@@ -75,6 +76,7 @@ test {
     refAll(engram);
     refAll(checkpoint);
     refAll(weights);
+    refAll(prefetch);
     refAll(engram_io);
     refAll(engram_aio);
     refAll(link);

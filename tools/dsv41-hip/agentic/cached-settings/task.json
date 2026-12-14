@@ -1,0 +1,10 @@
+{
+ "id": "cached-settings",
+ "prompt": "loader.py caches parsed settings per path. Its test suite fails, but only once the tests actually run. load_settings() must return a fresh copy every call: changing the returned lists (appending to one, or replacing a key's list) must not change what a later load returns. The cache itself may stay, and reset_cache() must still make the next load read the file again. Fix loader.py, run the tests, and stop when they pass.",
+ "tools": ["read_file", "write_file", "run_tests"],
+ "max_steps": 10,
+ "timeout_s": 180,
+ "test_timeout_s": 30,
+ "test": ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+ "grade": ["python3", "{task}/hidden/test_loader_hidden.py", "{workspace}"]
+}

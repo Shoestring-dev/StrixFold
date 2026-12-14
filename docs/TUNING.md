@@ -61,6 +61,20 @@ same short floor (`TCP_RTO_MIN_US=8000`) on a socket carrying 42 MB prompt excha
 stalled: the receiver ended 3–7 MB short and hit its deadline. The fix is a short floor for the small messages
 (`COLL_RTO_MIN_US=8000`) and a 200 ms floor during bulk phases.
 
+## Storage
+
+The Engram tables are read while a prompt is read, so where they live matters more than their size suggests.
+
+- **Keep the Engram tables on the box's internal NVMe, not a USB4 enclosure.** A sibling two-box recipe measured one
+  rank's Engram reads at 293.6 µs per 4 KiB from a USB4 enclosure and 76.7 µs from internal PCIe NVMe; moving that
+  rank's tables to internal NVMe took its cold prefill from 1,025 to 2,281 tok/s (2.22×), replies unchanged.
+  `ENGRAM_DIR` in `serve.conf` is the path to check on each box.
+- The checkpoint and the prompt cache (`PROMPT_DISK_DIR`) also stream from disk, and the same rule applies, but the
+  Engram sits on the prompt's critical path: it is read for every prompt, not once at load.
+- Provenance: measured on two NVIDIA DGX Sparks, not on this pair. Treat it as the first thing to try when prompt
+  reading sits below the published 1,543 tok/s, and compare the prompt-reading rows of
+  [RESULTS](../tools/dsv41-hip/RESULTS.md) before and after.
+
 ## Power
 
 The boxes serve at the default balanced power setting. The CPU's performance setting is faster: DwarfStar went from

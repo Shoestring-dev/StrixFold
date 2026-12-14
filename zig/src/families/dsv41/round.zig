@@ -1280,26 +1280,49 @@ fn gatherUsesRing(e: *const Engine) bool {
 /// The rounds' stretches as CUDA graphs (the served graph.py: one capture a rows and context bucket, the round cut
 /// before each Engram layer, whose rows the host reads between the stretches): a stretch is captured the first time
 /// its (rows, bucket, stretch) comes up and replayed after, with what it leaves. The same launches with the same
-/// arguments as the eager round, so the same bytes.
+/// arguments as the eager round, so the same bytes. Past TF_DS_GRAPH_CAP the least recently replayed goes.
 pub const Graphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
-    /// Since open: stretches captured, stretches run from a capture, stretches run eagerly in a forced-eager round.
+    /// Since open: stretches captured, stretches run from a capture, stretches run eagerly in a forced-eager round,
+    /// stretches destroyed and dropped from the cache to stay under the cap.
     captured: u64 = 0,
     replayed: u64 = 0,
     eager: u64 = 0,
+    evicted: u64 = 0,
     rounds: u64 = 0,
     /// TF_DS_GRAPHS_EAGER=N (every rank alike): every Nth round runs its stretches eagerly instead of from their graphs
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
+    /// TF_DS_GRAPH_CAP=N (both ranks alike): the stretches kept captured at once (128), the least recently replayed
+    /// destroyed when a capture would pass it; 0: no bound. A stretch evicted is captured again by the next round that
+    /// wants it, so the bound costs capture time and never bytes of output. Without it the cache grows for the
+    /// process's lifetime in device memory plus its host objects: a sibling fork's rank 0 was killed by its memory
+    /// watchdog after days of chat, holding every (rows, bucket, stretch) it had ever run.
+    cap: usize = default_cap,
+    /// The replay order, no clock: each capture or replay takes the next value, its entry keeping it.
+    ticks: u64 = 0,
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
-    const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
+    /// `last`: the tick of its capture or latest replay (the one evicted is the smallest).
+    const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry, last: u64 };
 
-    pub fn init(gpa: std.mem.Allocator) Graphs {
-        return .{ .gpa = gpa };
+    /// TF_DS_GRAPH_CAP unset: the hot set of a serving pair, a round's few buckets across its row counts, with room
+    /// for a second stream's.
+    pub const default_cap = 128;
+
+    pub fn init(gpa: std.mem.Allocator) error{BadSetting}!Graphs {
+        return .{ .gpa = gpa, .cap = try capOf(if (std.c.getenv("TF_DS_GRAPH_CAP")) |v| std.mem.span(v) else null) };
     }
 
+    /// TF_DS_GRAPH_CAP's value: unset is the default, 0 no bound, else a count; a non-number refused as the other
+    /// switches of a rank's startup are (Model.open's BadSetting).
+    fn capOf(v: ?[]const u8) error{BadSetting}!usize {
+        const text = v orelse return default_cap;
+        return std.fmt.parseInt(usize, text, 10) catch error.BadSetting;
+    }
+
+    /// Every exec still captured (an evicted one went at its eviction), then the map.
     pub fn deinit(g: *Graphs) void {
         var it = g.map.valueIterator();
         while (it.next()) |en| en.exec.deinit();
@@ -1317,6 +1340,7 @@ pub const Graphs = struct {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
             g.replayed += 1;
+            en.last = g.bump();
             cy.* = en.end;
             rd.kk = cy.kk;
             rd.has_cand = cy.has_cand;
@@ -1336,9 +1360,41 @@ pub const Graphs = struct {
         defer graph.deinit();
         var exec = try graph.instantiate();
         errdefer exec.deinit();
-        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.* });
+        try g.map.put(g.gpa, key, .{ .exec = exec, .start = start, .end = cy.*, .last = g.bump() });
         g.captured += 1;
+        g.evict();
         try exec.launchOn(e.s);
+    }
+
+    /// Drops the least recently replayed captures while the cache is over its cap (0: never). The capture just made
+    /// carries the newest tick, so it is never the one; an evicted stretch is captured again by the next round that
+    /// wants it, its exec's device addresses belonging to the round's buffers, which outlive it. HIP defers a destroyed
+    /// exec's release until its pending launches finish (a sync point), so the drop shows in the watchdog's memory then.
+    fn evict(g: *Graphs) void {
+        while (g.cap > 0 and g.map.count() > g.cap) {
+            const k = g.victim() orelse return;
+            var gone = g.map.fetchRemove(k) orelse return;
+            gone.value.exec.deinit();
+            g.evicted += 1;
+        }
+    }
+
+    /// The key captured or replayed longest ago (the first captured when none was replayed): null when empty.
+    fn victim(g: *const Graphs) ?Key {
+        var best: ?Key = null;
+        var at: u64 = std.math.maxInt(u64);
+        var it = g.map.iterator();
+        while (it.next()) |en| if (best == null or en.value_ptr.last < at) {
+            best = en.key_ptr.*;
+            at = en.value_ptr.last;
+        };
+        return best;
+    }
+
+    /// The next replay-order tick.
+    fn bump(g: *Graphs) u64 {
+        g.ticks += 1;
+        return g.ticks;
     }
 };
 
@@ -1915,4 +1971,37 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
+}
+
+test "TF_DS_GRAPH_CAP: the cache's bound, 0 uncapped, a non-number refused" {
+    try std.testing.expectEqual(Graphs.default_cap, try Graphs.capOf(null));
+    try std.testing.expectEqual(@as(usize, 0), try Graphs.capOf("0"));
+    try std.testing.expectEqual(@as(usize, 32), try Graphs.capOf("32"));
+    try std.testing.expectError(error.BadSetting, Graphs.capOf("many"));
+    try std.testing.expectError(error.BadSetting, Graphs.capOf(""));
+    try std.testing.expectError(error.BadSetting, Graphs.capOf("-1"));
+}
+
+test "the graph cache's victim is the least recently replayed, never the newest capture" {
+    const gpa = std.testing.allocator;
+    var g: Graphs = .{ .gpa = gpa, .cap = 2, .ticks = 10 }; // the fake stamps below are 1..3
+    defer g.map.deinit(gpa);
+    // The entries' execs are never launched or destroyed here: the test decides which one would go.
+    const fake = struct {
+        fn entry(last: u64) Graphs.Entry {
+            return .{ .exec = undefined, .start = undefined, .end = undefined, .last = last };
+        }
+    };
+    const a: Graphs.Key = .{ .rows = 1, .bucket = 1024, .stretch = 0 };
+    const b: Graphs.Key = .{ .rows = 1, .bucket = 1024, .stretch = 1 };
+    const c: Graphs.Key = .{ .rows = 1, .bucket = 2048, .stretch = 0 };
+    for ([_]Graphs.Key{ a, b, c }, 1..) |k, last| try g.map.put(gpa, k, fake.entry(last));
+    try std.testing.expectEqual(a, g.victim().?); // the first captured
+    g.map.getPtr(a).?.last = g.bump(); // a replayed
+    try std.testing.expectEqual(b, g.victim().?);
+    g.map.getPtr(b).?.last = g.bump();
+    try std.testing.expectEqual(c, g.victim().?); // not the newest replay
+    const d: Graphs.Key = .{ .rows = 2, .bucket = 1024, .stretch = 0 };
+    try g.map.put(gpa, d, fake.entry(g.bump())); // the capture that passes the cap
+    try std.testing.expectEqual(c, g.victim().?); // nor the capture just made
 }

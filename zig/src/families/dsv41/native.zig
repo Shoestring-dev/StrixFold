@@ -329,6 +329,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.BadWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split (CUDA builds): set TF_TP_WORLD=2, or 4 on CUDA",
         error.NotPortedYet => "this request reaches a path the port does not have yet (the engine's log names its site)",
+        error.IndexerSplitNotWired => "TF_DS_IDX_SPLIT is a spike: the prefill indexer's row split has no selection gather yet, so a prompt chunk ending at 131,072 tokens or later is refused; unset it (or keep prompts shorter)",
         error.NeedsTopK => "sampling with top_k off (the nucleus over the whole vocabulary) is not ported yet: send top_k from 1 to 56, or temperature 0",
         error.TooManyCandidates => "top_k above 56 is beyond this engine's sampler (top_k + 8 candidates, at most 64): send top_k from 1 to 56",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
@@ -373,6 +374,8 @@ test "refusals name what to set" {
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadWorld).?, "TF_TP_WORLD") != null);
     // a request that reaches an unported path is not told to change the ranks (U49)
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NotPortedYet).?, "TF_TP_WORLD") == null);
+    // the indexer split's spike refusal points at its own switch
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.IndexerSplitNotWired).?, "TF_DS_IDX_SPLIT") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NeedsTopK).?, "top_k") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.TooManyCandidates).?, "top_k") != null);
     try std.testing.expectEqual(@as(?[]const u8, null), explain(null, error.OutOfMemory));
