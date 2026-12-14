@@ -162,3 +162,15 @@ The 4 MiB per picture is the test's synthetic preparation; a full-size screensho
 pair is larger. The three tasks are a smoke test of the harness, not a model score. What each change does, and the
 loop and indexer-split work still to be wired, are in [CHANGES.md](../CHANGES.md) and
 [LOOP-PORT.md](LOOP-PORT.md).
+
+**After the December merge (`fb1be5c`).** The pair was deployed and run on 2026-12-14, same `hb.py` suite and server
+settings, run `20261214T051156Z`:
+
+| | One chat | code | prose | JSON | pp8k | pp32k |
+|---|---:|---:|---:|---:|---:|---:|
+| First run (cold graph cache) | 68.59 | 85.64 | 48.98 | 83.55 | 1,710.5 | 1,809.6 |
+| Second run (same server, warm) | 158.55 | 155.23 | 167.88 | 154.50 | 1,721.6 | 1,816.5 |
+
+Cold is within 1% of the 2026-12-12 row, so the merge's engine switches changed no steady-state score. The warm run
+is 2.3x cold because the round graph cache is populated; the old build's warm run was not taken, so the warm figure is
+not a merge gain. Eight chats were not re-run. Raw run: `~/tfp/run/serve/20261214T051156Z/first_light.json` on node1.

@@ -64,6 +64,21 @@ auto fill rounds), 4 streams / 1M context, the same `hb.py` six-prompt suite giv
 The 2026-12-10 table above is the published comparison; these are the current build's runs of the same suites. Raw
 runs `20261212T191605Z` (hb.py, fresh server) and `20261212T191739Z` (1-8 chats, cut-ins), deploy on `main`.
 
+### After the December merge (`fb1be5c`, 2026-12-14)
+
+Same `hb.py` suite and server settings, on a freshly started pair (run `20261214T051156Z`), then the same suite again
+on the same server:
+
+| | One chat | Prompt reading 8K | Prompt reading 32K | Eight chats |
+|---|---:|---:|---:|---:|
+| First run (cold graph cache) | 68.6 tok/s | 1,710.5 tok/s | 1,809.6 tok/s | not run |
+| Second run (same server, warm) | **158.6 tok/s** | 1,721.6 tok/s | 1,816.5 tok/s | not run |
+
+Cold is within 1% of the 2026-12-12 row (68.0 / 1,721 / 1,814.7): the merge changes no steady-state path, which is
+what the code review predicted. The warm run is 2.3x the cold one because the round graph cache is populated; that is
+the engine's existing warm-up, not a gain of this merge (the old build's warm run was not taken). The one-chat cold
+split is code 85.64 / prose 48.98 / JSON 83.55. Eight chats were not re-run on this build.
+
 ### December 2026: this tree, measured
 
 These are protocol and host-memory numbers measured in this tree, not decode speed. The speed tables above are the
