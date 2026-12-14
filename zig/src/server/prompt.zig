@@ -24,6 +24,7 @@ pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, t
 /// Render normalized messages without rejecting authenticated image placeholders a second time.
 fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool) errors.Refused![]const u32 {
     const normalized = try messages_mod.toolArguments(cx, messages, srv.dialect);
+    const replayed = try messages_mod.reasoningReplay(cx, normalized, srv.config.drop_reasoning_history);
     var problem: []const u8 = "";
     const options: model_text.RenderOptions = .{
         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
@@ -32,7 +33,7 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
         .reasoning_effort = if (thinking) effort else null,
         .reasoning_effort_value = if (thinking) srv.effortValue(effort) else null,
     };
-    var ids = srv.text.renderIds(cx.a, normalized, options, &problem) catch |e| switch (e) {
+    var ids = srv.text.renderIds(cx.a, replayed, options, &problem) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Template => return cx.fail(.server, "{s}", .{problem}),
     };

@@ -45,6 +45,9 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
     loop_guard: bool = false,
+    /// DROP_REASONING_HISTORY=1 (--drop-reasoning-history): an assistant turn's replayed thinking never reaches the
+    /// template. A reply's own reasoning is unaffected.
+    drop_reasoning_history: bool = false,
     /// Seconds the idle keepalive runs after the last request ends (0: off).
     keep_warm_s: i64 = 900,
     /// TENSORFOLD_SSE_KEEPALIVE (s): a stream silent this long (a long prefill) sends an SSE comment; 0: never.

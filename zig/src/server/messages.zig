@@ -416,6 +416,79 @@ fn place(cx: *Cx, out: *std.ArrayList(Value), instructions: *std.ArrayList(*json
 /// ``_normalize_tool_call_arguments``: call arguments as objects for templates; bad ones under ``_invalid_arguments``.
 /// DeepSeek-V4.1's encoder decodes a JSON string up to twice (``encode_arguments_to_dsml``), so double-encoded
 /// arguments reach their object there.
+/// The thinking a client replays. vLLM and LiteLLM's `hosted_vllm` provider send an assistant turn's thinking in
+/// `reasoning`, where this engine's template reads `reasoning_content`: a history that carries only the former renders
+/// an empty think block, and a long tool session stops thinking (a sibling fork measured 22 of 22 turns thinking with
+/// the field read, 6 of 22 without). `drop` hides replayed thinking from the template altogether: replaying every
+/// turn's reasoning made long agent runs drift into exactly repeating reasoning there, 3 of 6 replies looping to
+/// max_tokens against 0 of 6 with the field dropped. A reply's own reasoning is untouched either way.
+pub fn reasoningReplay(cx: *Cx, messages: Value, drop: bool) errors.Refused!Value {
+    if (messages != .array) return messages;
+    const touched = for (messages.array) |m| {
+        if (m != .object) continue;
+        const role = m.get("role") orelse continue;
+        if (role != .string or !std.mem.eql(u8, role.string, "assistant")) continue;
+        const alias = m.get("reasoning");
+        if (alias == null and m.get("reasoning_content") == null) continue;
+        if (drop) break true;
+        if (alias != null and alias.? == .string and m.get("reasoning_content") == null) break true;
+    } else false;
+    if (!touched) return messages;
+    const out = try cx.a.alloc(Value, messages.array.len);
+    for (messages.array, out) |m, *slot| {
+        slot.* = m;
+        if (m != .object) continue;
+        const role = m.get("role") orelse continue;
+        if (role != .string or !std.mem.eql(u8, role.string, "assistant")) continue;
+        const alias = m.get("reasoning");
+        if (drop) {
+            if (alias == null and m.get("reasoning_content") == null) continue;
+            const obj = try json.copyObject(cx.a, m.object);
+            _ = obj.orderedRemove("reasoning");
+            _ = obj.orderedRemove("reasoning_content");
+            slot.* = .{ .object = obj };
+            continue;
+        }
+        if (alias == null or alias.? != .string or m.get("reasoning_content") != null) continue;
+        // the alias stays in place too: a template written for it keeps reading it, this one now finds its own name
+        slot.* = .{ .object = try withField(cx, m.object, "reasoning_content", alias.?) };
+    }
+    return .{ .array = out };
+}
+
+test "an assistant turn's replayed reasoning is read where the template reads reasoning_content" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok", "reasoning": "check the file first"}, {"role": "user", "content": "go"}]
+    )).ok;
+    const out = try reasoningReplay(&cx, messages, false);
+    try std.testing.expectEqualStrings("check the file first", out.array[1].get("reasoning_content").?.string);
+    // the alias is kept, and a history with neither field is the same tree (nothing allocated)
+    try std.testing.expect(out.array[1].get("reasoning") != null);
+    const plain = (try json.parse(cx.a, "[{\"role\": \"assistant\", \"content\": \"ok\"}]")).ok;
+    try std.testing.expectEqual(plain, try reasoningReplay(&cx, plain, false));
+}
+
+test "reasoning replay: reasoning_content wins, drop hides both, a non-assistant turn is untouched" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const both = (try json.parse(cx.a,
+        \\[{"role": "assistant", "content": "ok", "reasoning": "alias", "reasoning_content": "canonical"}]
+    )).ok;
+    const kept = try reasoningReplay(&cx, both, false);
+    try std.testing.expectEqualStrings("canonical", kept.array[0].get("reasoning_content").?.string);
+
+    const dropped = try reasoningReplay(&cx, both, true);
+    try std.testing.expect(dropped.array[0].get("reasoning") == null and dropped.array[0].get("reasoning_content") == null);
+    try std.testing.expectEqualStrings("ok", dropped.array[0].get("content").?.string);
+
+    const user = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\", \"reasoning\": \"not mine\"}]")).ok;
+    try std.testing.expectEqual(user, try reasoningReplay(&cx, user, true));
+}
+
 pub fn toolArguments(cx: *Cx, messages: Value, dialect: Dialect) errors.Refused!Value {
     if (messages != .array) return messages;
     const out = try cx.a.alloc(Value, messages.array.len);

@@ -105,6 +105,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: TENSORFOLD_SSE_KEEPALIVE={s}: whole seconds (0: off)\n", .{t});
         return 1;
     } else 0;
+    const drop_reasoning = if (env(s, "DROP_REASONING_HISTORY")) |v| std.mem.eql(u8, v, "1") else args.drop_reasoning_history;
     const config: server_mod.Config = .{
         .served_name = s.served,
         .model_ids = ids.items,
@@ -115,6 +116,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .reasoning_effort = args.reasoning_effort,
         .thinking_budget = args.thinking_budget,
         .loop_guard = args.loop_guard,
+        .drop_reasoning_history = drop_reasoning,
         .keep_warm_s = args.keep_warm,
         .sse_keepalive_ms = std.math.mul(u32, keepalive_s, 1000) catch std.math.maxInt(u32),
         .default_sampling = s.sampling,
