@@ -147,7 +147,8 @@ fn imageIdentities(cx: *Cx, messages: Value, placeholder: []const u8, count: usi
 }
 
 /// Each image placeholder of the rendered prompt as its image's span (the vision family's prepare: the span's length and
-/// the payload the engine reads), the images in prompt order. Memo on: one log line of its lookups, refused or not.
+/// the payload the engine reads), the images in prompt order. A picture is prepared in scratch freed before the next,
+/// the request's arena keeping only its payload; memo on: one log line of its lookups, refused or not.
 fn spans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u8) errors.Refused!Rendered {
     var tally: image_memo.Tally = .{};
     const memo = srv.memo orelse return placeSpans(srv, cx, ids, images, &tally); // memo off: the tally is never read
@@ -166,6 +167,9 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
     const vision = srv.info.vision orelse return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
     var out: std.ArrayList(u32) = .empty;
     var placed: std.ArrayList(api.Image) = .empty;
+    // one picture's preparation at a time: emptied before the next, so a request holds one picture's scratch
+    var scratch: std.heap.ArenaAllocator = .init(srv.gpa);
+    defer scratch.deinit();
     const used = try cx.a.alloc(bool, images.len);
     @memset(used, false);
     var cursor: usize = 0;
@@ -186,7 +190,7 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
         if (k >= images.len or used[k]) return cx.refuse("image input: unknown or repeated image identity");
         used[k] = true;
         cursor = end + 1;
-        const pic = if (srv.memo) |memo| try memoized(srv.io, srv.gpa, memo, vision, cx, images[k], tally) else try prepared(vision, cx, images[k]);
+        const pic = if (srv.memo) |memo| try memoized(srv.io, &scratch, memo, vision, cx, images[k], tally) else try prepared(vision, &scratch, cx, images[k]);
         try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = pic.tokens, .bytes = pic.bytes, .source = pic.source, .digest = pic.digest });
         try out.appendNTimes(cx.a, vision.token, pic.tokens);
         // the limits refuse at the picture that crosses them, before any later one is decoded
@@ -203,25 +207,29 @@ fn placeSpans(srv: *Server, cx: *Cx, ids: []const u32, images: []const []const u
 /// A picture as its span carries it: the payload (`bytes`), or with the memo `source` for the encoder to prepare.
 const Picture = struct { tokens: u32, pixels: u64, bytes: []const u8, source: []const u8 = &.{}, digest: api.prompt_cache.Digest };
 
-/// The picture prepared here, its payload in the request's arena (the path without the memo).
-fn prepared(vision: api.Vision, cx: *Cx, source: []const u8) errors.Refused!Picture {
+/// The picture prepared here, its preparation in the request's scratch, emptied before the next picture, and only the
+/// payload copied into the request's arena (the path without the memo): the span carries the payload, not the decode's
+/// leftovers, so peak extra memory is one picture's, not every picture's.
+fn prepared(vision: api.Vision, scratch: *std.heap.ArenaAllocator, cx: *Cx, source: []const u8) errors.Refused!Picture {
+    _ = scratch.reset(.free_all); // the last picture's decode is freed before this one's, so the peak is one picture
     var problem: []const u8 = "";
-    const prep = vision.prepare(vision.ctx, cx.a, source, &problem) catch |e| switch (e) {
+    const prep = vision.prepare(vision.ctx, scratch.allocator(), source, &problem) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.BadImage => return cx.refuse(problem),
+        error.BadImage => return cx.refuse(try cx.a.dupe(u8, problem)), // the problem may live in the scratch
     };
+    const payload = try cx.a.alignedAlloc(u8, .@"16", prep.payload.len);
+    @memcpy(payload, prep.payload);
     // the digest once here: the prompt caches key the span by it on every turn that carries the picture
-    return .{ .tokens = prep.tokens, .pixels = prep.pixels, .bytes = prep.payload, .digest = api.prompt_cache.imageDigest(prep.payload) };
+    return .{ .tokens = prep.tokens, .pixels = prep.pixels, .bytes = payload, .digest = api.prompt_cache.imageDigest(payload) };
 }
 
-/// By the memo: a new picture is prepared into a scratch freed here, a known one not at all; the span holds the source.
-fn memoized(io: std.Io, gpa: std.mem.Allocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, source: []const u8, tally: *image_memo.Tally) errors.Refused!Picture {
+/// By the memo: a new picture is prepared into the request's scratch, a known one not at all; the span holds the source.
+fn memoized(io: std.Io, scratch: *std.heap.ArenaAllocator, memo: *image_memo.Memo, vision: api.Vision, cx: *Cx, source: []const u8, tally: *image_memo.Tally) errors.Refused!Picture {
     const k = image_memo.Memo.key(source);
     const known = memo.get(io, k);
     if (known != null) tally.hits += 1 else tally.misses += 1; // a refused picture is a miss
     const e = known orelse fresh: {
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
-        defer scratch.deinit();
+        _ = scratch.reset(.free_all); // the last picture's decode is freed before this one's
         var problem: []const u8 = "";
         const prep = vision.prepare(vision.ctx, scratch.allocator(), source, &problem) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
