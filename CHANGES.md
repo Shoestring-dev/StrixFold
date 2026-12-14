@@ -5,6 +5,24 @@ below is ours, made between 18 October and 13 November 2026 and released under A
 kernel module in `tools/m5-usb4/`, which is GPL-2.0. Upstream's LICENSE, LICENSES/ and THIRD_PARTY_NOTICES.md are
 unchanged; NOTICE gains one section at its end.
 
+## December 2026: adopted from the looped-DGX-Spark recipe
+
+Findings from a sibling fork of the same engine family (Jason Titus's recurrent-depth loop adapters and Mikehutu's
+two-Spark recipe), reviewed against this tree and adopted only where this fork lacked the behaviour. Nothing here
+rebases the fork or replaces its work.
+
+| Where | Change |
+|---|---|
+| `zig/src/server/messages.zig`, `prompt.zig`, `cli.zig`, `serve.zig` | an assistant turn's replayed thinking is read in `reasoning` as well as `reasoning_content`, and `--drop-reasoning-history` (`DROP_REASONING_HISTORY=1`) hides replayed thinking from the template. Replies' own reasoning unchanged |
+| `zig/src/server/serve.zig`, `cli.zig`, `sse_keepalive_test.zig` | the SSE keepalive is on by default at 25 s (`--sse-keepalive`, `TENSORFOLD_SSE_KEEPALIVE`), so a cold long prompt behind a proxy is not cut as an idle stream; `0` turns it off |
+| `zig/src/server/prompt.zig`, `image_scratch_test.zig` | each picture is prepared in one scratch arena emptied before the next; a request holds its payloads, not every picture's preparation |
+| `zig/src/families/dsv41/round.zig` | `TF_DS_GRAPH_CAP` bounds the round graph cache (default 128, LRU eviction, `0` uncapped) and the graphs' telemetry reports `evicted` |
+| `zig/src/families/dsv41/prefetch.zig`, `weights.zig` | `TF_DS_LOAD_PREFETCH` reads the rank cache ahead of the weight loader into the page cache; weighted entries and bytes are unchanged |
+| `zig/src/families/dsv41/indexer_split.zig`, `docs/INDEXER-SPLIT.md` | the prefill indexer's row split: tested partition math behind `TF_DS_IDX_SPLIT` (default off), the collective left as a TODO that refuses rather than running half a split |
+| `docs/LOOP-PORT.md`, `zig/src/families/dsv41/loop.zig` | the recurrent-depth loop's port map for this backend and a compiling skeleton; not wired into any build path |
+| `tools/dsv41-hip/agentic_eval.py`, `tools/dsv41-hip/AGENTIC.md` | a multi-turn tool-use eval harness with three real repo-fix tasks and a dry run against the local fake server; n=3, a smoke test, not a benchmark |
+| `docs/TUNING.md` | the Engram tables on internal NVMe (2.22x cold prefill on the sibling recipe's pair) |
+
 ## Added
 
 | Path | What it is |
