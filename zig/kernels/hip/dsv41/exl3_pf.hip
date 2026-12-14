@@ -789,7 +789,7 @@ __device__ void gu_body(const MoeView& a)
 // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
 // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
 // ypart[assignment] (fp32).
-template <int K, int NM>
+template <int K, int NM, bool ATOMIC = false>
 __device__ void down_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
@@ -799,6 +799,7 @@ __device__ void down_body(const MoeView& a)
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
     __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
     __shared__ int s_asg[NMAX];
+    __shared__ float s_wt[ATOMIC ? NMAX : 1];
     float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
 
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
@@ -822,7 +823,22 @@ __device__ void down_body(const MoeView& a)
     if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
     const int n = jb.n, RB = (n + 15) >> 4;
     const Ex ep = expert(a, jb.e);
-    if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
+    if (tid < NMAX)
+    {
+        if (tid < n)
+        {
+            const int asg = gp<const int>(a.order)[jb.first + tid];
+            if constexpr (ATOMIC)
+            {
+                s_asg[tid] = asg / (int) a.topk;
+                s_wt[tid] = a.engine ? gp<const float>(a.wts)[asg] : 1.0f;
+            }
+            else
+                s_asg[tid] = asg;
+        }
+        else
+            s_asg[tid] = -1;
+    }
 
     const int NT = (int) (a.H / 16), KT = (int) (a.I / 16);
     const int dstrip = sp * 2 + (wave >> 2);
@@ -874,14 +890,26 @@ __device__ void down_body(const MoeView& a)
                 for (int q = 0; q < 4; ++q) v[q] = cz[i][s2][lane * 4 + q];
                 fwht128(v, lane);
                 const h4 dsv4 = s2 ? dsv1 : dsv0;
-                AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
                 const f32x4 zv = (f32x4) {
                     v[0] * (HAD_SCALE * (float) dsv4[0]),
                     v[1] * (HAD_SCALE * (float) dsv4[1]),
                     v[2] * (HAD_SCALE * (float) dsv4[2]),
                     v[3] * (HAD_SCALE * (float) dsv4[3]),
                 };
-                __builtin_nontemporal_store(zv, reinterpret_cast<AS1 f32x4*>(out));
+                if constexpr (ATOMIC)
+                {
+                    const int tok = s_asg[row];
+                    const float w = s_wt[row];
+                    AS1 float* out = gp<float>(a.y) + (size_t) tok * a.ldy + sp * 256 + s2 * 128 + lane * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        __builtin_amdgcn_global_atomic_fadd_f32(out + q, zv[q] * w);
+                }
+                else
+                {
+                    AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
+                    __builtin_nontemporal_store(zv, reinterpret_cast<AS1 f32x4*>(out));
+                }
             }
         }
         lds_barrier();
@@ -1184,14 +1212,18 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine_range(tf_ds_exl3_pf_args a, unsigned first, unsigned rows) { pfmoe::combine_range_body(view_of(a), (int) first, (int) rows); }
 #define PF_EXPERTS_ENTRY_OCC2(KB, K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128>(view_of(a)); }
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, true>(view_of(a)); }
 #define PF_EXPERTS_ENTRY(KB, K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128>(view_of(a)); }
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, true>(view_of(a)); }
 PF_EXPERTS_ENTRY_OCC2(2, 4)
 PF_EXPERTS_ENTRY_OCC2(3, 6)
 PF_EXPERTS_ENTRY_OCC2(4, 8)

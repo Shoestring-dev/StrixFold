@@ -144,6 +144,7 @@ pub const Pf = struct {
     combine_range: ?gpu.Function = null,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
     down: [2][17]?gpu.Function = @splat(@splat(null)),
+    down_atomic: [2][17]?gpu.Function = @splat(@splat(null)),
 };
 
 /// exl3.pf_experts' one by-value argument (abi.h tf_ds_exl3_pf_args).
@@ -288,6 +289,37 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     try promptPfPrefix(pf, s, plan);
     try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+/// Fused atomic down path (default on for TP2 HIP): zeroes `out` once and runs down_atomic directly into
+/// `out[tok, d]`, eliminating the z[pick, d] DRAM round-trip and combine launch.
+pub fn promptPfAtomic(d_drv: *const gpu.Driver, pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    const i: usize = plan.args.i;
+    const d: usize = plan.args.d;
+    for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
+    for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down_atomic[plan.nm][k2] orelse return error.MissingKernel;
+    if (plan.args.accumulate == 0) {
+        try gpu.fill32Async(d_drv, s.handle, plan.args.out, 0, @as(usize, plan.args.r) * d);
+    }
+    try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
+    try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
+    if (pf.rot_jobs) |rj| {
+        const gtiles = (d / 128 + 7) / 8;
+        try pfLaunch(rj, s, @as(usize, plan.args.maxjobs) * gtiles, 256, plan.args);
+    } else {
+        try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    }
+    for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
+    for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down_atomic[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
+}
+
+pub fn promptAtomic(d_drv: *const gpu.Driver, k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !bool {
+    if (r < exact_rows or r > sc.rows) return false;
+    const pf = if (k.pf) |*xpf| xpf else return false;
+    const plan = pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit) orelse return false;
+    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down_atomic[plan.nm][k2] == null) return false;
+    try promptPfAtomic(d_drv, pf, s, plan);
+    return true;
 }
 
 pub fn promptPfPrefix(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {

@@ -1,6 +1,7 @@
 //! The single owner of queued GPU producer fences and bulk CQ progress.
 const std = @import("std");
 const clock = @import("tcp_wire.zig").monotonicNs;
+const max_slots = @import("rdma_bulk_queue.zig").max_slots;
 
 pub fn runQueue(b: anytype) !void {
     const Snapshot = struct { next: usize, sent: u64, received: u64, peer: bool };
@@ -14,7 +15,7 @@ pub fn runQueue(b: anytype) !void {
         var producer_waiting = false;
         const producer_poll_us = b.producerPoll();
         // Start producers in full-generation order, independent of the rotating local slot.
-        for (0..2) |_| {
+        for (0..b.settings.inflight) |_| {
             var next: ?usize = null;
             for (&b.tickets, 0..) |*t, i| if (t.state.load(.acquire) == 1) {
                 if (next == null or t.command.ticket < b.tickets[next.?].command.ticket) next = i;
@@ -59,7 +60,7 @@ pub fn runQueue(b: anytype) !void {
                 if (b.trace) |tr| tr.record(.gpu_ready_seen, p.trace_seq, p.site, p.bytes, 0);
             }
         };
-        var before: [2]Snapshot = undefined;
+        var before: [max_slots]Snapshot = undefined;
         if (b.trace != null) for (b.queue.slots, 0..) |s, i| {
             before[i] = .{ .next = s.next, .sent = s.sent, .received = s.received, .peer = s.peer != null };
         };

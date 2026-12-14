@@ -483,15 +483,18 @@ fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
     for (kit.entries, 0..) |*e, i| {
         const gu = std.mem.eql(u8, e.k.id, "exl3.pf_experts.gu");
         const dn = std.mem.eql(u8, e.k.id, "exl3.pf_experts.down");
-        if (!gu and !dn) continue;
+        const dna = std.mem.eql(u8, e.k.id, "exl3.pf_experts.down_atomic");
+        if (!gu and !dn and !dna) continue;
         if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
         const nm = try specValue(e, "nm", 128);
         if (nm != 64 and nm != 128) return error.KitManifest;
         const k2 = try specValue(e, "k2", 16);
         if (gu) {
             k.gu[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.gu", p.PfExperts);
-        } else {
+        } else if (dn) {
             k.down[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down", p.PfExperts);
+        } else {
+            k.down_atomic[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down_atomic", p.PfExperts);
         }
     }
     return k;

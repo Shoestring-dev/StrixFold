@@ -126,6 +126,20 @@ pub const Ring = struct {
         return false;
     }
 
+    /// Non-blocking check: true when an active slot covers [sub_start, sub_start + sub_n) and layer_idx is ready.
+    pub fn isLayerReady(r: *Ring, sub_start: usize, sub_n: usize, layer_idx: usize) bool {
+        if (r.thread == null or sub_n == 0 or layer_idx >= r.n_layers) return false;
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        if (r.err != null) return false;
+        for (r.slots) |sl| {
+            if (sl.active and sl.start <= sub_start and sub_start + sub_n <= sl.start + sl.n) {
+                return sl.ready[layer_idx] and !sl.consumed[layer_idx];
+            }
+        }
+        return false;
+    }
+
     /// Start (or continue) continuous prefetching for `full_seq` in chunks of `chunk_step` starting at `start`.
     pub fn ensureStarted(r: *Ring, ctx: *anyopaque, cfg: *const Config, read_fn: ReadFn, full_seq: []const i32, start: usize, n: usize) !void {
         if (r.n_layers == 0 or n == 0 or n > r.cap or start + n > full_seq.len) return error.BadPrefetch;

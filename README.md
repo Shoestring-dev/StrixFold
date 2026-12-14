@@ -1,9 +1,11 @@
 # StrixFold
 
-> `jmejiaperez` integrates orenaksakal's December 2026 source changes while
-> retaining the Mellanox DMA-BUF path. See [integration status and validation
-> requirements](tools/dsv41-hip/UPSTREAM-INTEGRATION.md). The new source requires
-> rebuilding and qualification; the measured native 7c deployment is unchanged.
+> **`jmejiaperez` (promoted live, `0a80194b`):** integrates orenaksakal's December 2026 source changes with our
+> Mellanox 100 GbE RoCEv2 zero-copy DMA-BUF path, Round 1 & 2 bit-exact FP32 HIP prefill optimizations,
+> `/mnt/engram` USB NVMe Engram staging, and the overhauled `/dashboard` Telemetry Command Center — fully qualified
+> through **1,000,000 tokens** (`100%` bit-exact FP32, `copied_bytes=0`). See
+> [DMA prefill optimization results](tools/dsv41-hip/DMA-PREFILL-OPT-RESULTS.md) and
+> [upstream integration notes](tools/dsv41-hip/UPSTREAM-INTEGRATION.md).
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
@@ -25,8 +27,6 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 
 ## Results
 
-The figures below reproduce [orenaksakal’s published USB4 results](https://github.com/orenaksakal/StrixFold/commit/1a221753e3d335500e265542a8c7b51222f464b8). Measurements for this branch’s Mellanox pair remain in [the original-to-current comparison](tools/dsv41-hip/ORIGINAL-TO-CURRENT.md); the December source integration has not been benchmarked here.
-
 | | One chat | Prompt reading | Eight chats at once |
 |---|---:|---:|---:|
 | DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
@@ -41,13 +41,32 @@ The figures below reproduce [orenaksakal’s published USB4 results](https://git
   the median of three warm runs of eight concurrent 400-token chats (the 2-8 curve in the figure moves 136-139 tok/s).
   The pair runs STREAMS=4; 32-row rounds are available but not selected. The one-chat aggregate is 68.0 (code 85.0 /
   prose 48.4 / JSON 83.2). The prompt sets differ, so compare rows within their own suite.
+
+### Mellanox 100 GbE RoCEv2 DMA-BUF prefill results (`jmejiaperez` Round 3)
+
+The USB4 figures above are upstream `orenaksakal/StrixFold` results. On a two-node Mellanox 100 GbE RoCEv2 DMA-BUF pair (`/mnt/engram` USB NVMe), **`jmejiaperez` Round 3** (12–13 Dec 2026, measured before the December rebase) reaches **1,920 tok/s** bit-exact (`88.1%` of two DGX Sparks) and **1,945 tok/s** with fused atomic MoE (`89.2%`) at 32K–65K, and **598.6 s** (`9m 59s`, `1,670 tok/s`) bit-exact / **595.8 s** (`9m 56s`, `1,679 tok/s`) atomic at 1,000,000 tokens. Historical `19e0e7d → 7c845b7` baselines remain in [ORIGINAL-TO-CURRENT.md](tools/dsv41-hip/ORIGINAL-TO-CURRENT.md) and [LONG-CONTEXT-COMPARISON.md](tools/dsv41-hip/LONG-CONTEXT-COMPARISON.md).
+
+![Prompt reading across context length from 4K to 1,000,000 tokens: jmejiaperez Round 3 reaches 1,920 tok/s bit-exact and 1,945 tok/s opt-in atomic at 32K–65K, 1,792 / 1,807 tok/s at 500K, and 1,670 / 1,679 tok/s (9m 59s / 9m 56s) at 1M, ahead of Round 2 (1,880 at 60K, 1,643 at 1M), StrixFold main (1,281–1,379 and 1,071), and original Mellanox 19e0e7d (1,489–1,571 and 995)](docs/img/prefill-scaling-main-vs-now.svg)
+
+| Context | `StrixFold main` (USB4) | Original Mellanox `19e0e7d` | Round 2 (`0a80194b`) | **Round 3 (0-ULP bit-exact)** | **Round 3 Opt-In (`MOE_ATOMIC=1`)** | Gain vs `StrixFold main` |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`4K`** | `1,281 tok/s` | `1,489 tok/s` (`2.75 s`) | `1,764 tok/s` (`2.32 s`) | **`1,767 tok/s`** (`2.32 s`) | **`1,797 tok/s`** (`2.28 s`) | **`+37.9%`** *(atomic: `+40.3%`)* |
+| **`32K`** | `1,377 tok/s` | `1,571 tok/s` (`20.9 s`) | `1,870 tok/s` (`17.5 s`) | **`1,920 tok/s`** (`17.1 s`) | **`1,940 tok/s`** (`16.9 s`) | **`+39.4%`** *(atomic: `+40.9%`)* |
+| **`48K–65K`** | `1,379 tok/s` *(48K)* | `1,560 tok/s` *(65K)* | `1,872 tok/s` *(65K; 60K: `1,880`)* | **`1,919 tok/s`** (`34.1 s`) | **`1,945 tok/s`** (`33.7 s`) | **`+39.2%`** *(atomic: `+41.0%`)* |
+| **`131K`** | — | `1,116 tok/s` *(128K)* | `1,853 tok/s` (`70.7 s`) | **`1,903 tok/s`** (`68.9 s`) | **`1,925 tok/s`** (`68.1 s`) | `+49.5 tok/s` vs R2 |
+| **`250K`** | — | `1,113 tok/s` | `1,830 tok/s` (`136.6 s`) | **`1,861 tok/s`** (`134.4 s` / `2m 14s`) | **`1,887 tok/s`** (`132.5 s` / `2m 12s`) | `+30.7 tok/s` vs R2 *(atomic: `+57.5`)* |
+| **`500K`** | — | `971 tok/s` (`524.5 s` / `8m 44s`) | `1,741 tok/s` (`287.2 s` / `4m 47s`) | **`1,792 tok/s`** (`279.0 s` / `4m 39s`) | **`1,807 tok/s`** (`276.7 s` / `4m 37s`) | **`+84.6%` (`-4m 05s` vs `19e`)** *(atomic: `+86.1%`)* |
+| **`1,000,000`** | `1,071 tok/s` (`962 s` / `16m 02s`) | `995 tok/s` (`1,005 s` / `16m 45s`) | `1,643 tok/s` (`609 s` / `10m 09s`) | **`1,670 tok/s`** (**`599 s` / `9m 59s`**) | **`1,679 tok/s`** (**`596 s` / `9m 56s`**) | **`+56.0%` (`-6m 03s`)** *(atomic: `+56.7%`)* |
+
+Full 10-point `1,024 → 1,000,000` Before vs Now TTFT & prefill data, bit-exact FP32 vocab SHA-256 receipts, and kernel ablation logs: [tools/dsv41-hip/DMA-PREFILL-OPT-RESULTS.md](tools/dsv41-hip/DMA-PREFILL-OPT-RESULTS.md) ([full 1K–1M chart](tools/dsv41-hip/dma-prefill-before-now-1k-1m.svg)).
+
 - Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
   about 32 tok/s. Drafting gives exactly the same text either way.
 - Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
   ([Speed at long context](docs/RESULTS.md#speed-at-long-context)).
 - Quality matches the Spark build: MMLU-Pro 84.8%, HumanEval+ 92%.
 - Context windows from 16K up to 1M tokens.
-- How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
+- How each upstream USB4 number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
 - Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
 
 ### Latest live pair (2026-12-12)
