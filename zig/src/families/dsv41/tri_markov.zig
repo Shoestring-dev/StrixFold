@@ -177,10 +177,23 @@ pub const Markov = struct {
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         if (t.aux) |ax| if (ax.draft_hip and ax.markov_race_part != null and ax.markov_race_finish != null and m.races()) {
             try racePart(t, ax.markov_race_part.?, .{
-                .lg = lg + 4 * i * nc, .tok = tok, .slot = m.slot, .cache = m.cache, .stage = sc.stage,
-                .keys = 0, .pv = sc.pv, .pi = sc.pi, .l_row = @intCast(block * nc), .t_stride = @intCast(ts),
-                .c_row = @intCast(m.cols), .s_row = @intCast(m.cols), .n_rows = @intCast(n), .n_cols = @intCast(nc),
-                .id0 = @intCast(m.seg0 * nc), .step = @intCast(i), .n_part = @intCast(m.n_part),
+                .lg = lg + 4 * i * nc,
+                .tok = tok,
+                .slot = m.slot,
+                .cache = m.cache,
+                .stage = sc.stage,
+                .keys = 0,
+                .pv = sc.pv,
+                .pi = sc.pi,
+                .l_row = @intCast(block * nc),
+                .t_stride = @intCast(ts),
+                .c_row = @intCast(m.cols),
+                .s_row = @intCast(m.cols),
+                .n_rows = @intCast(n),
+                .n_cols = @intCast(nc),
+                .id0 = @intCast(m.seg0 * nc),
+                .step = @intCast(i),
+                .n_part = @intCast(m.n_part),
             });
             try raceFinish(t, ax.markov_race_finish.?, .{ .pv = sc.pv, .pi = sc.pi, .send = sc.send, .n_rows = @intCast(n), .n_part = @intCast(m.n_part), .id0 = @intCast(m.seg0 * nc) });
             return sc.send;
@@ -212,19 +225,43 @@ pub const Markov = struct {
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         if (rc.part != null and rc.finish != null) {
             try racePart(t, rc.part.?, .{
-                .lg = lg + 4 * i * nc, .tok = tok, .slot = m.slot, .cache = m.cache, .stage = sc.stage,
-                .keys = rc.keys, .pv = sc.pv, .pi = sc.pi, .l_row = @intCast(block * nc), .t_stride = @intCast(ts),
-                .c_row = @intCast(m.cols), .s_row = @intCast(m.cols), .n_rows = @intCast(n), .n_cols = @intCast(nc),
-                .id0 = @intCast(m.seg0 * nc), .step = @intCast(i), .n_part = @intCast(m.n_part),
+                .lg = lg + 4 * i * nc,
+                .tok = tok,
+                .slot = m.slot,
+                .cache = m.cache,
+                .stage = sc.stage,
+                .keys = rc.keys,
+                .pv = sc.pv,
+                .pi = sc.pi,
+                .l_row = @intCast(block * nc),
+                .t_stride = @intCast(ts),
+                .c_row = @intCast(m.cols),
+                .s_row = @intCast(m.cols),
+                .n_rows = @intCast(n),
+                .n_cols = @intCast(nc),
+                .id0 = @intCast(m.seg0 * nc),
+                .step = @intCast(i),
+                .n_part = @intCast(m.n_part),
             });
             try raceFinish(t, rc.finish.?, .{ .pv = sc.pv, .pi = sc.pi, .send = sc.send, .n_rows = @intCast(n), .n_part = @intCast(m.n_part), .id0 = @intCast(m.seg0 * nc) });
             return sc.send;
         }
         try race(t, rc.f, .{
-            .lg = lg + 4 * i * nc,          .tok = tok,                  .slot = m.slot,              .cache = m.cache,
-            .stage = sc.stage,              .keys = rc.keys,             .send = sc.send,             .l_row = @intCast(block * nc),
-            .t_stride = @intCast(ts),       .c_row = @intCast(m.cols),   .s_row = @intCast(m.cols),   .n_rows = @intCast(n),
-            .n_cols = @intCast(nc),         .id0 = @intCast(m.seg0 * nc), .step = @intCast(i),
+            .lg = lg + 4 * i * nc,
+            .tok = tok,
+            .slot = m.slot,
+            .cache = m.cache,
+            .stage = sc.stage,
+            .keys = rc.keys,
+            .send = sc.send,
+            .l_row = @intCast(block * nc),
+            .t_stride = @intCast(ts),
+            .c_row = @intCast(m.cols),
+            .s_row = @intCast(m.cols),
+            .n_rows = @intCast(n),
+            .n_cols = @intCast(nc),
+            .id0 = @intCast(m.seg0 * nc),
+            .step = @intCast(i),
         });
         return sc.send;
     }

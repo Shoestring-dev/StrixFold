@@ -15,6 +15,7 @@
 //! default) and use host_wait's primitive in a prompt pass (where there is no round to keep fed) or when the decode
 //! plan asks for it (Options.io/wait/decode; the site says which).
 const std = @import("std");
+const Trace = @import("prefill_trace.zig").Trace;
 const c = std.c;
 const linux = std.os.linux;
 const coll = @import("coll.zig");
@@ -119,6 +120,9 @@ pub const Wire = struct {
     why: [96]u8 = @splat(0),
     /// how long the last call waited for the peer's first byte (never_arrived: it did not come); caller's thread only
     peer_wait_ns: u64 = 0,
+    trace: ?*Trace = null,
+    trace_seq: u64 = 0,
+    trace_part: u32 = 0,
     /// persistent helper thread driving link 1 in parallel with link 0 on 2-link striped exchanges (spawned lazily once
     /// Wire sits at its stable address, joined in close)
     stripe_thread: ?std.Thread = null,
@@ -176,7 +180,7 @@ pub const Wire = struct {
 
     /// The first failure, if any.
     pub fn status(w: *const Wire) ?Error {
-        const s: State = @enumFromInt(w.state.load(.acquire));
+        const s: State = @fromBackingInt(@intCast(w.state.load(.acquire)));
         return if (s == .ok) null else stateError(s);
     }
 
@@ -187,7 +191,7 @@ pub const Wire = struct {
     }
 
     fn fail(w: *Wire, e: Error, why: []const u8) void {
-        if (w.state.cmpxchgStrong(0, @intFromEnum(errorState(e)), .acq_rel, .acquire) == null) {
+        if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .acq_rel, .acquire) == null) {
             const n = @min(why.len, w.why.len - 1);
             @memcpy(w.why[0..n], why[0..n]);
             for (w.fds[0..w.links]) |fd| {
@@ -213,7 +217,7 @@ pub const Wire = struct {
 
     /// Aborts a call in flight, waits up to `ns` for it to leave, stops the link-1 stripe helper, and closes the sockets.
     pub fn close(w: *Wire, ns: u64) void {
-        if (w.status() == null) _ = w.state.cmpxchgStrong(0, @intFromEnum(State.closed), .acq_rel, .acquire);
+        if (w.status() == null) _ = w.state.cmpxchgStrong(0, @backingInt(State.closed), .acq_rel, .acquire);
         for (w.fds[0..w.links]) |fd| {
             if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
         }
@@ -416,7 +420,10 @@ pub const Wire = struct {
                         .moved => {
                             moved = true;
                             // marked here: a small call can end in the pass its first byte arrives
-                            if (w.peer_wait_ns == never_arrived) w.peer_wait_ns = monotonicNs() - t0;
+                            if (w.peer_wait_ns == never_arrived) {
+                                w.peer_wait_ns = monotonicNs() - t0;
+                                if (w.trace) |tr| tr.record(.tcp_peer_seen, w.trace_seq, p.hdr_out.site, p.hdr_out.bytes, w.trace_part);
+                            }
                         },
                         .again => {},
                         .closed => return w.failed(error.PeerLost, "peer closed while receiving"),
@@ -458,8 +465,9 @@ pub const Wire = struct {
         const m = p.hdr_out;
         const other = h.magic != magic or h.version != version or !std.mem.eql(u8, &h.epoch, &w.epoch);
         std.log.warn("collectives: rank {d} wire header mismatch: this rank's seq {d} site {d}/{d} bytes {d} part {d}/{d}, the peer's (rank {d}) seq {d} site {d}/{d} bytes {d} part {d}/{d}{s}", .{
-            w.rank, m.seq, m.site >> 16, m.site & 0xffff, m.bytes, m.part, m.parts,
-            h.rank, h.seq, h.site >> 16, h.site & 0xffff, h.bytes, h.part, h.parts, if (other) "; magic, version or epoch differs" else "",
+            w.rank,                                                 m.seq, m.site >> 16, m.site & 0xffff, m.bytes, m.part, m.parts,
+            h.rank,                                                 h.seq, h.site >> 16, h.site & 0xffff, h.bytes, h.part, h.parts,
+            if (other) "; magic, version or epoch differs" else "",
         });
     }
 
@@ -764,7 +772,7 @@ test "a prompt-phase exchange waits on the gate (MONITORX/MWAITX, then a park): 
     // 20 prompt gathers of 1 MiB: every one is striped, so both helpers are handed off and parked again 20 times
     const n = 20;
     var sizes: [n]usize = @splat(1 << 20);
-    var site_words: [n]u32 = @splat((@as(u32, @intFromEnum(coll.Phase.prompt_attn)) << 16) | 3);
+    var site_words: [n]u32 = @splat((@as(u32, @backingInt(coll.Phase.prompt_attn)) << 16) | 3);
     var p0: Peer = .{ .w = &w0, .sizes = &sizes, .sites = &site_words };
     var p1: Peer = .{ .w = &w1, .sizes = &sizes, .sites = &site_words };
     const t = try std.Thread.spawn(.{}, Peer.run, .{&p1});

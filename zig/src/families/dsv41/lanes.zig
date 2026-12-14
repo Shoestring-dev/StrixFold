@@ -116,16 +116,17 @@ pub var logits_sha = false;
 /// The most prompt plus max_tokens tokens a request may hold in a pool of `pool` positions: a stream's extent is the
 /// request's tokens, a round's rows and two more, rounded up to whole prompt chunks, and must fit the pool.
 pub fn usableContext(pool: usize, round_rows: usize) usize {
-    return (pool / model.chunk_rows * model.chunk_rows) -| (round_rows + 2);
+    return (pool / model.extent_rows * model.extent_rows) -| (round_rows + 2);
 }
 
 test "the usable context is the largest request whose extent fits the pool" {
+    try std.testing.expectEqual(@as(usize, 1046510), usableContext(1048527, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(8192, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(10000, 16));
     for ([_]usize{ 8192, 10000, 16384, 65487 }) |pool| {
         const u = usableContext(pool, 16);
-        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.chunk_rows) <= pool);
-        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.chunk_rows) > pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.extent_rows) <= pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.extent_rows) > pool);
     }
 }
 
@@ -322,7 +323,40 @@ fn markEnds(marks: []const u32, at: usize) bool {
 }
 
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
-pub const growth_rows = 16 * model.chunk_rows;
+pub const growth_rows = 16 * model.extent_rows;
+
+/// Keep the original HIP service quantum while other streams are live, and finish a cache block before enlarging.
+fn prefillChunkRows(start: usize, end: usize, other_streams: bool) usize {
+    return prefillChunkRowsFor(start, end, other_streams, model.chunk_rows);
+}
+
+fn prefillChunkRowsFor(start: usize, end: usize, other_streams: bool, requested: usize) usize {
+    const cap: usize = if (gpu.backend == .hip and other_streams) @min(requested, model.extent_rows) else requested;
+    const boundary = model.chunk_rows - start % model.chunk_rows;
+    return @min(end - start, cap, boundary);
+}
+
+test "prefill chunks retain decode service and cache boundaries as streams arrive and retire" {
+    if (gpu.backend == .hip) {
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+        // The decoder retires halfway through a cache block: finish it, then return to larger batches.
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(2048, 16384, false));
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(4096, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(4096, 16384, true));
+    } else {
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+    }
+    try std.testing.expectEqual(@as(usize, 1), prefillChunkRows(8192, 8193, true));
+    try std.testing.expectEqual(@as(usize, 0), prefillChunkRows(8192, 8192, false));
+    try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, false, 2048));
+    try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, true, 2048));
+    if (gpu.backend == .hip) {
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRowsFor(0, 16384, false, 4096));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, true, 4096));
+    }
+}
 
 /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
 /// extents, else of their rows.
@@ -390,7 +424,7 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
             if (base < u[1] and u[0] < base + size) clash = @max(clash orelse 0, u[1]);
         }
         const past = clash orelse return base;
-        base = std.mem.alignForward(usize, past, model.chunk_rows);
+        base = std.mem.alignForward(usize, past, model.extent_rows);
     }
     return null;
 }
@@ -1129,7 +1163,7 @@ pub const Lanes = struct {
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
         if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
-        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.extent_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
             if (old.value.grammar) |c| c.deinit();
@@ -1207,8 +1241,7 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
@@ -1402,16 +1435,13 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        // A solo prompt may use the larger TF_DS_PREFILL_CHUNK_ROWS (e.g. 4096) to amortize expert weight reads; while
-        // another stream decodes, stay at the original service quantum (model.chunk_rows) so its rounds keep their
-        // latency (the fork's adaptive prefill batching). The cache/disk checkpoints below still trim the tail.
         const other_streams = self.streams.count() > 1;
-        var cap = if (other_streams) @min(self.m.prefill_chunk, model.chunk_rows) else self.m.prefill_chunk;
-        if (other_streams and self.fill_rows > 0) cap = @min(cap, self.fill_rows);
-        var n = @min(cap, f.len - f.start);
-        // When prefill_chunk > model.chunk_rows (e.g. 4096), stop on disk / prefix-reuse checkpoints (multiples of
+        var n = prefillChunkRowsFor(f.start, f.len, other_streams, self.m.prefill_chunk);
+        // TF_DS_FILL_ROWS: beside decoding streams, read at most fill_rows rows a chunk
+        if (other_streams and self.fill_rows > 0) n = @min(n, self.fill_rows);
+        // Above the reservation extent width, stop on disk / prefix-reuse checkpoints (multiples of
         // model.chunk_rows) and ensure any tail crossing replay fits within the split halves.
-        if (n > model.chunk_rows) {
+        if (n > model.extent_rows) {
             if (f.last_end > f.start and f.last_end < f.start + n) n = f.last_end - f.start;
             if (f.keyed) {
                 for (f.s.reuse.marks) |w| {
@@ -1420,7 +1450,7 @@ pub const Lanes = struct {
                 }
             }
             if (self.m.ch2) |ch2| {
-                if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
+                if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.extent_rows);
             }
         }
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
@@ -1540,7 +1570,7 @@ pub const Lanes = struct {
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
-            try self.wire.int(gpa, u8, @intFromEnum(head));
+            try self.wire.int(gpa, u8, @backingInt(head));
             try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
@@ -2073,11 +2103,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -2756,8 +2786,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 const hv = try r.int(u8);
-                if (hv > @intFromEnum(round.HeadMode.check_candidates)) return error.BadFrame;
-                const head: round.HeadMode = @enumFromInt(hv);
+                if (hv > @backingInt(round.HeadMode.check_candidates)) return error.BadFrame;
+                const head: round.HeadMode = @fromBackingInt(@intCast(hv));
                 const want = try r.int(u32);
                 if (want > sampling.max_candidates) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
@@ -2899,14 +2929,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
@@ -3546,7 +3576,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;
@@ -3685,6 +3715,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     var short: lanes.Stream = undefined;
     for ([_]*lanes.Stream{ &long, &short }, [_]usize{ 1, 0 }, [_]usize{ 3 * c, 2 * c + c / 2 }) |s, slot, len| {
         s.images = &.{};
+        s.reuse = .{};
         s.prompt_len = @intCast(len);
         try ln.seqs[slot].resize(gpa, len);
         for (ln.seqs[slot].items, 0..) |*q, i| q.* = @intCast((i * 31 + slot) % 1000);
@@ -3764,14 +3795,15 @@ fn chunkPictures(m: *const Model, start: usize, n: usize) ![2]usize {
     return got;
 }
 
-/// The rig with an image pass of 8,704 tokens on slot 1: pauses 2,048-6,144 inside a picture, 8,192 before one.
+/// An image pass spanning four chunks and a tail: the first three pauses fall inside pictures, the last before one.
 const ImageRig = struct {
     const c = model.chunk_rows;
-    const len = 4 * c + 512;
-    const spans = [_]Span{ .{ .at = 1000, .len = 1500, .row = 0 }, .{ .at = 3500, .len = 1000, .row = 1500 }, .{ .at = 5000, .len = 1500, .row = 2500 }, .{ .at = 8300, .len = 300, .row = 4000 } };
-    const rows = 4300; // (three fill_images frames of 16-byte rows)
+    const scale = c / 2048;
+    const len = 4 * c + 512 * scale;
+    const spans = [_]Span{ .{ .at = 1000 * scale, .len = 1500 * scale, .row = 0 }, .{ .at = 3500 * scale, .len = 1000 * scale, .row = 1500 * scale }, .{ .at = 5000 * scale, .len = 1500 * scale, .row = 2500 * scale }, .{ .at = 8300 * scale, .len = 300 * scale, .row = 4000 * scale } };
+    const rows = 4300 * scale;
     /// What the cut-in's line says at each pause: picture tokens ahead, and inside a picture.
-    const ahead = [4][2]usize{ .{ 3252, 1 }, .{ 2204, 1 }, .{ 656, 1 }, .{ 300, 0 } };
+    const ahead = [4][2]usize{ .{ 3252 * scale, 1 }, .{ 2204 * scale, 1 }, .{ 656 * scale, 1 }, .{ 300 * scale, 0 } };
 
     sv: [2]std.c.fd_t,
     m0: Model,
@@ -3798,7 +3830,7 @@ const ImageRig = struct {
         t.m0.fan = .{};
         t.m0.fan.links[0] = .{ .fd = t.sv[0] };
         t.ln = .{ .gpa = gpa, .m = &t.m0, .peer = t.m0.fan.links[0] };
-        t.buf = try gpa.alloc(u8, 1 << 16);
+        t.buf = try gpa.alloc(u8, (8 * c + 1) * 4 + (1 << 16));
         t.r1 = .{ .m = &t.m1, .disk = null, .peer = .{ .fd = t.sv[1] }, .buf = t.buf };
         t.long.images = &t.imgs;
         t.long.prompt_len = len;
@@ -3840,7 +3872,7 @@ const ImageRig = struct {
         @memset(bytes, 3);
         try t.ln.sendImages(&spans, bytes);
         try t.m0.setSpans(&spans); // (setImages without its device copy)
-        for (0..3) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+        for (0..(bytes.len + image_piece - 1) / image_piece) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
         try std.testing.expectEqualSlices(Span, &spans, t.m1.spans.items);
         t.ln.fill = .{ .s = &t.long, .slot = 1, .base = 8 * c, .len = len, .replay = len - 128, .last_end = 4 * c, .start = 0, .keyed = false, .spans = try gpa.dupe(Span, &spans) };
     }
@@ -3941,7 +3973,10 @@ test "after a cut-in inside a picture both ranks embed each chunk's picture rows
     const whole = try ImageRig.run(.{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, false);
     // read whole: each chunk's overlap with the pictures, on both ranks alike
     const want = [5][2]usize{ .{ 1048, 0 }, .{ 452 + 596, 1048 + 1500 }, .{ 404 + 1144, 2096 + 2500 }, .{ 356, 3644 }, .{ 300, 4000 } };
-    for (whole.rows, want) |g, w| try std.testing.expectEqual([2][2]usize{ w, w }, g);
+    for (whole.rows, want) |g, w| {
+        const scaled = [2]usize{ w[0] * ImageRig.scale, w[1] * ImageRig.scale };
+        try std.testing.expectEqual([2][2]usize{ scaled, scaled }, g);
+    }
     try sameAsWhole(.{ 0, 0, 0, 0 }); // (sliced, no cut-in)
     try sameAsWhole(.{ 1, 0, 0, 0 });
 }

@@ -1,0 +1,903 @@
+{
+  "events": [
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796574862611607707,
+      "to_wall_ns": 1796574863623649602,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796574988623987345,
+      "to_wall_ns": 1796574989636913292,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796575110514063488,
+      "to_wall_ns": 1796575111525995344,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 385,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796574862624243515,
+      "to_wall_ns": 1796574863636246374,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 65,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796574988580089234,
+      "to_wall_ns": 1796574989591962616,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T163204Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796575110398305711,
+      "to_wall_ns": 1796575111410294404,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 449,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T163204Z-32768-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796575340467462410,
+      "to_wall_ns": 1796575341479319978,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 385,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164018Z-32768-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796575464391652632,
+      "to_wall_ns": 1796575465404458640,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 129,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164018Z-32768-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796575595434709692,
+      "to_wall_ns": 1796575596446777055,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 129,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796575340534331774,
+      "to_wall_ns": 1796575341545381520,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 385,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164018Z-32768-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796575464467918690,
+      "to_wall_ns": 1796575465480817863,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164018Z-32768-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164018Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796575595521728382,
+      "to_wall_ns": 1796575596533383578,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 65,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796575920860050541,
+      "to_wall_ns": 1796575921871038626,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796576120064988817,
+      "to_wall_ns": 1796576121076062079,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164822Z-65536-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796576314108054522,
+      "to_wall_ns": 1796576315119020954,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 449,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164822Z-65536-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796575920914568911,
+      "to_wall_ns": 1796575921926538630,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796576120061182781,
+      "to_wall_ns": 1796576121073234581,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164822Z-65536-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T164822Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796576314017877567,
+      "to_wall_ns": 1796576315029902207,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 385,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T164822Z-65536-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796576619831983814,
+      "to_wall_ns": 1796576620843859288,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 321,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796576818001997806,
+      "to_wall_ns": 1796576819014183050,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 129,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T170021Z-65536-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796577032422085733,
+      "to_wall_ns": 1796577033432914660,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T170021Z-65536-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796576619846783303,
+      "to_wall_ns": 1796576620859551313,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 321,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796576818069317875,
+      "to_wall_ns": 1796576819081039965,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T170021Z-65536-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T170021Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796577032470011072,
+      "to_wall_ns": 1796577033482899414,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T170021Z-65536-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796577276948640111,
+      "to_wall_ns": 1796577277959428529,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 129,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T171219Z-16384-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796577401852617394,
+      "to_wall_ns": 1796577402864648989,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 129,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T171219Z-16384-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796577527735798378,
+      "to_wall_ns": 1796577528747935429,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 321,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796577277020870634,
+      "to_wall_ns": 1796577278032791736,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T171219Z-16384-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796577401912392949,
+      "to_wall_ns": 1796577402923295616,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T171219Z-16384-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T171219Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796577527723797110,
+      "to_wall_ns": 1796577528736740165,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 449,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796577795950844935,
+      "to_wall_ns": 1796577796961603301,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 449,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796577921870787487,
+      "to_wall_ns": 1796577922882742953,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796578053871050698,
+      "to_wall_ns": 1796578054882132214,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796577796017144768,
+      "to_wall_ns": 1796577797029438582,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 385,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796577921917657585,
+      "to_wall_ns": 1796577922929559096,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172033Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796578053880311980,
+      "to_wall_ns": 1796578054891534044,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 65,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172033Z-16384-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796578296638402171,
+      "to_wall_ns": 1796578297649375287,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796578420555683543,
+      "to_wall_ns": 1796578421567529750,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796578540375891683,
+      "to_wall_ns": 1796578541387889515,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 385,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172922Z-32768-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796578295731411404,
+      "to_wall_ns": 1796578296743290771,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 65,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172922Z-32768-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796578420591762662,
+      "to_wall_ns": 1796578421603892435,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T172922Z-32768-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796578540327496150,
+      "to_wall_ns": 1796578541339478244,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 321,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T172922Z-32768-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796578769897998362,
+      "to_wall_ns": 1796578770910074378,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 449,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T173727Z-32768-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796578892826155101,
+      "to_wall_ns": 1796578893838158771,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796579023869562351,
+      "to_wall_ns": 1796579024880577322,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T173727Z-32768-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796578770022244845,
+      "to_wall_ns": 1796578771033303949,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 449,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T173727Z-32768-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796578891916956940,
+      "to_wall_ns": 1796578892928033991,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 256,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 255
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T173727Z-32768-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T173727Z-32768-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796579023913598655,
+      "to_wall_ns": 1796579024926363235,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 1
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T173727Z-32768-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796579347599672111,
+      "to_wall_ns": 1796579348617583912,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T174530Z-65536-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796579548828573013,
+      "to_wall_ns": 1796579549839562246,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T174530Z-65536-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796579743841577270,
+      "to_wall_ns": 1796579744857432427,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 321,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796579347626238896,
+      "to_wall_ns": 1796579348643103752,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T174530Z-65536-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796579548786069567,
+      "to_wall_ns": 1796579549796947510,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 65,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T174530Z-65536-ABC-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T174530Z-65536-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796579743726701213,
+      "to_wall_ns": 1796579744743542673,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 321,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796580048700358849,
+      "to_wall_ns": 1796580049712221774,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 449,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 447
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T175729Z-65536-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796580247859285583,
+      "to_wall_ns": 1796580248870409018,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T175729Z-65536-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796580462249255304,
+      "to_wall_ns": 1796580463261271387,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T175729Z-65536-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796580048693752226,
+      "to_wall_ns": 1796580049705614824,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 321,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T175729Z-65536-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796580247818444701,
+      "to_wall_ns": 1796580248829393861,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T175729Z-65536-CBA-dma_off"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T175729Z-65536-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796580463173332315,
+      "to_wall_ns": 1796580464191225962,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796580705031258081,
+      "to_wall_ns": 1796580706042390313,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T180930Z-16384-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796580831921408765,
+      "to_wall_ns": 1796580832932508058,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "andromeda",
+      "from_wall_ns": 1796580954730843524,
+      "to_wall_ns": 1796580955748635729,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 321,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T180930Z-16384-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796580705058367343,
+      "to_wall_ns": 1796580706070443695,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T180930Z-16384-ABC-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796580831943176390,
+      "to_wall_ns": 1796580832955142582,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 129,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 128
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T180930Z-16384-ABC",
+      "host": "vivian",
+      "from_wall_ns": 1796580954668634833,
+      "to_wall_ns": 1796580955685631545,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 385,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T180930Z-16384-ABC-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796581187706756321,
+      "to_wall_ns": 1796581188724678781,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 321,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 319
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T181742Z-16384-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796581348021225409,
+      "to_wall_ns": 1796581349033196158,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 193,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "andromeda",
+      "from_wall_ns": 1796581479008692123,
+      "to_wall_ns": 1796581480020752847,
+      "deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 65,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 64
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T181742Z-16384-CBA-original"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796581187777994681,
+      "to_wall_ns": 1796581188795463914,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 385,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 383
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T181742Z-16384-CBA-dma_on"
+      ]
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796581348063175750,
+      "to_wall_ns": 1796581349076121214,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 193,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 192
+      },
+      "overlapping_requests": []
+    },
+    {
+      "run": "production-compare-20261206T181742Z-16384-CBA",
+      "host": "vivian",
+      "from_wall_ns": 1796581479009736191,
+      "to_wall_ns": 1796581480026774950,
+      "deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 1
+      },
+      "overlapping_requests": [
+        "production-compare-20261206T181742Z-16384-CBA-original"
+      ]
+    }
+  ],
+  "event_count": 72,
+  "events_overlapping_requests": 53,
+  "limits": "Request spans include all recorded warmups and full response completion. Counter deltas have1-second sampling uncertainty and approximate cross-host wall-clock alignment. Lifecycle deltas retained without erasing or relabeling them as zero."
+}

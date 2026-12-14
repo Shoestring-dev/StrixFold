@@ -1,0 +1,97 @@
+{
+  "utc": "2026-12-06T23:18:16.085750+00:00",
+  "checks": [
+    {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "test_performance_regression",
+        "test_production_compare",
+        "test_static_gain_suite",
+        "test_pipeline_analysis",
+        "test_live_state",
+        "test_research_window",
+        "test_counter_analysis",
+        "test_prefill_bench",
+        "test_verify_inputs",
+        "test_long_production",
+        "test_long_results"
+      ],
+      "returncode": 0,
+      "stdout": "",
+      "stderr": "........................................................\n----------------------------------------------------------------------\nRan 56 tests in 1.149s\n\nOK\n"
+    },
+    {
+      "command": [
+        "python3",
+        "test_engram_io_microbench.py",
+        "/home/andromeda/tfp/prefill-optimization/experiments/research-next/engram_io_microbench"
+      ],
+      "returncode": 0,
+      "stdout": "",
+      "stderr": "....\n----------------------------------------------------------------------\nRan 4 tests in 0.175s\n\nOK\n"
+    },
+    {
+      "command": [
+        "bash",
+        "test_strixfold_control.sh"
+      ],
+      "returncode": 0,
+      "stdout": "PASS: mode selection, failure ordering, missing config, controller FD excluded from child.\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "bash",
+        "-n",
+        "strixfold-control.sh"
+      ],
+      "returncode": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "python3",
+        "performance_regression.py",
+        "verify"
+      ],
+      "returncode": 0,
+      "stdout": "{\"original_reference\": \"19e0e7d66b3871b05ffea02f7f80d0ef652c1a66\", \"validated_native\": \"7c845b73210d63aa71094fb6385dc3afce703ac8\", \"improvements\": 8, \"all_changes_on_branch\": true, \"native_source_matches_tested_artifact\": true}\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "python3",
+        "-m",
+        "py_compile",
+        "prepare_long_realtext.py",
+        "long_production_trial.py",
+        "long_production_request.py",
+        "long_production_suite.py",
+        "queue_long_million.py",
+        "long_production_results.py",
+        "research_window.py",
+        "performance_regression.py",
+        "test_long_production.py",
+        "test_long_results.py",
+        "/home/andromeda/tfp/prefill-optimization/scripts/collect_long_final_validation.py"
+      ],
+      "returncode": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "returncode": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  ],
+  "all_passed": true
+}

@@ -4,6 +4,7 @@ const nic = @import("rdma_nic.zig");
 const wire = @import("tcp_wire.zig");
 const tcp_proxy = @import("tcp_proxy.zig");
 
+const Trace = @import("prefill_trace.zig").Trace;
 const c = std.c;
 const vabi = nic.vabi;
 pub const Shared = tcp_proxy.Shared;
@@ -31,6 +32,7 @@ pub const Core = struct {
     /// diagnostics: completions seen
     sends: u64 = 0,
     recvs: u64 = 0,
+    trace: ?*Trace = null,
 
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
@@ -59,27 +61,30 @@ pub const Core = struct {
                 std.log.warn("collectives: rank {d} proxy: gather {d} says {d} bytes, more than a slot carries ({d})", .{ k.rank, q, bytes, nic.capacity(k.slot_bytes) });
                 return k.fail(3);
             }
+            if (k.trace) |tr| tr.record(.rdma_ready_seen, tr.global(q), site, bytes, 0);
             const base: usize = slot * @as(usize, @intCast(k.slot_bytes));
             const at: usize = @intCast(nic.trailerAt(bytes));
-            const tr: *nic.Trailer = @ptrCast(@alignCast(k.tx[base + at ..].ptr));
-            tr.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
+            const trailer: *nic.Trailer = @ptrCast(@alignCast(k.tx[base + at ..].ptr));
+            trailer.* = .{ .magic = nic.trailer_magic, .epoch = k.epoch, .q = q, .bytes = bytes, .site = site, .rank = k.rank };
             const len: usize = @intCast(nic.wireLen(bytes));
             const t0 = wire.monotonicNs();
             k.nic.postWrite(k.tx[base..][0..len], k.peer_rx + base, k.peer_rkey, q) catch {
                 k.logExchange(q, site, bytes, t0, "ibv_post_send failed");
                 return k.fail(5);
             };
+            if (k.trace) |tr| tr.record(.rdma_posted, tr.global(q), site, bytes, 0);
             const outcome = k.completions(q, site, bytes, len, t0, &wc);
             if (outcome != 0) return outcome;
             const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[base + at ..].ptr));
             if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch) or got.q != q or got.bytes != bytes or got.site != site or got.rank != 1 - k.rank) {
                 std.log.warn("collectives: rank {d} proxy trailer mismatch at gather {d}: this rank's site {d}/{d} bytes {d}, the peer's (rank {d}) gather {d} site {d}/{d} bytes {d}{s}", .{
-                    k.rank, q, site >> 16, site & 0xffff, bytes, got.rank, got.q, got.site >> 16, got.site & 0xffff, got.bytes,
+                    k.rank,                                                                                                           q, site >> 16, site & 0xffff, bytes, got.rank, got.q, got.site >> 16, got.site & 0xffff, got.bytes,
                     if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch)) "; magic or epoch differs" else "",
                 });
                 return k.fail(3);
             }
             if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) k.logExchange(q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
+            if (k.trace) |tr| tr.record(.rdma_done, tr.global(q), site, bytes, 0);
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
             q += 1;
@@ -103,7 +108,10 @@ pub const Core = struct {
                         return k.fail(nic.statusCode(w.status));
                     }
                     k.sends += 1;
-                    if (w.wr_id == q) have_send = true;
+                    if (w.wr_id == q) {
+                        have_send = true;
+                        if (k.trace) |tr| tr.record(.rdma_send_done, tr.global(q), site, bytes, 0);
+                    }
                 }
                 if (n > 0) last = wire.monotonicNs();
             }
@@ -127,6 +135,7 @@ pub const Core = struct {
                         return k.fail(3);
                     }
                     have_recv = true;
+                    if (k.trace) |tr| tr.record(.rdma_recv_done, tr.global(q), site, bytes, 0);
                 }
                 if (n > 0) last = wire.monotonicNs();
             }

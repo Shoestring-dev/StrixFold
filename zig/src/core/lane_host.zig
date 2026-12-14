@@ -1111,10 +1111,24 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
 }
 
-test { _ = @import("lane_host_test.zig"); }
-test { _ = @import("lane_host_end_test.zig"); }
-test { _ = @import("lane_host_hint_test.zig"); }
-test { _ = @import("lane_host_cut_test.zig"); }
-test { _ = @import("lane_host_rounds_test.zig"); }
-test { _ = @import("lane_host_gate_test.zig"); }
-test { _ = @import("lane_host_failed_test.zig"); }
+test {
+    _ = @import("lane_host_test.zig");
+}
+test {
+    _ = @import("lane_host_end_test.zig");
+}
+test {
+    _ = @import("lane_host_hint_test.zig");
+}
+test {
+    _ = @import("lane_host_cut_test.zig");
+}
+test {
+    _ = @import("lane_host_rounds_test.zig");
+}
+test {
+    _ = @import("lane_host_gate_test.zig");
+}
+test {
+    _ = @import("lane_host_failed_test.zig");
+}

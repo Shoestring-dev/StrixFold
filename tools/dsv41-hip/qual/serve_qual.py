@@ -9,9 +9,8 @@ Cases (each: ok true / false, or null with a reason when it cannot run in this c
   probe         greedy answer contains "Paris"; token ids returned and their count equals usage.completion_tokens
   repeat        the same greedy request three times: identical token ids and finish reason (repeated-request equivalence)
   stream_equal  the same request streamed: the assembled text equals the non-streamed reply's, usage counts agree
-  short         every prompt size from the shortest chat prompt to 20 rows (upstream #16's class; each row count has
-                its own kernel variants): each completes with a finish reason. The other cases carry a system
-                preamble, so their prompts are longer than 16 rows
+  short         raw prompt rows 1-20 (each row count has its own kernel variants) and a minimal chat prompt; no
+                vacuous success when the chat template itself exceeds 20 rows
   system_multi  a system message and a multi-turn conversation complete; the system instruction is followed
   tools         a tool offered (tool_choice auto) and asked for: finish_reason tool_calls, arguments parse as JSON
   json          response_format json_object: the reply parses as JSON
@@ -192,19 +191,27 @@ def c_stream_equal():
 
 
 def c_short():
-    """Every prompt size from the shortest chat prompt to 20 rows (upstream #16's class, and each row count's kernel
-    variants): each must complete with a finish reason."""
+    """Actually exercise raw prompt rows 1-20 even when the chat template exceeds 20 rows."""
     res = []
-    base = ntok(user("x", system=False))
-    for n in range(base, 21):
-        m = filler(n, system=False)
-        if m is None:
-            res.append({"prompt_tokens_target": n, "status": None, "error": "could not build a prompt of this length"})
-            continue
-        r = chat(m, max_tokens=8)
-        res.append({"prompt_tokens_target": n, "prompt_tokens": (r.get("usage") or {}).get("prompt_tokens"), **brief(r)})
-    bad = [x["prompt_tokens_target"] for x in res if not (x.get("status") == 200 and x.get("finish") in ("stop", "length"))]
-    return not bad, (f"prompt rows {base}-20: failed at {bad}" if bad else f"prompt rows {base}-20 all complete"), {"runs": res}
+    st, tokenized = request("POST", "/v1/tokenize", {"model": A.model, "prompt": "hello"})
+    tokens = tokenized.get("tokens") if st == 200 and isinstance(tokenized, dict) else None
+    if not tokens:
+        return False, "could not obtain a raw lexical token", {"tokenizer_status": st}
+    for n in range(1, 21):
+        st, r = request("POST", "/v1/completions", {"model": A.model, "prompt": [tokens[0]] * n,
+            "temperature": 0, "max_tokens": 8, "thinking": False, "return_token_ids": True})
+        obj = r if isinstance(r, dict) else {}
+        choice = (obj.get("choices") or [{}])[0]
+        res.append({"prompt_tokens_target": n, "status": st,
+                    "prompt_tokens": (obj.get("usage") or {}).get("prompt_tokens"),
+                    "finish": choice.get("finish_reason"), "error": obj.get("error")})
+    bad = [x["prompt_tokens_target"] for x in res
+           if not (x["status"] == 200 and x["prompt_tokens"] == x["prompt_tokens_target"]
+                   and x["finish"] in ("stop", "length"))]
+    minimum_chat = chat(user("x", system=False), max_tokens=8, thinking=False)
+    ok = not bad and minimum_chat["status"] == 200 and minimum_chat.get("finish") in ("stop", "length")
+    detail = f"raw rows 1-20: failed at {bad}; minimum chat {minimum_chat['status']}"
+    return ok, detail, {"runs": res, "minimum_chat": brief(minimum_chat)}
 
 
 def c_system_multi():
@@ -212,7 +219,7 @@ def c_system_multi():
          {"role": "user", "content": "Name a colour of the sky."},
          {"role": "assistant", "content": "BLUE"},
          {"role": "user", "content": "Name a colour of grass."}]
-    r = chat(m, max_tokens=16)
+    r = chat(m, max_tokens=16, thinking=False)
     c = (r.get("content") or "").strip()
     ok = r["status"] == 200 and "GREEN" in c.upper() and c == c.upper()
     return ok, f"reply {c!r}", brief(r)
@@ -496,7 +503,8 @@ def c_drafts_eos():
         return None, "skipped: DSpark is off in this configuration (--drafts 0)", {}
     res = []
     for text in ("Reply with the single word OK.", "What is 2 + 2? Answer with the digit only.", "Say yes or no: is water wet?"):
-        a, b = chat(user(text), max_tokens=32, draft=True), chat(user(text), max_tokens=32, draft=False)
+        a = chat(user(text), max_tokens=32, draft=True, thinking=False)
+        b = chat(user(text), max_tokens=32, draft=False, thinking=False)
         acc_ok, acc = spec_ok(a)
         res.append({"prompt": text, "finish": a.get("finish"), "equal": a.get("ids") == b.get("ids"), "accounting": acc, "accounting_ok": acc_ok,
                     "content": a.get("content")})

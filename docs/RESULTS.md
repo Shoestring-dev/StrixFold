@@ -1,5 +1,7 @@
 # Results
 
+The upstream figures below describe orenaksakal’s USB4 pair. This branch’s Mellanox comparisons are recorded in [ORIGINAL-TO-CURRENT.md](../tools/dsv41-hip/ORIGINAL-TO-CURRENT.md). The December source merge has not been benchmarked on that pair.
+
 > **This fork (2026-12-12, served build):** one chat **68.0 tok/s** (`hb.py`'s six fixed 400-token prompts; code 85.0
 > / prose 48.4 / JSON 83.2), prompt reading **1,721 tok/s** at 8K and **1,815** at 32K, several chats
 > **68.0 / 136.4 / 138.7 / 137.4 / 137.7 / 136.2 / 139.4 / 139.1** for 1–8 (six fixed prompts, 400 tokens,

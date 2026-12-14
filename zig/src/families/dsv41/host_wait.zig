@@ -175,10 +175,12 @@ const Csr = if (on_x86_linux) struct {
         var c: u32 = 0;
         var d: u32 = undefined;
         asm volatile ("cpuid"
-            : [a] "+{eax}" (a), [b] "={ebx}" (b), [c] "+{ecx}" (c), [d] "={edx}" (d)
+            : [a] "+{eax}" (a),
+              [b] "={ebx}" (b),
+              [c] "+{ecx}" (c),
+              [d] "={edx}" (d),
             :
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
         return .{ a, b, c, d };
     }
 
@@ -392,7 +394,6 @@ pub fn nameThread(name: []const u8) void {
 // ---------------------------------------------------------------------------------------------------------------- tests
 
 const testing = std.testing;
-
 
 test "TF_COLL_PROMPT_WAIT names mwaitx (the default), block or spin; TF_COLL_DECODE_WAIT only spin or mwaitx" {
     try testing.expectEqual(Mode.mwaitx, try parseMode(null, .mwaitx));

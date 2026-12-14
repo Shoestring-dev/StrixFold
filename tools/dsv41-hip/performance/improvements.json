@@ -1,0 +1,133 @@
+{
+  "schema": "strixfold-improvement-ledger/1",
+  "fixed_original": "19e0e7d66b3871b05ffea02f7f80d0ef652c1a66",
+  "policy": "Each retained improvement must be in jmejiaperez history and have linked evidence. Record small gains, CPU and memory separately. Never move the original reference or sum unrelated percentages. Experimental/rejected candidates remain explicitly unselected.",
+  "improvements": [
+    {
+      "id": "solo-prefill-batching",
+      "commit": "36156e95845e109814112c52b78a81d8877a36f6",
+      "status": "retained-common-branch-path",
+      "kind": "throughput",
+      "description": "4096-row solo prefill; original production remains2048. Later adaptive scheduling preserves2048 with shared decode.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md",
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md"
+      ],
+      "scope": "Historical4096-row profile evidence is linked separately; the original-to-now report measures the combined cumulative change directly. No per-commit percentage is inferred from a build label.",
+      "measurement_artifact_commit": "25c6cdd6f0bf8fa3f015b590a63e36b220eae365",
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md": "0afcae314647b93e4c9b7bd9c03cc9c3e1ebb00bc2b8838215d1c19c2a58accb",
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md": "5e76893ae0d692ce81b5292015302c5fc6944b9eab812a7617a3b8057d2848e5"
+      }
+    },
+    {
+      "id": "shared-lane-batching",
+      "commit": "1007e523a31f289e5f2699865005cb094c77c782",
+      "status": "retained-common-branch-path",
+      "kind": "latency-guard",
+      "description": "Use2048 rows when another inference stream is active, preserving shared-latency/decode fairness.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/CORRECTNESS.md",
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md"
+      ],
+      "scope": "Scheduling guard; no separate throughput percentage claimed.",
+      "supporting_commits": [
+        "7b4e7ec1e0b2d89a9409b164cef51dbfbca22893"
+      ],
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/CORRECTNESS.md": "fbdbb8baaa984a176aabf6c742d02f108494754613c38d657c0b006fb0a9ac6f",
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md": "5e76893ae0d692ce81b5292015302c5fc6944b9eab812a7617a3b8057d2848e5"
+      }
+    },
+    {
+      "id": "shared-scratch-and-right-sized-buffers",
+      "commit": "8e12018ddbf22586752a6fd246ae59be53fb4c97",
+      "status": "retained-common-branch-path",
+      "kind": "memory",
+      "description": "Share proven stream-ordered ZIP scratch and omit unused HIP partial buffers.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md"
+      ],
+      "scope": "Reduces allocations relative to an unshared larger-batch implementation. Not a demonstrated net resident-memory reduction versus original19e with its smaller2048-row batches; current sampled memory is recorded separately.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md": "5e76893ae0d692ce81b5292015302c5fc6944b9eab812a7617a3b8057d2848e5",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md": "0afcae314647b93e4c9b7bd9c03cc9c3e1ebb00bc2b8838215d1c19c2a58accb"
+      }
+    },
+    {
+      "id": "consumed-gather-buffer-reuse",
+      "commit": "668bd1d7ad185fa2a95577f773fbc413e38ebd6a",
+      "status": "retained-common-branch-path",
+      "kind": "memory",
+      "description": "Reuse consumed attention gather storage for the same ZIP half MoE result under existing stream dependencies.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md"
+      ],
+      "scope": "Historical allocation saving160MiB at the larger batch size; no isolated TPS gain or net original19e resident-memory reduction claimed.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md": "5e76893ae0d692ce81b5292015302c5fc6944b9eab812a7617a3b8057d2848e5",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md": "0afcae314647b93e4c9b7bd9c03cc9c3e1ebb00bc2b8838215d1c19c2a58accb"
+      }
+    },
+    {
+      "id": "ordered-original-engram-reads",
+      "commit": "7afc0f03be93be528d4e7c9e9d757bb7fe51a441",
+      "status": "retained-common-branch-path",
+      "kind": "io",
+      "description": "Sort/deduplicate buffered prompt reads, restore original requested row order, retain original table bytes and decode arithmetic.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md"
+      ],
+      "scope": "Workload-dependent I/O benefit. Do not quote35.7% versus a4K unsorted comparator as original-production speedup.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/ARCHITECTURE.md": "5e76893ae0d692ce81b5292015302c5fc6944b9eab812a7617a3b8057d2848e5",
+        "tools/dsv41-hip/performance/history/BENCHMARK-RESULTS.md": "0afcae314647b93e4c9b7bd9c03cc9c3e1ebb00bc2b8838215d1c19c2a58accb"
+      }
+    },
+    {
+      "id": "direct-dmabuf-two-ticket-overlap",
+      "commit": "6f2c542741dcece533ce66b08d412b7ed240436d",
+      "status": "retained-optional-dma-on",
+      "kind": "throughput",
+      "description": "Direct registered GPU bulk buffers, persistent worker, two ZIP gathers and oldest-first progress.",
+      "evidence": [
+        "tools/dsv41-hip/performance/history/RDMA-OVERLAP-RESULTS.md"
+      ],
+      "scope": "Historical balanced incremental comparison versus same-build legacy about2.05%32K/2.06%65K; fixed-order final-runtime spotcheck separate. Cumulative gain must be measured directly against original19e.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/performance/history/RDMA-OVERLAP-RESULTS.md": "6112efa8e14e7fe7eb1d9173e85b427dcbbaaf39e5f5e7070df077ea275734c6"
+      }
+    },
+    {
+      "id": "two-producer-regions",
+      "commit": "26d29158c1024530ef6547869bec97fefe744686",
+      "status": "retained-optional-dma-on",
+      "kind": "throughput",
+      "description": "Publish two complete GPU-produced row regions to overlap DMA-BUF transfer with remaining production.",
+      "evidence": [
+        "tools/dsv41-hip/evidence/dma-gains-20261206/DELIVERY.json"
+      ],
+      "scope": "Qualified12pairs/4windows each: +.737%32K, +.861%65K versus previous6fDMA-on. Latest branch selector enables2regions only in DMA-on.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/evidence/dma-gains-20261206/DELIVERY.json": "1eb6c710a362dc3dabc73f30ab1bb89e8978504477e725a4a06b57dd8f465c09"
+      }
+    },
+    {
+      "id": "adaptive-producer-cpu-cadence",
+      "commit": "1293c0084893eda7ba55e99c25450863c7b6544e",
+      "status": "retained-separate-cpu-profile",
+      "kind": "cpu",
+      "description": "Producer25us pause only for incoming chunks>=2048 rows; small chunks and active CQ progress retain polling.",
+      "evidence": [
+        "tools/dsv41-hip/evidence/dma-gains-20261206/results/dma-adaptive-efficiency-qualification.json"
+      ],
+      "scope": "About25\u201332%lower process CPU/token32K/65K versus matching-binary control, latency/decode guards pass. No TPS or wall-power gain; not combined with2region profile.",
+      "evidence_sha256": {
+        "tools/dsv41-hip/evidence/dma-gains-20261206/results/dma-adaptive-efficiency-qualification.json": "f2575eec460b0abe8b248c3bd8d8bca976daea71d68e8a78db6eb6a684a1f95a"
+      }
+    }
+  ]
+}

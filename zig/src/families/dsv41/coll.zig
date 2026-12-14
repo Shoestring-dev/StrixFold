@@ -130,6 +130,14 @@ pub const Coll = struct {
         /// The all-gather in two halves (Coll.gatherBegin / gatherEnd; null: the gather runs whole at its end).
         gather_begin: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize) Error!void = null,
         gather_end: ?*const fn (ptr: *anyopaque, stream: gpu.Stream) Error!void = null,
+        /// Optional opaque-ticket transport. null return falls back to the single-pending interface.
+        gather_submit: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize) Error!?u64 = null,
+        gather_finish: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, ticket: u64) Error!void = null,
+        can_queue: ?*const fn (ptr: *anyopaque, previous: Pending, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool = null,
+        set_producer_poll: ?*const fn (ptr: *anyopaque, rows: usize, microseconds: ?usize) Error!void = null,
+        producer_tiles: ?*const fn (ptr: *anyopaque) usize = null,
+        gather_prepare: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize, ends: []const usize) Error!?u64 = null,
+        gather_publish: ?*const fn (ptr: *anyopaque, ticket: u64, tile: usize) Error!void = null,
         /// Optional COLL_FOLD endpoints (device-proxy transports only): finish a begun slot gather by reading peer
         /// directly from the RX slot into the consumer's op, returning true if folded (consuming the begun gather) or
         /// false to let the caller run gatherEnd + the separate kernel.
@@ -145,6 +153,9 @@ pub const Coll = struct {
         check: ?*const fn (ptr: *anyopaque) Error!void = null,
         /// How many gathers this rank's transport has moved so far (diagnostics; null: it does not count).
         counts: ?*const fn (ptr: *anyopaque) Counts = null,
+        direct_buffers: ?*const fn (ptr: *anyopaque) bool = null,
+        register_device: ?*const fn (ptr: *anyopaque, address: u64, bytes: usize) anyerror!void = null,
+        release_devices: ?*const fn (ptr: *anyopaque) void = null,
     };
 
     /// A transport's running totals, equal on both ranks whenever their streams stand at the same point: device-proxy
@@ -170,16 +181,47 @@ pub const Coll = struct {
     }
 
     /// A begun all-gather (gatherBegin), finished by gatherEnd.
-    pub const Pending = struct { site: Site, send: u64, recv: u64, bytes: usize };
+    pub const Pending = struct { site: Site, send: u64, recv: u64, bytes: usize, stream: ?gpu.Stream = null, ticket: ?u64 = null };
 
-    /// allGather split so the bytes can move while the GPU runs other work: gatherBegin takes `send` as the work
-    /// queued on `stream` so far leaves it and returns without waiting for it; work queued between the two calls must
-    /// neither write `send` nor touch `recv`; gatherEnd completes the gather (a host-staged transport blocks there
-    /// while the bytes move), and work queued on `stream` after it sees `recv`. One begun gather at a time per Coll and
-    /// no other call on it in between; both ranks pair them alike. A transport without the split gathers at the end
-    /// (the same bytes, no overlap).
+    /// Opt-in producer prefixes. Prepare follows all prior consumers of recv on the same stream;
+    /// publish follows the GPU writes to each prefix, in increasing tile order. End waits for all bytes.
+    /// Private benchmark control, sampled only at a prefill chunk boundary; absent by default.
+    pub fn configureProducerPoll(c: Coll, rows: usize) !void {
+        const path = std.c.getenv("TF_COLL_BULK_PRODUCER_POLL_FILE") orelse {
+            if (c.vtable.set_producer_poll) |f| try f(c.ptr, rows, null);
+            return;
+        };
+        const setter = c.vtable.set_producer_poll orelse return error.Unsupported;
+        const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true });
+        if (fd < 0) return error.BadProducerPollControl;
+        defer _ = std.c.close(fd);
+        var buffer: [4]u8 = undefined;
+        const len = std.c.pread(fd, &buffer, buffer.len, 0);
+        if (len <= 0 or len == buffer.len) return error.BadProducerPollControl;
+        const value = try @import("rdma_bulk_settings.zig").parseProducerPoll(buffer[0..@intCast(len)]);
+        try setter(c.ptr, rows, value);
+    }
+    pub fn producerTiles(c: Coll) usize {
+        if (c.timer != null) return 1;
+        return if (c.vtable.producer_tiles) |f| f(c.ptr) else 1;
+    }
+    pub fn gatherPrepare(c: Coll, site: Site, send: u64, recv: u64, bytes: usize, ends: []const usize, stream: gpu.Stream) Error!?Pending {
+        const f = c.vtable.gather_prepare orelse return null;
+        if (c.timer != null) return null;
+        const ticket = try f(c.ptr, stream, site, send, recv, bytes, ends) orelse return null;
+        return .{ .site = site, .send = send, .recv = recv, .bytes = bytes, .stream = stream, .ticket = ticket };
+    }
+    pub fn gatherPublish(c: Coll, pending: Pending, tile: usize) Error!void {
+        return (c.vtable.gather_publish orelse return error.CollectiveFailed)(c.ptr, pending.ticket orelse return error.CollectiveFailed, tile);
+    }
+
+    /// Begin without waiting; work until end cannot modify send/access recv. A second ticket requires canQueue.
     pub fn gatherBegin(c: Coll, site: Site, send: u64, recv: u64, count: usize, dtype: DType, stream: gpu.Stream) Error!Pending {
-        const p: Pending = .{ .site = site, .send = send, .recv = recv, .bytes = count * dtype.size() };
+        var p: Pending = .{ .site = site, .send = send, .recv = recv, .bytes = count * dtype.size(), .stream = stream };
+        if (c.timer == null) if (c.vtable.gather_submit) |f| {
+            p.ticket = try f(c.ptr, stream, site, send, recv, p.bytes);
+            if (p.ticket != null) return p;
+        };
         const t = c.timer orelse {
             if (c.vtable.gather_begin) |f| try f(c.ptr, stream, site, send, recv, p.bytes);
             return p;
@@ -190,7 +232,14 @@ pub const Coll = struct {
         return p;
     }
 
+    pub fn canQueue(c: Coll, previous: Pending, send: u64, recv: u64, count: usize, dtype: DType, stream: gpu.Stream) bool {
+        if (c.timer != null) return false;
+        const f = c.vtable.can_queue orelse return false;
+        return f(c.ptr, previous, stream, send, recv, count * dtype.size());
+    }
+
     pub fn gatherEnd(c: Coll, p: Pending, stream: gpu.Stream) Error!void {
+        if (p.ticket) |ticket| return (c.vtable.gather_finish orelse return error.CollectiveFailed)(c.ptr, stream, ticket);
         const t = c.timer orelse {
             if (c.vtable.gather_end) |f| return f(c.ptr, stream);
             return c.vtable.all_gather(c.ptr, stream, p.site, p.send, p.recv, p.bytes);
@@ -224,22 +273,25 @@ pub const Coll = struct {
     }
 
     /// Folds gatherEnd + glue.add2_bf16 when the transport supports it; returns false (leaving `p` pending) otherwise.
-    pub fn gatherEndAdd2Bf16(c: Coll, _: Pending, own: u64, out: u64, count: usize, stream: gpu.Stream) Error!bool {
-        if (c.timer != null) return false;
+    pub fn gatherEndAdd2Bf16(c: Coll, p: Pending, own: u64, out: u64, count: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
         const f = c.vtable.gather_end_add2_bf16 orelse return false;
         return f(c.ptr, stream, own, out, count);
     }
 
     /// Folds gatherEnd + _hc_post when the transport supports it; returns false (leaving `p` pending) otherwise.
-    pub fn gatherEndHcPost(c: Coll, _: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
-        if (c.timer != null) return false;
+    pub fn gatherEndHcPost(c: Coll, p: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
         const f = c.vtable.gather_end_hc_post orelse return false;
         return f(c.ptr, stream, own, h_in, h_out, post, comb, rows, d);
     }
 
     /// Folds gatherEnd + 2x copyRows head transpose when supported; returns false (leaving `p` pending) otherwise.
-    pub fn gatherEndHeadRows(c: Coll, _: Pending, own: u64, out: u64, rows: usize, row_bytes: usize, stream: gpu.Stream) Error!bool {
-        if (c.timer != null) return false;
+    pub fn gatherEndHeadRows(c: Coll, p: Pending, own: u64, out: u64, rows: usize, row_bytes: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
         const f = c.vtable.gather_end_head_rows orelse return false;
         return f(c.ptr, stream, own, out, rows, row_bytes);
     }
@@ -259,6 +311,19 @@ pub const Coll = struct {
 
     pub fn close(c: Coll) void {
         c.vtable.close(c.ptr);
+    }
+
+    pub fn directBuffers(c: Coll) bool {
+        return if (c.vtable.direct_buffers) |f| f(c.ptr) else false;
+    }
+
+    pub fn registerDevice(c: Coll, address: u64, bytes: usize) !void {
+        const f = c.vtable.register_device orelse return error.Unsupported;
+        try f(c.ptr, address, bytes);
+    }
+
+    pub fn releaseDevices(c: Coll) void {
+        if (c.vtable.release_devices) |f| f(c.ptr);
     }
 };
 
@@ -316,8 +381,8 @@ pub const Timer = struct {
     fn stop(t: *Timer, stream: gpu.Stream, kind: Kind, t0: u64) Error!void {
         if (t.mode == .sync) try t.drain(stream);
         const s = if (t.in_pass) &t.pass else &t.rounds;
-        s.calls[@intFromEnum(kind)] += 1;
-        s.ns[@intFromEnum(kind)] += nowNs() -| t0 + t.begun_ns;
+        s.calls[@backingInt(kind)] += 1;
+        s.ns[@backingInt(kind)] += nowNs() -| t0 + t.begun_ns;
         t.begun_ns = 0;
     }
 
@@ -338,11 +403,11 @@ pub const Timer = struct {
         const r = t.rounds;
         const per = if (t.round_count == 0) 0 else ms(r.totalNs()) / @as(f64, @floatFromInt(t.round_count));
         return std.fmt.bufPrint(buf, "lanes: step {d} rank {d} coll time ({s}, {s}): pass {d:.3} ms (all_gather {d} {d:.3}, exchange {d} {d:.3}, prompt_gather {d} {d:.3}); rounds {d} {d:.3} ms (all_gather {d} {d:.3}, exchange {d} {d:.3}, prompt_gather {d} {d:.3}), {d:.3} ms a round", .{
-            step,                     rank,       at,          if (t.mode == .sync) "sync" else "call",
-            ms(p.totalNs()),          p.calls[0], ms(p.ns[0]), p.calls[1],
-            ms(p.ns[1]),              p.calls[2], ms(p.ns[2]), t.round_count,
-            ms(r.totalNs()),          r.calls[0], ms(r.ns[0]), r.calls[1],
-            ms(r.ns[1]),              r.calls[2], ms(r.ns[2]), per,
+            step,            rank,       at,          if (t.mode == .sync) "sync" else "call",
+            ms(p.totalNs()), p.calls[0], ms(p.ns[0]), p.calls[1],
+            ms(p.ns[1]),     p.calls[2], ms(p.ns[2]), t.round_count,
+            ms(r.totalNs()), r.calls[0], ms(r.ns[0]), r.calls[1],
+            ms(r.ns[1]),     r.calls[2], ms(r.ns[2]), per,
         }) catch buf[0..0];
     }
 
@@ -403,7 +468,6 @@ test "a collective counts bytes by element type, passes its site, and refuses an
     try std.testing.expectEqual(@as(usize, 40), f.bytes);
     try std.testing.expectEqual(Phase.prompt_moe, f.site.phase);
 }
-
 
 test "TF_DS_COLL_TIME: unset, empty or 0 is off; 1 is call, sync is sync; anything else is refused" {
     try std.testing.expectEqual(@as(?Timer.Mode, null), try Timer.parseMode(null));
@@ -526,4 +590,73 @@ test "TF_DS_COLL_TIME: sums by kind into the pass and the rounds, sync drains ar
     t.mode = .call;
     try Recorder.issue(c);
     try std.testing.expectEqual(@as(u64, 0), fake_drains);
+}
+
+/// TP2 cross-span checks allow each gather's own in-place send but reject overflow and cross-ticket aliases.
+pub fn disjointGathers(asend: u64, arecv: u64, abytes: usize, bsend: u64, brecv: u64, bbytes: usize) bool {
+    if (abytes > std.math.maxInt(u64) / 2 or bbytes > std.math.maxInt(u64) / 2) return false;
+    const spans_a = [_][2]u64{ .{ asend, abytes }, .{ arecv, 2 * abytes } };
+    const spans_b = [_][2]u64{ .{ bsend, bbytes }, .{ brecv, 2 * bbytes } };
+    for (spans_a) |a| for (spans_b) |b| {
+        if (a[1] > std.math.maxInt(u64) - a[0] or b[1] > std.math.maxInt(u64) - b[0]) return false;
+        if (a[1] != 0 and b[1] != 0 and a[0] < b[0] + b[1] and b[0] < a[0] + a[1]) return false;
+    };
+    return true;
+}
+
+test "pending gathers reject cross aliases and overflowing spans but permit disjoint in-place halves" {
+    const t = std.testing;
+    try t.expect(disjointGathers(100, 100, 50, 300, 300, 50));
+    try t.expect(!disjointGathers(100, 100, 50, 199, 300, 50));
+    try t.expect(!disjointGathers(100, 100, 50, 300, 199, 50));
+    try t.expect(!disjointGathers(std.math.maxInt(u64) - 1, 100, 50, 300, 300, 50));
+}
+
+test "opaque DMA tickets finish through their transport instead of fused slot consumers" {
+    const Fake = struct {
+        folds: usize = 0,
+        finished: ?u64 = null,
+        fn of(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, _: Site, _: u64, _: u64, _: usize) Error!void {
+            return error.CollectiveFailed;
+        }
+        fn submit(_: *anyopaque, _: gpu.Stream, _: Site, _: u64, _: u64, _: usize) Error!?u64 {
+            return 7;
+        }
+        fn finish(ptr: *anyopaque, _: gpu.Stream, ticket: u64) Error!void {
+            of(ptr).finished = ticket;
+        }
+        fn add(ptr: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: usize) Error!bool {
+            of(ptr).folds += 1;
+            return true;
+        }
+        fn hc(ptr: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) Error!bool {
+            of(ptr).folds += 1;
+            return true;
+        }
+        fn head(ptr: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: usize, _: usize) Error!bool {
+            of(ptr).folds += 1;
+            return true;
+        }
+        fn abort(_: *anyopaque, _: Reason) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    var f: Fake = .{};
+    const vt: Coll.VTable = .{ .all_gather = Fake.gather, .abort = Fake.abort, .close = Fake.close, .gather_submit = Fake.submit, .gather_finish = Fake.finish, .gather_end_add2_bf16 = Fake.add, .gather_end_hc_post = Fake.hc, .gather_end_head_rows = Fake.head };
+    const c: Coll = .{ .ptr = &f, .vtable = &vt, .rank = 0, .world = 2, .capturable = false };
+    const p = try c.gatherBegin(.at(.round_moe, 0), 0x1000, 0x2000, 1024, .f32, undefined);
+    try std.testing.expect(!try c.gatherEndAdd2Bf16(p, 0, 0, 1024, undefined));
+    try std.testing.expect(!try c.gatherEndHcPost(p, 0, 0, 0, 0, 0, 1, 1024, undefined));
+    try std.testing.expect(!try c.gatherEndHeadRows(p, 0, 0, 1, 4096, undefined));
+    try std.testing.expectEqual(@as(usize, 0), f.folds);
+    try c.gatherEnd(p, undefined);
+    try std.testing.expectEqual(@as(?u64, 7), f.finished);
+    var slot = p;
+    slot.ticket = null;
+    try std.testing.expect(try c.gatherEndAdd2Bf16(slot, 0, 0, 1024, undefined));
+    try std.testing.expect(try c.gatherEndHcPost(slot, 0, 0, 0, 0, 0, 1, 1024, undefined));
+    try std.testing.expect(try c.gatherEndHeadRows(slot, 0, 0, 1, 4096, undefined));
+    try std.testing.expectEqual(@as(usize, 3), f.folds);
 }

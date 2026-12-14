@@ -1,0 +1,10 @@
+{
+  "events": 72,
+  "events_bracketing_prefill": 0,
+  "maximum_nearest_response_end_seconds": 0.498096843,
+  "classification": "Observed CQ responder/flush counters at mode lifecycle boundaries; no retransmission, retry, discard, timeout or ICRC deltas in the full-window counter selection. No error-counter increment brackets any recorded prefill, including warmups. All72 sample intervals are within3seconds of response completion. Some sample intervals overlap the final response tail because sampling is1second; exact error timestamps are not established.",
+  "source_reference": "zig/src/families/dsv41/rdma_nic.zig:201-214 Nic.toErr/stopQp;rdma_bulk.zig:518-530 Bulk.quiesce moves QP toERR before destroying it;posted receive depth256.",
+  "documentation": "https://docs.nvidia.com/nvidia-mlnx-en-documentation-v24-01-0-3-3-1.pdf",
+  "documentation_issue": "1264359: unused receive WQEs can raise resp_cqe_error in RDMA-CM perftest. Consistent explanation, not proof that every application error is benign.",
+  "limits": "Retain original counters and raw1second samples; do not label all full-window hardware errors zero or infer packet loss from CQ flushes alone. Cross-host wall clocks are approximately aligned."
+}

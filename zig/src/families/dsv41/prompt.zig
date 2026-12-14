@@ -72,6 +72,7 @@ pub const Arena = struct {
     at: usize = 0, // its next free byte
     used: usize = 0,
     reserved: usize = 0,
+    communication: ?*const coll.Coll = null,
 
     const max_blocks = 1024;
     const block: usize = 256 << 20;
@@ -95,6 +96,7 @@ pub const Arena = struct {
     }
 
     pub fn deinit(a: *Arena) void {
+        if (a.communication) |comm| comm.releaseDevices();
         for (a.blocks[0..a.n]) |*b| b.free();
         a.n = 0;
     }
@@ -113,6 +115,17 @@ pub const Arena = struct {
         a.at = at + bytes;
         a.used += bytes;
         return a.blocks[a.cur.?].ptr + at;
+    }
+
+    /// GPU-direct buffers have independent ownership/coherence and are never suballocated with unrelated work.
+    pub fn takeComm(a: *Arena, bytes: usize) !u64 {
+        const comm = a.communication orelse return a.take(bytes);
+        if (!comm.directBuffers()) return a.take(bytes);
+        if (bytes == 0) return a.take(0);
+        const i = try a.grow(bytes);
+        a.used += bytes;
+        try comm.registerDevice(a.blocks[i].ptr, bytes);
+        return a.blocks[i].ptr;
     }
 };
 
@@ -605,10 +618,11 @@ pub const Chunk = struct {
         ch.post = try a.take(cap * hc * 4);
         ch.comb = try a.take(cap * hc * hc * 4);
         ch.pa = if (in_place_hip) 0 else try a.take(cap * d * 4);
-        ch.ga = try a.take(e.world * cap * d * 4);
+        ch.ga = try a.takeComm(e.world * cap * d * 4);
         ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
-        ch.gm = try a.take(e.world * cap * d * 4);
-        ch.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * cap * d * 2) else 0;
+        // The previous consumer is ordered before reuse on e.s; each split half still owns its gather.
+        ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null) ch.ga else try a.takeComm(e.world * cap * d * 4);
+        ch.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.takeComm(e.world * cap * d * 2) else 0;
         // a based segment's compact post scratch: the bf16 collective staging (idle by the mixes) when it is large enough
         ch.hc_g = if (ch.g_bf16 != 0 and ch.cap >= 2 * ring_extra) ch.g_bf16 else 0;
         // Step-local compute scratch (never live across split halves on the single stream)
@@ -678,6 +692,7 @@ pub const Chunk = struct {
         if (min_ratio != 0) {
             const ih = c.index_heads * c.index_head_dim;
             ch.max_comp = tokens / min_ratio;
+            if (scratch) |other| if (other.max_comp != ch.max_comp) return error.SharedChunkContext;
             ch.kvc = if (scratch) |o| o.kvc else try a.take(cap * c.head_dim * 4);
             ch.scc = if (scratch) |o| o.scc else try a.take(cap * c.head_dim * 4);
             ch.lat = if (scratch) |o| o.lat else try a.take(cap * c.head_dim * 2);
@@ -730,7 +745,7 @@ pub const Chunk = struct {
             const ek_n = if (engramHalves(e)) ew.n / 2 else ew.n; // engramHalves only stores this rank's column half in ek
             ch.eb = if (scratch) |o| o.eb else try a.take(cap * ew.k * 2);
             ch.ek = try a.take(cap * ek_n * 4);
-            ch.ekg = try a.take(e.world * cap * en * 4);
+            ch.ekg = try a.takeComm(e.world * cap * en * 4);
             // the HC compact prefers the Engram gather (idle during the mixes): never the collective staging buffer
             if (ch.ekg != 0) ch.hc_g = ch.ekg;
             ch.kv = if (scratch) |o| o.kv else try a.take(cap * en * 2);
@@ -768,7 +783,6 @@ pub const Chunk = struct {
         // prefill.Workspace: the largest prompt GEMM's rotated input and (only when unpack fallback is reachable) W_q and H
         var max_xk: usize = 0;
         var max_kn: usize = 0;
-        var need_unpack = false;
         for (e.w.layers) |lay| {
             var ls: [16]?weights.Linear = @splat(null);
             ls[0] = lay.wq_a;
@@ -790,18 +804,11 @@ pub const Chunk = struct {
                 const l = ol orelse continue;
                 if (l.dense != 0) continue; // (hipBLAS reads it as it is)
                 max_xk = @max(max_xk, l.k);
-                if (e.pf.gemm[l.k2][0] == null or e.pf.gemm[l.k2][1] == null) {
-                    need_unpack = true;
-                    max_kn = @max(max_kn, @as(usize, l.k) * l.n);
-                }
+                max_kn = @max(max_kn, exl3_prefill.unpackElements(e.pf, l));
             }
         }
-        ch.ws = .{
-            .xh = try a.take(cap * max_xk * 2),
-            .w = if (need_unpack) try a.take(max_kn * 2) else 0,
-            .h = if (need_unpack) try a.take(128 * 128 * 2) else 0,
-        };
-        ch.blas_ws = try a.take(blas.Blas.workspace_bytes); // (Model opens BLAS on the first)
+        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = if (max_kn > 0) try a.take(max_kn * 2) else 0, .h = if (max_kn > 0) try a.take(128 * 128 * 2) else 0 };
+        ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -815,7 +822,7 @@ pub const Chunk = struct {
             ch.head_x = try a.take(d * 2);
             ch.head_l = if (in_place_hip) 0 else try a.take(l.n * 4);
             const hn = if (two2d(e)) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
-            ch.head_g = try a.take(e.world * hn * 4);
+            ch.head_g = try a.takeComm(e.world * hn * 4);
             ch.head_b = try a.take(e.world * hn * 4);
         }
         if (e.w.dspark) |ds| {
@@ -1298,6 +1305,20 @@ pub var idx_split_min_comp: usize = indexer_split.default_min_comp;
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    try attentionPrepare(e, ch, cs, sh, li, ring, floor, kv_done);
+    const lay = e.w.layers[li];
+    if (two2d(e)) |t| return t.woB(e, ch, lay);
+    try attentionOutputRange(e, ch, li, 0, ch.n);
+    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), e.c.hidden, ch.attnOut(e), e.c.hidden, e.c.hidden, ch.n, false);
+}
+
+pub fn attentionOutputRange(e: *const Engine, ch: *Chunk, li: usize, first: usize, rows: usize) !void {
+    const lay = e.w.layers[li];
+    const uw = lay.groups * lay.wo_a[0].n;
+    try mmRows(e, ch, rows, lay.wo_b, ch.u + first * uw * 2, uw, ch.attnOut(e) + first * e.c.hidden * 4, .fp32, e.c.hidden);
+}
+
+pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1491,11 +1512,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
-    if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
-    try probeAttn(e, ch, li, 3);
-    try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
-    // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
-    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
+    if (two2d(e) == null) try probeAttn(e, ch, li, 3); // the 2D path probes nothing here (its woB runs in attention)
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
@@ -1799,7 +1816,7 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
-pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1823,6 +1840,15 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+}
+
+pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    const d = c.hidden;
+    const sl = e.slots();
+    try moeRouting(e, ch, li);
     if (two2d(e)) |t| {
         if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
         return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
@@ -1847,6 +1873,21 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
     if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+/// The unchanged full-chunk routing/GU/down path, exposing only the final independent-row combine.
+pub fn moeTilePlan(e: *const Engine, ch: *Chunk, li: usize) ?exl3_experts.PfPlan {
+    const pf = e.ex.pf orelse return null;
+    if (pf.combine_range == null or e.w.layers[li].shared != null or two2d(e) != null) return null;
+    return exl3_experts.pfPlan(e.w.layers[li].experts, ch.xs, ch.x, e.c.hidden, ch.pick, ch.wts, ch.moeOut(e), ch.n, e.c.swiglu_limit);
+}
+pub fn moeTilePrepare(e: *const Engine, ch: *Chunk, li: usize, plan: exl3_experts.PfPlan) !void {
+    try moeRouting(e, ch, li);
+    try exl3_experts.promptPfPrefix(&e.ex.pf.?, e.s, plan);
+    if (pfHistOn()) try pfHist(e, ch, li, e.w.layers[li].experts.count);
+}
+pub fn moeTileOutput(e: *const Engine, plan: exl3_experts.PfPlan, first: usize, rows: usize) !void {
+    try exl3_experts.promptPfRange(&e.ex.pf.?, e.s, plan, first, rows);
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
@@ -1961,6 +2002,7 @@ pub const EngramHost = struct {
     ahead_start: usize = 0,
     ahead_n: usize = 0,
     ahead_err: ?anyerror = null,
+    trace_io: bool = false, // optional CPU intervals; does not synchronize the GPU or change ZIP
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     p_rows: u64 = 0,
@@ -2002,6 +2044,7 @@ pub const EngramHost = struct {
             .w = try gpa.alloc(u8, cap * k * t.row_w),
             .s = try gpa.alloc(u8, cap * k * t.row_s),
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
+            .trace_io = if (std.c.getenv("TF_DS_PREFILL_IO_STATS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
         };
     }
 };
@@ -2026,6 +2069,7 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
 }
 
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
+    const t0 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
@@ -2035,6 +2079,7 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
         for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
+    const t1 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     if (eh.paio) |aio| {
         try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
@@ -2045,7 +2090,12 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     } else {
         try eh.pool.gatherDecode(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w]);
     }
+    // The ordered worker gather includes its fused decode; this is not exclusive disk time.
+    const t2 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     eh.ahead_ready[j] = true;
+    if (eh.trace_io) std.log.info("prefill_io read lo={d} start={d} rows={d} layer={d} begin_ns={d} read_begin_ns={d} read_end_ns={d} end_ns={d}", .{
+        eh.lo, start, n, li, t0, t1, t2, coll.Timer.nowNs(),
+    });
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
@@ -2349,7 +2399,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
         // bytes spare
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
-        const buf = try a.take(2 * bytes);
+        const buf = try a.takeComm(2 * bytes);
         const own = buf + r * bytes;
         try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4);

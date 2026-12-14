@@ -201,8 +201,18 @@ const Item = struct {
 
 fn stackIndex(j: u8, part: Item.Part) usize {
     return switch (part) {
-        .suh => switch (j) { 0 => 0, 1 => 1, 2 => 4, else => unreachable },
-        .svh => switch (j) { 0 => 2, 1 => 3, 2 => 5, else => unreachable },
+        .suh => switch (j) {
+            0 => 0,
+            1 => 1,
+            2 => 4,
+            else => unreachable,
+        },
+        .svh => switch (j) {
+            0 => 2,
+            1 => 3,
+            2 => 5,
+            else => unreachable,
+        },
         .tr => unreachable,
     };
 }
@@ -604,7 +614,10 @@ const Loader = struct {
         // Elsewhere (or on a source without a cache) the span is read whole below, before the device buffer, as before.
         var items: []const Item = &.{};
         var ring: ?*load_ring.Ring = null;
-        const cache_src = switch (L.src) { .cache => true, .shards => false };
+        const cache_src = switch (L.src) {
+            .cache => true,
+            .shards => false,
+        };
         if (comptime gpu.backend == .hip) {
             if (L.ring_on and cache_src) {
                 if (L.expertItems(prefixes, pq, e_count, &stacks)) |it| {

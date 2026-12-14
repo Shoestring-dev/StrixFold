@@ -211,7 +211,7 @@ pub fn deviceGaveUp(shared: *Shared, rank: u32, q: u64, nslot: u32, what: []cons
     const lw = &shared.slot[@intCast(last % nslot)];
     const site: u32 = @truncate(lw.site);
     std.log.warn("collectives: rank {d}: a device wait gave up (past TF_COLL_GPU_WAIT_S, or a done past its gather) while the proxy was {s} {d}: last staged {d} ({s} layer {d}, {d} bytes); slot {d} ready {d} done {d} consumed {d}", .{
-        rank, what, q, last, phaseName(site), site & 0xffff, lw.bytes,
+        rank, what,                                 q,                                   last,                                    phaseName(site), site & 0xffff, lw.bytes,
         slot, @atomicLoad(u64, &w.ready, .acquire), @atomicLoad(u64, &w.done, .acquire), @atomicLoad(u64, &w.consumed, .acquire),
     });
 }
@@ -221,7 +221,7 @@ fn logExchange(w: *const wire.Wire, rank: u32, cable: u8, q: u64, site: u32, byt
     var buf: [48]u8 = undefined;
     const arrival = if (w.peer_wait_ns == wire.never_arrived) "peer not arrived" else std.fmt.bufPrint(&buf, "peer arrived after {d} ms", .{w.peer_wait_ns / std.time.ns_per_ms}) catch "";
     std.log.warn("collectives: rank {d} proxy cable {d} exchange of gather {d} ({s} layer {d}, {d} bytes) after {d} ms: {s}{s}{s}; {s}", .{
-        rank, cable, q, phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
+        rank,                                cable,                                                      q,       phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
         if (w.status() != null) " " else "", if (w.status() != null) std.mem.sliceTo(&w.why, 0) else "", arrival,
     });
 }
@@ -490,7 +490,7 @@ pub const TcpProxy = struct {
         }
         t.begun = .{ .host = false, .recv = recv, .bytes = bytes };
         if (bytes == 0) return;
-        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
         const cfg: gpu.Config = .{ .grid = .{ .x = blocks(bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         t.stage.launch(stream, cfg, .{ .s = t.dev, .send = send, .tx = t.dev + t.tx_off, .own = recv + @as(u64, t.rank) * bytes, .bytes = bytes, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .site = site_word, .deadline = t.deadline_ticks }) catch {
             t.poison(5);
@@ -532,7 +532,7 @@ pub const TcpProxy = struct {
         if (wire_bytes > t.slot_bytes) return false;
         t.begun = .{ .host = false, .bf16 = true, .recv = recv, .bytes = wire_bytes };
         if (count == 0) return true;
-        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
         const cfg: gpu.Config = .{ .grid = .{ .x = blocks(wire_bytes), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         st.launch(stream, cfg, .{ .s = t.dev, .send = send, .tx = t.dev + t.tx_off, .own = recv + @as(u64, t.rank) * count * 4, .bytes = count, .slot_bytes = t.slot_bytes, .nslot = t.nslot, .site = site_word, .deadline = t.deadline_ticks }) catch {
             t.poison(5);
@@ -1026,7 +1026,7 @@ test "a peer that stops staging fails the proxy's exchange at the progress deadl
     };
     // rank 0 stages gather 1; rank 1 never does
     rk[0].shared.slot[1].bytes = 4096;
-    rk[0].shared.slot[1].site = (@as(u32, @intFromEnum(coll.Phase.prompt_engram)) << 16) | 3;
+    rk[0].shared.slot[1].site = (@as(u32, @backingInt(coll.Phase.prompt_engram)) << 16) | 3;
     @atomicStore(u64, &rk[0].shared.slot[1].ready, 1, .release);
     var core = rk[0].core();
     core.warn_ns = 100 * std.time.ns_per_ms;

@@ -1,0 +1,11 @@
+{
+  "native_commit": "7c845b73210d63aa71094fb6385dc3afce703ac8",
+  "original_commit": "19e0e7d66b3871b05ffea02f7f80d0ef652c1a66",
+  "original_config_sha256": "12cd2ca91827dc2a039bd9675365f48be95a16506285785cda13d04c3132c315",
+  "prepared_on_both_hosts": true,
+  "activated": false,
+  "configs": {
+    "strixfold-dma-off-7c845b73210d.conf": "221fab2d372148d63e79b000b5da49c7959fc7c4512f745f971661a89f48db1e",
+    "strixfold-dma-on-7c845b73210d.conf": "e20be5599c25089bb5fea5cb727b5a729d09f7722e9b1767060b002598bbe6d0"
+  }
+}

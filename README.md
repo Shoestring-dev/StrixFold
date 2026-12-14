@@ -1,5 +1,10 @@
 # StrixFold
 
+> `jmejiaperez` integrates orenaksakal's December 2026 source changes while
+> retaining the Mellanox DMA-BUF path. See [integration status and validation
+> requirements](tools/dsv41-hip/UPSTREAM-INTEGRATION.md). The new source requires
+> rebuilding and qualification; the measured native 7c deployment is unchanged.
+
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
 
@@ -19,6 +24,8 @@ suite (the original StrixFold main benchmark was 72%), with the same output qual
 ![Several chats at once: StrixFold main from 52.8 to 108 tokens per second, this fork from 68.0 to 139.1](docs/img/several-chats.svg)
 
 ## Results
+
+The figures below reproduce [orenaksakal’s published USB4 results](https://github.com/orenaksakal/StrixFold/commit/1a221753e3d335500e265542a8c7b51222f464b8). Measurements for this branch’s Mellanox pair remain in [the original-to-current comparison](tools/dsv41-hip/ORIGINAL-TO-CURRENT.md); the December source integration has not been benchmarked here.
 
 | | One chat | Prompt reading | Eight chats at once |
 |---|---:|---:|---:|

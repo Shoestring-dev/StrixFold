@@ -11,6 +11,7 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -61,7 +62,9 @@ const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) ring2d.Ring
 const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
-pub const chunk_rows = 2048;
+pub const chunk_rows = if (gpu.backend == .hip) 4096 else 2048;
+/// Physical sequence reservations keep their granularity when the prefill batch grows.
+pub const extent_rows = 2048;
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
@@ -79,13 +82,13 @@ pub fn chunkCaps(split_min: usize) [2]usize {
     return chunkCapsFor(split_min, chunk_rows);
 }
 
-/// Active prefill chunk width from TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096 (two 2048-row split halves,
-/// halving MoE weight reads while keeping sf-disk / snapshot alignment at model.chunk_rows = 2048).
+/// Active prefill width: 2048 or 4096. HIP keeps this branch's 4096-row solo default and 2048-row reservation extents;
+/// explicit settings change compute buffers without changing the persisted block granularity.
 pub fn prefillChunkFrom(v: ?[]const u8) error{BadSetting}!usize {
     const s = v orelse return chunk_rows;
     if (s.len == 0) return chunk_rows;
     const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
-    if (n != chunk_rows and n != 2 * chunk_rows) return error.BadSetting;
+    if (n != 2048 and n != 4096) return error.BadSetting;
     return n;
 }
 
@@ -248,7 +251,7 @@ pub const Model = struct {
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
-    prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
+    prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 or 4096 (HIP default)
     coll_bf16: bool = false, // TF_DS_COLL_DTYPE=bf16 (opt-in): hidden attn/MoE gathers in bf16 (head stays fp32)
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
@@ -606,6 +609,7 @@ pub const Model = struct {
 
         const t_setup = std.Io.Timestamp.now(io, .awake);
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
+        m.arena.communication = &m.coll; // error-unwind also drains staged DMA before freeing its GPU source/destination
         errdefer m.arena.deinit();
         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
         // round over NCCL world 4)
@@ -758,6 +762,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
         if (m.ev_head) |*ev| ev.deinit();
         if (m.amax_buf) |*b| b.free();
         if (m.amax_ref_buf) |*b| b.free();
@@ -826,7 +831,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @backingInt(o.modalities), .plan = "" };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -1003,9 +1008,19 @@ pub const Model = struct {
     /// A stream's prompt is about to fill pool slot `slot`, its compressed rows in its extent from position `base`.
     /// Wait for the next chunk's Engram read-ahead, if one runs (before the prompt it reads changes or goes).
     pub fn joinAhead(m: *Model) void {
-        if (m.ahead) |th| th.join();
+        if (m.ahead) |th| m.joinEngram(th);
         m.ahead = null;
         m.ahead_planned = false;
+    }
+
+    /// CPU join intervals may overlap queued GPU work; the profiler intersects them with GPU idle intervals.
+    fn joinEngram(m: *Model, th: std.Thread) void {
+        const trace = if (m.eh) |*eh| eh.trace_io else false;
+        const t0 = if (trace) coll.Timer.nowNs() else 0;
+        th.join();
+        if (trace) std.log.info("prefill_io join rank={d} start={d} rows={d} begin_ns={d} end_ns={d}", .{
+            m.rank, m.eh.?.ahead_start, m.eh.?.ahead_n, t0, coll.Timer.nowNs(),
+        });
     }
 
     /// Whether the chunk at `start` of n rows has its Engram rows planned by the chunk before (a split chunk then reads
@@ -1143,6 +1158,7 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
+        try m.coll.configureProducerPoll(n);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1365,11 +1381,11 @@ pub const Model = struct {
         var ahead: ?std.Thread = m.ahead;
         m.ahead = null;
         m.ahead_planned = false;
-        defer if (ahead) |th| th.join();
+        defer if (ahead) |th| m.joinEngram(th);
         if (!prompt.skip_engram) {
             if (m.eh) |*eh| {
                 if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                    ahead.?.join();
+                    m.joinEngram(ahead.?);
                     ahead = null;
                 }
                 if (ahead == null) {
@@ -1400,7 +1416,7 @@ pub const Model = struct {
             if (!prompt.skip_engram and e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (ahead) |th| {
-                    th.join();
+                    m.joinEngram(th);
                     ahead = null;
                 }
                 if (eh.ahead_err) |err| return err;
@@ -1413,7 +1429,7 @@ pub const Model = struct {
                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
                     // the next chunk's rows while this one's layers run
-                    const nn = @min(m.prefill_chunk, m.fill_seq.len - start - n);
+                    const nn = @min(n, m.fill_seq.len - start - n);
                     eh.ahead_start = start + n;
                     eh.ahead_n = nn;
                     eh.ahead_ready = .{ false, false };
@@ -1497,7 +1513,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = @min(m.prefill_chunk, m.fill_seq.len - start - n);
+            const nn = @min(n, m.fill_seq.len - start - n);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
@@ -1532,11 +1548,11 @@ pub const Model = struct {
         m.ahead_planned = false;
         var ahead: ?std.Thread = m.ahead;
         m.ahead = null;
-        defer if (ahead) |th| th.join();
+        defer if (ahead) |th| m.joinEngram(th);
         if (!prompt.skip_engram) {
             if (m.eh) |*eh| {
                 if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
-                    ahead.?.join();
+                    m.joinEngram(ahead.?);
                     ahead = null;
                 }
                 if (ahead == null) {
@@ -1564,6 +1580,15 @@ pub const Model = struct {
                 }
             }
             fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, u: *?Unpack, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
+                // Two disjoint DMA tickets may overlap only when no deferred unpack consumes the previous gather.
+                if (u.* == null) if (p.*) |q| {
+                    if (en.comm.canQueue(q, src, dst, count, dtype, en.s)) {
+                        const next_pending = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
+                        try en.comm.gatherEnd(q, en.s);
+                        p.* = next_pending;
+                        return;
+                    }
+                };
                 try flush(en, p, u);
                 p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
             }
@@ -1590,7 +1615,7 @@ pub const Model = struct {
             fn rows(mm: *Model, eh: *prompt.EngramHost, ahead_: *?std.Thread, ch: *prompt.Chunk, li: usize, sq: []const i32, t: *u64, p: *?coll.Coll.Pending, u: *?Unpack) !void {
                 const en = &mm.eng;
                 if (ahead_.*) |th| {
-                    th.join();
+                    mm.joinEngram(th);
                     ahead_.* = null;
                 }
                 if (eh.ahead_err) |err| return err;
@@ -1613,7 +1638,7 @@ pub const Model = struct {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (early_rows != li) {
                     if (ahead) |th| {
-                        th.join();
+                        m.joinEngram(th);
                         ahead = null;
                     }
                     if (eh.ahead_err) |err| return err;
@@ -1641,8 +1666,11 @@ pub const Model = struct {
                 try prompt.attnMixes(e, ch, li);
                 // hs[0] stops at replayCut and never absorbs DSpark taps; skipping it lets hs[1] share ch.taps
                 if (taps and hi == 1) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
-                try prompt.attention(e, ch, if (prompt.batchChunk(ch)) &m.caches else &m.view, shh, li, if (prompt.batchChunk(ch)) m.rings[li] else m.ring_view[li], 0, false);
-                try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_attn, li), ch.attnOut(e), ch.ga);
+                // a batched (multi-stream) chunk reads its own caches and rings: only a single-stream chunk takes the tiles
+                if (prompt.batchChunk(ch) or !try prompt_tiles.attention(e, ch, &m.view, shh, li, m.ring_view[li], &pend)) {
+                    try prompt.attention(e, ch, if (prompt.batchChunk(ch)) &m.caches else &m.view, shh, li, if (prompt.batchChunk(ch)) m.rings[li] else m.ring_view[li], 0, false);
+                    try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_attn, li), ch.attnOut(e), ch.ga);
+                }
             }
             if (early) {
                 try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend, &pend_unpack);
@@ -1650,8 +1678,10 @@ pub const Model = struct {
             }
             for (hs, 0..) |ch, hi| {
                 try prompt.ffnMixes(e, ch, li);
-                try prompt.moe(e, ch, li);
-                try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_moe, li), ch.moeOut(e), ch.gm);
+                if (!try prompt_tiles.moe(e, ch, li, &pend)) {
+                    try prompt.moe(e, ch, li);
+                    try Zip.nextHidden(e, ch, &pend, &pend_unpack, .at(.prompt_moe, li), ch.moeOut(e), ch.gm);
+                }
                 prompt.endLayer(ch);
                 if (early and hi == 0) {
                     try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend, &pend_unpack);
@@ -1838,7 +1868,7 @@ pub const Model = struct {
                 if (m.rd.head == .candidates) {
                     try m.fullHeadGather(R);
                 } else if (!(overlap and read == .logits)) {
-                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logitsAddr(R));
+                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
                 }
             }
         }
@@ -2012,6 +2042,9 @@ pub const Model = struct {
 };
 
 test "a split keeps the first half encoder-only and both halves within their chunks" {
+    try std.testing.expectEqual(@as(?usize, 2048), Model.splitAt(4096, 4096, 2048, 2048));
+    try std.testing.expectEqual(@as(?usize, 2048), Model.splitAt(4096, 3968, 2048, 2048));
+    try std.testing.expectEqual(@as(?usize, null), Model.splitAt(4096, 2047, 2048, 2048));
     try std.testing.expectEqual(@as(?usize, 1024), Model.splitAt(2048, 2048, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, 1024), Model.splitAt(2048, 1920, 1024, 1024)); // the prompt's last chunk
     try std.testing.expectEqual(@as(?usize, 1004), Model.splitAt(2010, 1882, 1024, 1024));
@@ -2032,11 +2065,13 @@ test "a launch identity is one plan token of at most 16 characters" {
 test "the handshake names what orders a prompt chunk's gathers: split, zip, chunk rows, phase timer, frames" {
     var b: [128]u8 = undefined;
     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
-    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
-    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=2048/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
+    try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "4096/0" else "2048/0") ++ " phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
     try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrderFor(&b, 256, true, false, 4096));
-    try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom(null));
-    try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom(""));
+    try std.testing.expectEqual(chunk_rows, try prefillChunkFrom(null));
+    try std.testing.expectEqual(chunk_rows, try prefillChunkFrom(""));
     try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom("2048"));
     try std.testing.expectEqual(@as(usize, 4096), try prefillChunkFrom("4096"));
     for ([_][]const u8{ "0", "1024", "3072", "8192", "abc" }) |v| try std.testing.expectError(error.BadSetting, prefillChunkFrom(v));
@@ -2046,7 +2081,9 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
     // the stock format, byte for byte (frames= is the protocol number: the disk frames do not change it)
-    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=" ++
+        (if (gpu.backend == .hip) "4096" else "2048") ++ " replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
@@ -2092,7 +2129,9 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=" ++
+        (if (gpu.backend == .hip) "4096" else "2048") ++ " replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
@@ -2153,7 +2192,9 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=" ++
+        (if (gpu.backend == .hip) "4096" else "2048") ++ " replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
@@ -2187,7 +2228,9 @@ test "TF_DS_COLL_DTYPE: default f32 keeps stock plan/namespace; opt-in bf16 isol
     const di = @import("disk_identity.zig");
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
-    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+    const stock = "drafts=true engram=true graphs=true pool=8192 streams=4 round_rows=16 chunk_rows=" ++
+        (if (gpu.backend == .hip) "4096" else "2048") ++ " replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=" ++
+        (if (gpu.backend == .hip) "2048/2048" else "1024/1024") ++ " phase_timer=false frames=" ++
         std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
         " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=false disk=1";
     var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
