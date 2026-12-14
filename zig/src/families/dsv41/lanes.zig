@@ -556,7 +556,7 @@ const Lane = struct {
 /// per verify width its rounds' count, ms sum and sum of squares; the drafter passes' the same; the drafts each round
 /// verified, the accepted prefix, the committed tokens (the prefix and the drawn token after it); rounds whose first
 /// draft was rejected, whose every draft was accepted, whose drafts held an end-of-sequence token, whose window
-/// reached the reply's token budget; and the graphs' stretches captured, replayed and run eagerly meanwhile.
+/// reached the reply's token budget; and the graphs' stretches captured, replayed, run eagerly and evicted meanwhile.
 const Telemetry = struct {
     const Moments = struct {
         n: u64 = 0,
@@ -577,7 +577,7 @@ const Telemetry = struct {
     full_accepted: u64 = 0,
     eos_drafted: u64 = 0,
     budget_reached: u64 = 0,
-    graphs0: [3]u64 = .{ 0, 0, 0 }, // the graphs' counters at the request's prefill
+    graphs0: [4]u64 = .{ 0, 0, 0, 0 }, // the graphs' counters at the request's prefill
 
     /// One verify window of a stream (its end-of-sequence tokens, the reply tokens it had, its budget).
     fn verified(t: *Telemetry, eos: []const u32, emitted: usize, max_new: usize, ids: []const i32, drawn: []const u32, ms: f64) void {
@@ -612,7 +612,7 @@ const Telemetry = struct {
             first = false;
         };
         try w.print("}}, \"draft_ms\": [{d}, {d:.3}, {d:.3}], \"drafted\": {d}, \"accepted\": {d}, \"committed\": {d}, \"first_rejected\": {d}, \"full_accepted\": {d}, \"eos_drafted\": {d}, \"budget_reached\": {d}", .{ t.draft.n, t.draft.sum, t.draft.sq, t.drafted, t.accepted, t.committed, t.first_rejected, t.full_accepted, t.eos_drafted, t.budget_reached });
-        if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2] });
+        if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}, \"evicted\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2], g.evicted - t.graphs0[3] });
         try w.writeAll("}");
     }
 };
@@ -1025,7 +1025,7 @@ pub const Lanes = struct {
             notePass(m, self.step, 0, len, slot, base, detail);
         }
         var tel: Telemetry = .{};
-        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager };
+        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.evicted };
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
         self.used[slot] = true;
         errdefer {
@@ -3853,6 +3853,14 @@ test "a request's telemetry: accepted prefixes, first rejections, full acceptanc
     // a buffer too small for the object: nothing, rather than a cut JSON
     var small: [16]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), t.write(null, &small));
+}
+
+test "a request's telemetry: the graphs' counters since its prefill, evictions included" {
+    var t: Telemetry = .{ .graphs0 = .{ 2, 3, 4, 5 } }; // the counters at the request's prefill
+    var g: round.Graphs = .{ .gpa = std.testing.allocator, .captured = 7, .replayed = 9, .eager = 6, .evicted = 8 };
+    var buf: [512]u8 = undefined;
+    const n = t.write(&g, &buf);
+    try std.testing.expectEqualStrings("{\"rounds_by_rows\": {}, \"draft_ms\": [0, 0.000, 0.000], \"drafted\": 0, \"accepted\": 0, \"committed\": 0, \"first_rejected\": 0, \"full_accepted\": 0, \"eos_drafted\": 0, \"budget_reached\": 0, \"graphs\": {\"captured\": 5, \"replayed\": 6, \"eager\": 2, \"evicted\": 3}}", buf[0..n]);
 }
 
 test "draftKey: a sampled stream that asks for it, at its temperature times the draft temperature" {

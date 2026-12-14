@@ -528,7 +528,7 @@ pub const Model = struct {
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
-            m.graphs = round.Graphs.init(gpa);
+            m.graphs = try round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
         }
         if (o.side) try m.rd.useSide(&m.eng);
