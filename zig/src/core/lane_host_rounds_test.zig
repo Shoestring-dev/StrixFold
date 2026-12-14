@@ -23,6 +23,10 @@ const Seen = struct {
     submit_short_at: ?usize = null, // a short request arrives in this chunk of the long pass
     cancel_long_at: ?usize = null, // the paused pass is cancelled in this chunk
     cancel_decoder_at: ?usize = null, // the decoding stream is, from the test's own thread, in this chunk
+    begin_queued: std.atomic.Value(bool) = .init(false),
+    pause_decoder_after_cancel: bool = false,
+    resume_decoder: std.atomic.Value(bool) = .init(true),
+    decoder_paused: std.atomic.Value(bool) = .init(false),
     long_chunks: usize = 0,
     long_decoded: [chunks]usize = @splat(0),
     short_chunks: usize = 0,
@@ -69,7 +73,15 @@ const Seen = struct {
             },
             else => {},
         }
+        const pause = q.pause_decoder_after_cancel and i == 1 and e.* == .tokens and q.done[2] == .cancelled and !q.resume_decoder.load(.acquire);
         q.mutex.unlock(std.testing.io);
+        // Hold the first decoder callback until both requests have been submitted: the fake can otherwise
+        // finish the decoder while the submitting thread is preempted between its two submit calls.
+        if (i == 1 and e.* == .tokens) while (!q.begin_queued.load(.acquire)) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        if (pause) {
+            q.decoder_paused.store(true, .release);
+            while (!q.resume_decoder.load(.acquire)) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
     }
 
     fn count(q: *Seen, id: usize) usize {
@@ -137,6 +149,8 @@ const Rig = struct {
     }
 
     fn deinit(r: *Rig) void {
+        r.seen.begin_queued.store(true, .release);
+        r.seen.resume_decoder.store(true, .release);
         r.stop();
         for (&r.seen.tokens) |*t| t.deinit(std.testing.allocator);
         r.core.deinit();
@@ -147,6 +161,7 @@ const Rig = struct {
     /// The decoder in (its pass read whole: nothing else decodes), then the long prompt, whose pass pauses. Neither
     /// drafts, so a round lands one token: the decoder's tokens count the rounds run between two slices.
     fn begin(r: *Rig, decoder_max: u32, long_max: u32) !void {
+        defer r.seen.begin_queued.store(true, .release);
         const sink: api.Sink = .{ .ctx = &r.seen, .event = Seen.event };
         r.seen.decoder_request.max_tokens = decoder_max;
         r.seen.long_request.max_tokens = long_max;
@@ -202,13 +217,27 @@ test "a paused pass cancelled between rounds frees its lane; the decoder goes on
         try r.start(n, 0);
         defer r.deinit();
         r.seen.cancel_long_at = 2;
+        r.seen.pause_decoder_after_cancel = true;
+        r.seen.resume_decoder.store(false, .release);
         try r.begin(400, 3); // it decodes past the read; 400 stays within expectReply's history
         try std.testing.expectEqual(@as(?Reason, Reason.cancelled), r.seen.waitDone(2));
         try std.testing.expectEqual(@as(usize, 0), r.seen.tokens[2].items.len);
         try std.testing.expectEqual(@as(usize, 3), r.seen.long_chunks); // no slice after the chunk it was cancelled in
+        // Observe the lane after cancellation while the decoder is held inside its next token callback.
+        // The fake can otherwise finish all 400 tokens before the test thread gets scheduled.
+        for (0..10000) |_| {
+            if (r.seen.decoder_paused.load(.acquire)) break;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expect(r.seen.decoder_paused.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), r.target.lanes.count()); // its lane went, the decoder's stays
         const before = r.seen.count(1);
-        while (r.seen.count(1) < before + 4) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        r.seen.resume_decoder.store(true, .release);
+        for (0..10000) |_| {
+            if (r.seen.count(1) >= before + 4) break;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expect(r.seen.count(1) >= before + 4);
         try r.finish();
         try expectReply(&decoder, r.seen.tokens[1].items);
     }

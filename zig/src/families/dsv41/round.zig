@@ -473,7 +473,7 @@ pub const Round = struct {
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
-        rd.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * R * d * 2) else 0;
+        rd.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.takeComm(e.world * R * d * 2) else 0;
         rd.pick_r = 0;
         rd.mw_r = 0;
         rd.sh_g = 0;
@@ -783,9 +783,9 @@ pub const Round = struct {
     fn mark(rd: *Round, e: *const Engine, p: PhaseTimer.Phase) !void {
         if (rd.clk != 0 and rd.clk_marks and (rd.clk_ratio == null or rd.clk_ratio.? == rd.cur_ratio)) {
             const now = gpu.launch.count;
-            rd.launches[@intFromEnum(p)] += now -% rd.launch_mark;
+            rd.launches[@backingInt(p)] += now -% rd.launch_mark;
             rd.launch_mark = now;
-            try rd.clock(e, @intFromEnum(p));
+            try rd.clock(e, @backingInt(p));
         }
         if (rd.timer) |t| try t.mark(e.s, p);
     }
@@ -1446,9 +1446,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         if (graphs != null and !eager) {
             // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
             // stretches are different graphs (the key), never one replayed for the other
-            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
+            const head: u8 = if (probe != null or two2d(e) != null) 0 else @backingInt(rd.head);
             // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
-            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
+            const want: u8 = if (head == @backingInt(HeadMode.candidates) or head == @backingInt(HeadMode.check_candidates)) rd.want else 0;
             try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
@@ -1908,7 +1908,7 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('E', 0, 0);
         }
         fn abort(_: *anyopaque, r: coll.Reason) void {
-            push('A', @intFromEnum(r), 0);
+            push('A', @backingInt(r), 0);
         }
         fn close(_: *anyopaque) void {}
         fn expect(want: []const Ev) !void {
@@ -1969,7 +1969,7 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     F.fail = true;
     defer F.fail = false;
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
-    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
+    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @backingInt(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
 }
 

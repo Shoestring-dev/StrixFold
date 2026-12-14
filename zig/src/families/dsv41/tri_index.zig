@@ -71,8 +71,17 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
         // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count
         const flags = @as(i32, @intFromBool(keys)) | @as(i32, @intFromBool(keys and tmax != null)) << 1;
         return t.runHip("aux.index_rows", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
-            .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax orelse out,
-            .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = flags,
+            .q = q,
+            .k = k.codes(),
+            .ks = k.scales(),
+            .w = w,
+            .vis = vis,
+            .out = out,
+            .tmax = tmax orelse out,
+            .rows = @intCast(rows),
+            .n = @intCast(n),
+            .nt = @intCast(nt),
+            .flags = flags,
         });
     };
     const ot: []const u8 = if (keys) "*i64" else "*fp32";
@@ -164,6 +173,10 @@ pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: 
     if (!prunes(n, k)) return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
     const nt = tri.cdiv(n, tile);
     try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
+    if (t.aux) |x| if (x.topk_i64_tiles) |f| if (k <= tri_aux.topk_tiles_max_k) {
+        const a: tri_aux.TopkTilesArgs = .{ .keys = keys, .tpos = bufs.tpos, .vis = vis, .out = out, .ks = @intCast(ks), .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k) };
+        return t.runHipBlock("aux.topk_i64_tiles", f, .{ u(rows), 1, 1 }, tri_aux.topk_tiles_block, a);
+    };
     try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
         p("KEYS", "*i64", keys), p("TPOS", "*i64", bufs.tpos), p("OUT", "*i64", bufs.cand), int("n", n), int("ks", ks),
     }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });

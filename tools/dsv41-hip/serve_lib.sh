@@ -49,6 +49,8 @@ serve_load() {
   [[ $POOL =~ ^[0-9]+$ ]] && [ "$POOL" -ge "$CONTEXT" ] || die "POOL $POOL must be a position count of at least CONTEXT ($CONTEXT)"
   # the transport: tcp (COLL_KIND host or proxy) or rdma (rdma_proxy.zig; kind rdma, one QP per pair: no stripes)
   TRANSPORT=${TRANSPORT:-tcp} RDMA_DEV0=${RDMA_DEV0:-} RDMA_DEV1=${RDMA_DEV1:-} RDMA_IFNAME=${RDMA_IFNAME:-} RDMA_GID=${RDMA_GID:-3}
+  COLL_STATS=${COLL_STATS:-0}
+  case $COLL_STATS in 0|1) ;; *) die "COLL_STATS must be 0 or 1";; esac
   case $TRANSPORT in
     tcp) ;;
     rdma)
@@ -119,6 +121,8 @@ serve_load() {
   [[ $CUTIN_GROUP_MAX =~ ^[1-8]$ ]] || die "CUTIN_GROUP_MAX must be 1..8, not $CUTIN_GROUP_MAX"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
+  PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
+  case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   COLL_DTYPE=${COLL_DTYPE:-}
   case "$COLL_DTYPE" in ""|f32|bf16) ;; *) die "COLL_DTYPE must be empty, f32, or bf16, not $COLL_DTYPE";; esac
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
@@ -246,11 +250,19 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  SERVE_ENV+=(LD_LIBRARY_PATH=/opt/rocm/10.1.0/lib)
+  SERVE_ENV+=(ROCM_PATH=/opt/rocm/10.1.0)
+  SERVE_ENV+=(HIP_PATH=/opt/rocm/10.1.0)
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
+  if [ -n "${COLL_BULK:-}" ]; then
+    [ "$COLL_KIND" = rdma ] || die "COLL_BULK requires TRANSPORT=rdma"
+    SERVE_ENV+=(TF_COLL_BULK="$COLL_BULK" TF_COLL_BULK_CHUNK_MIB="${COLL_BULK_CHUNK_MIB:-4}" TF_COLL_BULK_WINDOW="${COLL_BULK_WINDOW:-4}")
+  fi
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
+    [ "$COLL_STATS" = 0 ] || SERVE_ENV+=(TF_COLL_STATS="$COLL_STATS")
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
     [ -n "$RDMA_DEV0" ] && SERVE_ENV+=(TF_RDMA_DEVICES="$RDMA_DEV0,$RDMA_DEV1")   # rank order: rank 0's, rank 1's
     [ -n "$RDMA_IFNAME" ] && SERVE_ENV+=(TF_RDMA_IFNAME="$RDMA_IFNAME")
@@ -303,6 +315,7 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
+  [ -n "${PREFILL_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_INDEX_ROWS="$PREFILL_INDEX_ROWS")
   [ -n "${PREFILL_CHUNK_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_CHUNK_ROWS="$PREFILL_CHUNK_ROWS")
   # An alternate ROCm runtime (e.g. 10.1 on a box that has it side by side); empty keeps the system /opt/rocm.
   [ -n "$ROCM_PATH" ] && SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ROCM_PATH="$ROCM_PATH" HIP_PATH="$ROCM_PATH")

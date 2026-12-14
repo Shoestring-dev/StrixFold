@@ -79,8 +79,15 @@ pub fn ropeHeads(t: Tri, x: u64, cos: u64, sin: u64, pos: u64, rd: usize, invers
     const v = 2 * tri_aux.rope_pairs;
     if (t.aux) |ax| if (ax.rope) |f| if (rd % v == 0 and rd <= hd and hd % v == 0 and (x | cos | sin) % 16 == 0) {
         return t.runHip("aux.rope_heads", f, tri_aux.ropeGrid(rows, h, rd), tri_aux.RopeHeadsArgs{
-            .x = x, .cos = cos, .sin = sin, .pos = pos, .rows = @intCast(rows), .h = @intCast(h), .hd = @intCast(hd),
-            .rd = @intCast(rd), .flags = @intFromBool(inverse),
+            .x = x,
+            .cos = cos,
+            .sin = sin,
+            .pos = pos,
+            .rows = @intCast(rows),
+            .h = @intCast(h),
+            .hd = @intCast(hd),
+            .rd = @intCast(rd),
+            .flags = @intFromBool(inverse),
         });
     };
     const hb = @min(h, 16);

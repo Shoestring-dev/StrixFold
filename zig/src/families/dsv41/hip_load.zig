@@ -53,6 +53,9 @@ pub const params = struct {
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
+    pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
+    pub const AuxHcPartial = extern struct { a: tri_aux.HcPartialArgs };
+    pub const AuxTopkTiles = extern struct { a: tri_aux.TopkTilesArgs };
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
@@ -63,8 +66,10 @@ pub const params = struct {
 
     // EXL3: exl3_prefill.zig
     pub const Exl3RotIn = extern struct { x: u64, x_dtype: i32, ldx: i64, suh: u64, xh: u64, k: i32 };
+    pub const Exl3RotInBatch = extern struct { a: exl3_prefill.PRotArgs };
     pub const Exl3Unpack = extern struct { words: u64, w: u64, n: i32, stride_k: i64, stride_nb: i64 };
     pub const Exl3Gemm = extern struct { xh: u64, w: u64, stride_k: i64, stride_nb: i64, svh: u64, out: u64, o_stride: i64, m: i32, k: i32, n: i32, out_f32: i32 };
+    pub const Exl3GemmBatch = extern struct { a: exl3_prefill.PGemmArgs };
     // exl3_linear.zig: one by-value struct each (RArgs 392 B, GArgs 1,424 B)
     pub const Exl3RotMany = extern struct { a: exl3_linear.RArgs };
     pub const Exl3GLinear = extern struct { a: exl3_linear.GArgs };
@@ -86,6 +91,7 @@ pub const params = struct {
     pub const GroupedCpFused = extern struct { xg: u64, xu: u64, gate_ptr: u64, up_ptr: u64, down_ptr: u64, gate_k2: u64, up_k2: u64, down_k2: u64, ids: u64, count: u64, members: u64, z: u64, cnt_d: u64, ctl: u64, d: i32, i: i32, p: i32, sk_gu: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
     // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
+    pub const PfExpertsRange = extern struct { a: exl3_experts.PfArgs, first: u32, rows: u32 };
 };
 
 /// The EXL3 by-value arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
@@ -109,7 +115,15 @@ comptime {
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
+    sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
+    sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
+    sameLayout(tri_aux.TopkTilesArgs, C.tf_ds_aux_topk_tiles_args);
+    sameLayout(exl3_prefill.PRotItem, C.tf_ds_exl3_prot_item);
+    sameLayout(exl3_prefill.PRotArgs, C.tf_ds_exl3_prot_args);
+    sameLayout(exl3_prefill.PGemmItem, C.tf_ds_exl3_pgemm_item);
+    sameLayout(exl3_prefill.PGemmArgs, C.tf_ds_exl3_pgemm_args);
     if (C.TF_DS_EXL3_GMAX != exl3_linear.gmax) @compileError("abi.h TF_DS_EXL3_GMAX is not exl3_linear.gmax");
+    if (C.TF_DS_EXL3_PBATCH_MAX != exl3_prefill.pbatch_max) @compileError("abi.h TF_DS_EXL3_PBATCH_MAX is not exl3_prefill.pbatch_max");
 }
 
 fn bind(kit: *const gpu.Kit, comptime id: []const u8, comptime P: type) !gpu.Function {
@@ -208,6 +222,9 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .attn = if (which.attn) (try gpu.Kernel("aux.sparse_attn", p.AuxAttn).bind(kit, &aux_specs.attn)).f else null,
         .index = if (which.index) (try gpu.Kernel("aux.index_rows", p.AuxIndex).bind(kit, &aux_specs.index)).f else null,
         .hc_mix = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf", p.AuxHcMix).bind(kit, &aux_specs.hc)).f else null,
+        .hc_finish = if (which.hc and kit.find("aux.hc_finish", &aux_specs.hc) != null) (try gpu.Kernel("aux.hc_finish", p.AuxHcFinish).bind(kit, &aux_specs.hc)).f else null,
+        .hc_partial = if (which.hc and kit.find("aux.hc_partial", &aux_specs.hc) != null) (try gpu.Kernel("aux.hc_partial", p.AuxHcPartial).bind(kit, &aux_specs.hc)).f else null,
+        .topk_i64_tiles = if (which.index) try optional(kit, "aux.topk_i64_tiles", p.AuxTopkTiles) else null,
         .gate = if (which.gate) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate)).f else null,
         .gate32 = if (which.idxw) (try gpu.Kernel("aux.gate_logits", p.AuxGate).bind(kit, &aux_specs.gate32)).f else null,
         .rope = if (which.rope) (try gpu.Kernel("aux.rope_heads", p.AuxRopeHeads).bind(kit, &aux_specs.rope)).f else null,
@@ -237,13 +254,11 @@ test "the aux kernels' specs are registry.json's" {
     defer arena.deinit();
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
-        .{ "aux.sparse_attn", &aux_specs.attn, 256 },  .{ "aux.index_rows", &aux_specs.index, 256 },    .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
-        .{ "aux.gate_logits", &aux_specs.gate, 256 }, .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block }, .{ "aux.rope_heads", &aux_specs.rope, 256 },
-        .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },
-        .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
-        .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },
-        .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
-        .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
+        .{ "aux.sparse_attn", &aux_specs.attn, 256 },                                     .{ "aux.index_rows", &aux_specs.index, 256 },                       .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
+        .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
+        .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
+        .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block }, .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },
+        .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block }, .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -354,7 +369,21 @@ fn bindAt(kit: *const gpu.Kit, i: usize, comptime id: []const u8, comptime P: ty
 /// The prompt chunks' dense EXL3 path: exl3.rot_in, exl3.unpack by {k2, cb}, and (optional: matmul falls back to
 /// unpack and the Triton GEMM without it) exl3.gemm by {k2, cb 2, bm 128 | 256}.
 pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
-    var k: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = try bind(kit, "exl3.rot_in", params.Exl3RotIn), .kit_owned = true };
+    var k: exl3_prefill.Kernels = .{
+        .module = undefined,
+        .rot_in = try bind(kit, "exl3.rot_in", params.Exl3RotIn),
+        .rot_in_batch = try optional(kit, "exl3.rot_in_batch", params.Exl3RotInBatch),
+        .kit_owned = true,
+    };
+    k.bm_override = blk: {
+        const raw = std.c.getenv("TF_DS_GEMM_BM") orelse break :blk null;
+        const s = std.mem.span(raw);
+        if (s.len == 0 or std.mem.eql(u8, s, "auto")) break :blk null;
+        if (std.mem.eql(u8, s, "128")) break :blk 0;
+        if (std.mem.eql(u8, s, "256")) break :blk 1;
+        std.log.err("TF_DS_GEMM_BM must be auto, 128, or 256 (got '{s}')", .{s});
+        return error.BadSetting;
+    };
     for (kit.entries, 0..) |*e, i| {
         if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
             k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
@@ -363,6 +392,11 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
             const bm = try specValue(e, "bm", 256);
             if (bm != 128 and bm != 256) return error.KitManifest;
             k.gemm[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
+        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm_batch")) {
+            if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
+            const bm = try specValue(e, "bm", 256);
+            if (bm != 128 and bm != 256) return error.KitManifest;
+            k.gemm_batch[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm_batch", params.Exl3GemmBatch);
         }
     }
     return k;
@@ -442,18 +476,26 @@ fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
         .count = try optional(kit, "exl3.pf_experts.count", p.PfExperts) orelse return null,
         .place = try bind(kit, "exl3.pf_experts.place", p.PfExperts),
         .rot = try bind(kit, "exl3.pf_experts.rot", p.PfExperts),
+        .rot_jobs = try optional(kit, "exl3.pf_experts.rot_jobs", p.PfExperts),
         .combine = try bind(kit, "exl3.pf_experts.combine", p.PfExperts),
+        .combine_range = try optional(kit, "exl3.pf_experts.combine_range", p.PfExpertsRange),
     };
     for (kit.entries, 0..) |*e, i| {
         const gu = std.mem.eql(u8, e.k.id, "exl3.pf_experts.gu");
-        if (!gu and !std.mem.eql(u8, e.k.id, "exl3.pf_experts.down")) continue;
+        const dn = std.mem.eql(u8, e.k.id, "exl3.pf_experts.down");
+        const dna = std.mem.eql(u8, e.k.id, "exl3.pf_experts.down_atomic");
+        if (!gu and !dn and !dna) continue;
         if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
         const nm = try specValue(e, "nm", 128);
         if (nm != 64 and nm != 128) return error.KitManifest;
         const k2 = try specValue(e, "k2", 16);
         if (gu) {
             k.gu[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.gu", p.PfExperts);
-        } else k.down[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down", p.PfExperts);
+        } else if (dn) {
+            k.down[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down", p.PfExperts);
+        } else {
+            k.down_atomic[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down_atomic", p.PfExperts);
+        }
     }
     return k;
 }
@@ -529,15 +571,42 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     fake_driver.api.hipModuleLaunchKernel = accept;
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
-        .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
-        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .add_f32 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
-        .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
-        .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = fake(&n), .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .pointwise = undefined,
+        .movement = undefined,
+        .family = undefined,
+        .kit_owned = true,
+        .to_f32 = fake(&n),
+        .f16_to_f32 = fake(&n),
+        .add2_bf16 = fake(&n),
+        .add_f32 = fake(&n),
+        .topk_i64 = fake(&n),
+        .topk_indices = fake(&n),
+        .scatter = fake(&n),
+        .cand_fast = fake(&n),
+        .iota_vis = fake(&n),
+        .l2_prefetch = null,
+        .block_max = fake(&n),
+        .pool_pick = fake(&n),
+        .apply_pool = fake(&n),
+        .to_bf16 = fake(&n),
+        .strided = fake(&n),
+        .gather = fake(&n),
+        .copy16 = fake(&n),
+        .argmax_rows = fake(&n),
+        .argmax_half = fake(&n),
+        .head_merge = fake(&n),
+        .head_topk = fake(&n),
+        .gpu_clock = fake(&n),
+        .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
-        .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
-        .k_bf16_scale = fake(&n), .k_hc_mean4 = fake(&n),
+        .module = undefined,
+        .kit_owned = true,
+        .k_rms_norm = fake(&n),
+        .k_compress2 = fake(&n),
+        .k_rope = fake(&n),
+        .k_bf16_scale = fake(&n),
+        .k_hc_mean4 = fake(&n),
     };
     const s: gpu.Stream = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
     const p = params;
@@ -569,12 +638,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .draft_conf = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .draft_conf = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
     try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, true, 112, false, 2048, 32, 128), .{.{ ax.index.?, p.AuxIndex }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcMixPf(t, 16, 32, 48, .{ .gathered = 64, .world = 2, .h_out = 80 }, 96, 112, 2048, 5120)), .{.{ ax.hc_mix.?, p.AuxHcMix }});
+    try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 2048, 5120)), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
+    try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, 2048, 5120), .{ .{ ax.hc_partial.?, p.AuxHcPartial }, .{ ax.hc_finish.?, p.AuxHcFinish } });
     const norm = @import("tri_norm.zig");
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 384)), .{.{ ax.gate.?, p.AuxGate }});
     try expectPacked(dropValue(norm.gateLogits(t, 16, 32, 48, 2048, 5120, 32)), .{.{ ax.gate32.?, p.AuxGate }});
@@ -617,9 +688,15 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(exl3_prefill.rotIn(&pf, s, 0x1000, .bf16, 5120, 0x2000, 0x3000, 64, 5120), .{.{ pf.rot_in, p.Exl3RotIn }});
     try expectPacked(exl3_prefill.unpack(&pf, s, lin, 0x4000), .{.{ pf.unpack[6][cb].?, p.Exl3Unpack }});
     pf.gemm[6] = .{ fake(&n), fake(&n) };
+    pf.rot_in_batch = fake(&n);
+    pf.gemm_batch[6] = .{ fake(&n), fake(&n) };
     // 640 rows of 1,536 columns: 12 strips x 3 tiles of 256 rows < 120 programs, and those would cover 768 rows, the
     // 128-row tile
     try expectPacked(exl3_prefill.gemm(&pf, s, lin, 0x2000, 0x5000, .bf16, 1536, 640), .{.{ pf.gemm[6][0].?, p.Exl3Gemm }});
+    try expectPacked(exl3_prefill.matmulBatch(&pf, t, .{ .xh = 0x3000, .w = 0, .h = 0 }, &.{ lin, lin }, &.{ 0x1000, 0x1000 }, .bf16, &.{ 5120, 5120 }, &.{ 0x5000, 0x6000 }, &.{ .bf16, .bf16 }, &.{ 1536, 1536 }, 2048), .{
+        .{ pf.rot_in_batch.?, p.Exl3RotInBatch },
+        .{ pf.gemm_batch[6][1].?, p.Exl3GemmBatch },
+    });
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(16384, 2048));
     // under 120 programs: the 256-row tile where it covers the rows 128-row tiles do (from 512 rows)
     try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(1280, 1024));
@@ -638,8 +715,16 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     seen.n = 0;
 
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     for (0..3) |r| {
         xk.mma[r] = fake(&n);
@@ -647,16 +732,33 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         xk.cp[r] = .{ fake(&n), fake(&n) };
     }
     const ex: @import("weights.zig").Experts = .{
-        .trellis = 0x100000, .gate_ptr = 0x110000, .up_ptr = 0x120000, .down_ptr = 0x130000, .gate_k2 = 0x140000, .up_k2 = 0x150000,
-        .down_k2 = 0x160000, .suh_g = 0x170000, .suh_u = 0x180000, .svh_g = 0x190000, .svh_u = 0x1a0000, .suh_d = 0x1b0000,
-        .svh_d = 0x1c0000, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 2, 3 }, .k2_d = .{ 2, 3 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 0x100000,
+        .gate_ptr = 0x110000,
+        .up_ptr = 0x120000,
+        .down_ptr = 0x130000,
+        .gate_k2 = 0x140000,
+        .up_k2 = 0x150000,
+        .down_k2 = 0x160000,
+        .suh_g = 0x170000,
+        .suh_u = 0x180000,
+        .svh_g = 0x190000,
+        .svh_u = 0x1a0000,
+        .suh_d = 0x1b0000,
+        .svh_d = 0x1c0000,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 2, 3 },
+        .k2_d = .{ 2, 3 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     const sc: exl3_experts.Scratch = .{ .rows = 2048, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .no_y = 0x240000, .ids = 0x250000, .count = 0x260000, .counts = 0x270000, .members = 0x280000, .work_gu = 0x290000, .work_d = 0x2a0000, .order = 0x2b0000, .jobs = 0x2c0000, .meta = 0x2d0000 };
     const rg = exl3_experts.range(2, 3);
     try expectPacked(exl3_experts.prompt(&xk, s, ex, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ xk.group_count, p.GroupCount },         .{ xk.group_place, p.GroupPlace }, .{ xk.work_list, p.WorkList },
-        .{ xk.rot_in, p.ExpertsRotIn },            .{ xk.mma[rg].?, p.GroupedMma },   .{ xk.gateup_epilogue, p.GateupEpilogue },
-        .{ xk.rows[rg].?, p.GroupedRows },         .{ xk.down_combine, p.DownCombine },
+        .{ xk.group_count, p.GroupCount }, .{ xk.group_place, p.GroupPlace },   .{ xk.work_list, p.WorkList },
+        .{ xk.rot_in, p.ExpertsRotIn },    .{ xk.mma[rg].?, p.GroupedMma },     .{ xk.gateup_epilogue, p.GateupEpilogue },
+        .{ xk.rows[rg].?, p.GroupedRows }, .{ xk.down_combine, p.DownCombine },
     });
     // with the kit's prompt experts (routed K2 4, the shared expert's 6): count, place, rot, gu and down for each K2, combine
     var pfk: exl3_experts.Pf = .{ .count = fake(&n), .place = fake(&n), .rot = fake(&n), .combine = fake(&n) };
@@ -669,9 +771,21 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     exs.k2_masks = .{ 1 << 4 | 1 << 6, 1 << 4 | 1 << 6 };
     const P = p.PfExperts;
     try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
-        .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
+        .{ pfk.count, P },        .{ pfk.place, P },        .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
+        .{ pfk.down[0][4].?, P }, .{ pfk.down[0][6].?, P }, .{ pfk.combine, P },
     });
+    var ranged = pfk;
+    ranged.rot_jobs = fake(&n);
+    ranged.combine_range = fake(&n);
+    var ranged_sc = sc;
+    ranged_sc.rows = 1024;
+    const plan = exl3_experts.pfPlan(exs, ranged_sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 1024, 10.0).?;
+    try expectPacked(exl3_experts.promptPfPrefix(&ranged, s, plan), .{
+        .{ ranged.count, P },        .{ ranged.place, P },      .{ ranged.rot_jobs.?, P },
+        .{ ranged.gu[0][4].?, P },   .{ ranged.gu[0][6].?, P }, .{ ranged.down[0][4].?, P },
+        .{ ranged.down[0][6].?, P },
+    });
+    try expectPacked(exl3_experts.promptPfRange(&ranged, s, plan, 256, 512), .{.{ ranged.combine_range.?, p.PfExpertsRange }});
     xk.pf = null;
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
@@ -692,8 +806,16 @@ test "coverage names each missing specialization the weights reach, once" {
     var pf: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = fake(&n), .kit_owned = true };
     var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
     var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
+        .base = undefined,
+        .cb = undefined,
+        .kit_owned = true,
+        .group_count = fake(&n),
+        .group_place = fake(&n),
+        .work_list = fake(&n),
+        .rot_in = fake(&n),
+        .gateup_epilogue = fake(&n),
+        .down_combine = fake(&n),
+        .decode_prep = fake(&n),
     };
     // the checkpoint's dense K2 {8, 10, 12, 16} at both warp counts, the experts' two ranges
     for ([_]usize{ 8, 10, 12, 16 }) |k2| {
@@ -711,8 +833,26 @@ test "coverage names each missing specialization the weights reach, once" {
         }
     }.f;
     const ex: weights.Experts = .{
-        .trellis = 1, .gate_ptr = 1, .up_ptr = 1, .down_ptr = 1, .gate_k2 = 1, .up_k2 = 1, .down_k2 = 1, .suh_g = 1, .suh_u = 1, .svh_g = 1,
-        .svh_u = 1, .suh_d = 1, .svh_d = 1, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 4, 6 }, .k2_d = .{ 4, 6 }, .down_k = 1152, .down_n = 5120,
+        .trellis = 1,
+        .gate_ptr = 1,
+        .up_ptr = 1,
+        .down_ptr = 1,
+        .gate_k2 = 1,
+        .up_k2 = 1,
+        .down_k2 = 1,
+        .suh_g = 1,
+        .suh_u = 1,
+        .svh_g = 1,
+        .svh_u = 1,
+        .suh_d = 1,
+        .svh_d = 1,
+        .count = 385,
+        .dims = 5120,
+        .width = 1152,
+        .k2_gu = .{ 4, 6 },
+        .k2_d = .{ 4, 6 },
+        .down_k = 1152,
+        .down_n = 5120,
     };
     var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
     var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };

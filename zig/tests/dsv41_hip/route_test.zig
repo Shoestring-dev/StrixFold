@@ -93,9 +93,9 @@ const Gen = enum { gate, gate0, wide, tiny, high, boundary, ties, bf16q, spread,
 
 /// Values that sit on every branch and special case of _sqrt_softplus / _exp_rr / log1p.
 const boundary = [_]f32{
-    -174,        -150, -100, -88.8,     -88.7,   -30,    -20,        -16.000004, -16,        -15.999996,
-    -8,          -1e-30, -0.0, 0.0,     1e-45,   1e-38,  1e-20,      0.5,        1,          8,
-    19.999998,   20,   20.000002, 30,   88.7,    88.8,   100,        200,        1000,       -1000,
+    -174,         -150,          -100,      -88.8, -88.7, -30,   -20,   -16.000004, -16,  -15.999996,
+    -8,           -1e-30,        -0.0,      0.0,   1e-45, 1e-38, 1e-20, 0.5,        1,    8,
+    19.999998,    20,            20.000002, 30,    88.7,  88.8,  100,   200,        1000, -1000,
     3.4028235e38, -3.4028235e38,
 };
 
@@ -228,7 +228,7 @@ fn oneCase(r: *Receipt, cc: *const CaseCtx) !void {
     const ne = c.sh.ne;
     const slots = c.sh.slots;
     const chunks = @max(c.kc, 1);
-    var rng: Rng = .{ .s = mix(@as(u64, rows) *% 0x9E3779B9 +% @as(u64, c.kc) *% 7919 +% @as(u64, @intFromEnum(c.gen)) *% 104729 +% ne) };
+    var rng: Rng = .{ .s = mix(@as(u64, rows) *% 0x9E3779B9 +% @as(u64, c.kc) *% 7919 +% @as(u64, @backingInt(c.gen)) *% 104729 +% ne) };
     const s = try e.gpa.alloc(f32, rows * chunks * ne);
     defer e.gpa.free(s);
     const bias = try e.gpa.alloc(f32, ne);

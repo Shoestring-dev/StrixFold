@@ -1,0 +1,3453 @@
+{
+  "schema": "strixfold-prefill-research/1",
+  "date": "2026-12-04",
+  "purpose": "Implemented approved storage/pipeline/counter research; no additional inference speedup claimed",
+  "native_bundle": {
+    "label": "research-v2",
+    "source_commit": "fb00e2030a4e3a163a9627f48700bb7af6063b18",
+    "gpu_manifest_sha256": "f26f9a71af0cadf6881fc7c1e1a02440acbd3e4b0ada9bd9a5086391b4e75b09",
+    "same_gpu_manifest_as": "prefill-final",
+    "trace_default": "off",
+    "build_steps_passed": 142,
+    "host_tests_passed": 524
+  },
+  "storage": {
+    "trials": 288,
+    "matched_pairs": 144,
+    "all_output_hashes_match": true,
+    "summary": [
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 15.33425,
+        "min_read_ms": 13.0955,
+        "max_read_ms": 10127.1,
+        "median_p99_us_upper": 1.408,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 13.588279724121094
+      },
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 5.373055000000001,
+        "min_read_ms": 4.06713,
+        "max_read_ms": 681.08,
+        "median_p99_us_upper": 3.072,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 13.57706069946289
+      },
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 4.11906,
+        "min_read_ms": 3.42318,
+        "max_read_ms": 6.7497,
+        "median_p99_us_upper": 4.096,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 13.562114715576172
+      },
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 5473.745,
+        "min_read_ms": 3354.89,
+        "max_read_ms": 11875.4,
+        "median_p99_us_upper": 2850.8160000000003,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 13.5843505859375
+      },
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 754.346,
+        "min_read_ms": 686.575,
+        "max_read_ms": 3260.19,
+        "median_p99_us_upper": 851.9680000000001,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 13.541996002197266
+      },
+      {
+        "regime": "resident",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 501.7815,
+        "min_read_ms": 441.855,
+        "max_read_ms": 3341.13,
+        "median_p99_us_upper": 2097.152,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 13.519218444824219
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 16.3663,
+        "min_read_ms": 12.9912,
+        "max_read_ms": 1755.22,
+        "median_p99_us_upper": 1.28,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 12.54483413696289
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 3.5313499999999998,
+        "min_read_ms": 2.83589,
+        "max_read_ms": 251.612,
+        "median_p99_us_upper": 2.048,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 12.563056945800781
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 2.937415,
+        "min_read_ms": 2.46702,
+        "max_read_ms": 3.41651,
+        "median_p99_us_upper": 2.56,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 12.551597595214844
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 1603.2350000000001,
+        "min_read_ms": 1444.52,
+        "max_read_ms": 1728.9,
+        "median_p99_us_upper": 131.072,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 12.558040618896484
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 328.807,
+        "min_read_ms": 280.527,
+        "max_read_ms": 383.059,
+        "median_p99_us_upper": 327.68,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 12.548469543457031
+      },
+      {
+        "regime": "resident",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 188.94850000000002,
+        "min_read_ms": 167.925,
+        "max_read_ms": 209.986,
+        "median_p99_us_upper": 655.36,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 12.540229797363281
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 15.374,
+        "min_read_ms": 13.3463,
+        "max_read_ms": 94.1381,
+        "median_p99_us_upper": 1.28,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 120.60697555541992
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 4.699339999999999,
+        "min_read_ms": 3.95782,
+        "max_read_ms": 5.69908,
+        "median_p99_us_upper": 3.072,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 120.62306213378906
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "buffered",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 4.1396999999999995,
+        "min_read_ms": 3.32698,
+        "max_read_ms": 5.04447,
+        "median_p99_us_upper": 3.072,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 120.63984680175781
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 3608.1099999999997,
+        "min_read_ms": 3266.93,
+        "max_read_ms": 4139.76,
+        "median_p99_us_upper": 327.68,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 120.63796615600586
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 773.9205,
+        "min_read_ms": 700.135,
+        "max_read_ms": 809.347,
+        "median_p99_us_upper": 786.432,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 120.60334396362305
+      },
+      {
+        "regime": "unloaded",
+        "host": "andromeda",
+        "io_mode": "direct",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 469.2865,
+        "min_read_ms": 440.837,
+        "max_read_ms": 518.398,
+        "median_p99_us_upper": 1835.008,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 120.62297821044922
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 14.759250000000002,
+        "min_read_ms": 13.1044,
+        "max_read_ms": 19.326,
+        "median_p99_us_upper": 1.28,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 121.10881423950195
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 3.326305,
+        "min_read_ms": 2.76188,
+        "max_read_ms": 3.60125,
+        "median_p99_us_upper": 2.048,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 121.11983871459961
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "buffered",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 3.02439,
+        "min_read_ms": 2.47674,
+        "max_read_ms": 3.46287,
+        "median_p99_us_upper": 2.048,
+        "median_physical_read_mb": 0.0,
+        "min_available_gib": 121.12326431274414
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 2,
+        "n": 12,
+        "median_read_ms": 1608.685,
+        "min_read_ms": 1452.21,
+        "max_read_ms": 1775.49,
+        "median_p99_us_upper": 131.072,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 121.1301040649414
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 17,
+        "n": 12,
+        "median_read_ms": 333.77250000000004,
+        "min_read_ms": 281.69,
+        "max_read_ms": 382.513,
+        "median_p99_us_upper": 327.68,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 121.1048583984375
+      },
+      {
+        "regime": "unloaded",
+        "host": "vivian",
+        "io_mode": "direct",
+        "workers_plus_caller": 65,
+        "n": 12,
+        "median_read_ms": 199.9325,
+        "min_read_ms": 170.244,
+        "max_read_ms": 208.85,
+        "median_p99_us_upper": 655.36,
+        "median_physical_read_mb": 186.24307199999998,
+        "min_available_gib": 121.10921859741211
+      }
+    ],
+    "matched_host_ratios": [
+      {
+        "regime": "resident",
+        "io_mode": "buffered",
+        "workers": 1,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.012921104761335
+      },
+      {
+        "regime": "resident",
+        "io_mode": "buffered",
+        "workers": 16,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.545399610363591
+      },
+      {
+        "regime": "resident",
+        "io_mode": "buffered",
+        "workers": 64,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.417925684679881
+      },
+      {
+        "regime": "resident",
+        "io_mode": "direct",
+        "workers": 1,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 3.6917954991802864
+      },
+      {
+        "regime": "resident",
+        "io_mode": "direct",
+        "workers": 16,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 2.3843169115082996
+      },
+      {
+        "regime": "resident",
+        "io_mode": "direct",
+        "workers": 64,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 2.6723253448731668
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "buffered",
+        "workers": 1,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.0238905765939101
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "buffered",
+        "workers": 16,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.4623200646836993
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "buffered",
+        "workers": 64,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 1.4473215806556894
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "direct",
+        "workers": 1,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 2.224287507258246
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "direct",
+        "workers": 16,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 2.2592312862339172
+      },
+      {
+        "regime": "unloaded",
+        "io_mode": "direct",
+        "workers": 64,
+        "n": 12,
+        "andromeda_over_vivian_read_time_median": 2.424166738059334
+      }
+    ],
+    "page_read_bound": [
+      {
+        "ids_sha256": "05b50357f504158595afad9fd6f3e2ec966796b660aa762d2dbd3a9fee1284d3",
+        "layer": 14,
+        "rank_assignment": 1,
+        "unique_pages": 48883,
+        "aligned_pages_returned": 49641.0,
+        "redundant_page_byte_fraction": 0.015269635986382202
+      },
+      {
+        "ids_sha256": "8f9518974ad8435f5b644a449cf53de66a729c1cf451cc555ba99d479e303edb",
+        "layer": 1,
+        "rank_assignment": 0,
+        "unique_pages": 40720,
+        "aligned_pages_returned": 41242.0,
+        "redundant_page_byte_fraction": 0.012657000145482766
+      },
+      {
+        "ids_sha256": "bfd5996ef237f800210b02b25420f4a8b394411fd6ae59200510d6b90a8aa550",
+        "layer": 1,
+        "rank_assignment": 1,
+        "unique_pages": 48848,
+        "aligned_pages_returned": 49624.0,
+        "redundant_page_byte_fraction": 0.015637594712236025
+      },
+      {
+        "ids_sha256": "d2173d567953ed46dd8519a39f63426b85076f6fb7c53b91b5c111df7ae04e06",
+        "layer": 14,
+        "rank_assignment": 0,
+        "unique_pages": 40714,
+        "aligned_pages_returned": 41315.0,
+        "redundant_page_byte_fraction": 0.014546774779135907
+      }
+    ],
+    "page_prototype_eligible": false,
+    "page_gate": "Estimate only: even removing every redundant aligned page byte offers <5% I/O-byte reduction on all selected traces. Existing buffered cache can already merge these reads. No measured5% end-to-end opportunity; do not implement the gated page reader.",
+    "limits": [
+      "Direct mode rereads weight/scale pages per row and bypasses the OS cache; this is not predicted engine throughput.",
+      "Buffered trials are naturally warm; validation reads after final repetitions also warm pages. No claim of filesystem-cold equivalence.",
+      "Same offsets/returned bytes/worker counts are matched; host filesystem/kernel/controller/firmware/thermal differences remain.",
+      "Latency quantiles are histogram upper bounds. SMART remains permission-denied; no device-fault diagnosis follows.",
+      "Page-byte redundancy is not itself a latency bound; nonlinear tail effects require independent evidence."
+    ]
+  },
+  "pipeline": {
+    "run": "research-20261204T172714Z-timeline",
+    "collectives_matched": 5048,
+    "clock_offset_drift_ns": -80332,
+    "cross_rank_midpoint_uncertainty_ns": 27844,
+    "start_end_roundtrip_ns": [
+      55688,
+      52418
+    ],
+    "requests": [
+      {
+        "logical_collective_payload_by_route_rank0": {
+          "tcp_fallback": {
+            "count": 2024,
+            "bytes": 82385684480
+          },
+          "rdma": {
+            "count": 48,
+            "bytes": 105730576
+          }
+        },
+        "tokens": 93335,
+        "label": "research-v2-timeline-broad",
+        "engine_prefill_s": 102.028503,
+        "ttft_s": 102.03903203402297,
+        "ranks": {
+          "0": {
+            "kernel_union_s": 49.661897855,
+            "kernel_and_copy_union_s": 49.938440297,
+            "idle_s": 52.090062703,
+            "kernel_category_s": {
+              "other": 7.995729097999938,
+              "dense_exl3_gemm": 10.481566274999983,
+              "attention_and_kv": 4.200160596999988,
+              "expert_gate_up": 14.442372844999989,
+              "expert_down": 6.904097582000001,
+              "expert_prepare_combine": 3.5877233489999987,
+              "index_selection": 2.0033767689999986,
+              "collective_consume_including_wait": 0.045658218,
+              "collective_stage": 0.0012131220000000003
+            },
+            "no_kernel_while_copy_s": 0.276542442,
+            "idle_before_peer_submission_s": 49.149893079,
+            "idle_with_both_ranks_submitted_s": 2.679496208,
+            "idle_during_host_gpu_event_wait_s": 0.105215747,
+            "engram_join_union_s": 0.002044494,
+            "engram_read_union_s": 1.214702992,
+            "idle_during_any_rank_engram_join_s": 48.981487102,
+            "collective_consume_union_s": 0.045658218,
+            "collective_consume_before_peer_submission_s": 0.000765057,
+            "collective_consume_with_both_submitted_s": 0.041383298,
+            "transport_host_interval_union_s": 84.852735591
+          },
+          "1": {
+            "kernel_union_s": 50.038500407,
+            "kernel_and_copy_union_s": 50.287543002,
+            "idle_s": 51.740959998,
+            "kernel_category_s": {
+              "other": 8.159221877000006,
+              "dense_exl3_gemm": 10.528360316999988,
+              "attention_and_kv": 4.249587963999983,
+              "expert_gate_up": 14.48246285499999,
+              "expert_down": 6.8990558229999905,
+              "expert_prepare_combine": 3.6491320029999983,
+              "index_selection": 2.025209287999999,
+              "collective_consume_including_wait": 0.044241352000000005,
+              "collective_stage": 0.0012357159999999998
+            },
+            "no_kernel_while_copy_s": 0.249042595,
+            "idle_before_peer_submission_s": 0.057922903,
+            "idle_with_both_ranks_submitted_s": 2.330467111,
+            "idle_during_host_gpu_event_wait_s": 0.115962699,
+            "engram_join_union_s": 49.130050866,
+            "engram_read_union_s": 66.75192052,
+            "idle_during_any_rank_engram_join_s": 49.095425181,
+            "collective_consume_union_s": 0.044241352,
+            "collective_consume_before_peer_submission_s": 0.001093938,
+            "collective_consume_with_both_submitted_s": 0.040689038,
+            "transport_host_interval_union_s": 33.413462057
+          }
+        }
+      },
+      {
+        "logical_collective_payload_by_route_rank0": {
+          "tcp_fallback": {
+            "count": 704,
+            "bytes": 28923920384
+          },
+          "rdma": {
+            "count": 50,
+            "bytes": 105730608
+          }
+        },
+        "tokens": 32768,
+        "label": "research-v2-timeline-numeric",
+        "engine_prefill_s": 18.206805000000003,
+        "ttft_s": 18.210386616992764,
+        "ranks": {
+          "0": {
+            "kernel_union_s": 17.089958122,
+            "kernel_and_copy_union_s": 17.183788733,
+            "idle_s": 1.023016267,
+            "kernel_category_s": {
+              "other": 2.728398561999998,
+              "dense_exl3_gemm": 3.671934062000003,
+              "attention_and_kv": 1.469982433,
+              "expert_gate_up": 5.101242226999998,
+              "expert_down": 2.5345744770000023,
+              "expert_prepare_combine": 1.2636910730000013,
+              "index_selection": 0.2709137639999997,
+              "collective_stage": 0.0014440389999999996,
+              "collective_consume_including_wait": 0.047779106
+            },
+            "no_kernel_while_copy_s": 0.093830611,
+            "idle_before_peer_submission_s": 0.021849163,
+            "idle_with_both_ranks_submitted_s": 0.875603546,
+            "idle_during_host_gpu_event_wait_s": 0.029011289,
+            "engram_join_union_s": 0.000759328,
+            "engram_read_union_s": 1.348953593,
+            "idle_during_any_rank_engram_join_s": 0.000368645,
+            "collective_consume_union_s": 0.047779106,
+            "collective_consume_before_peer_submission_s": 0.000924054,
+            "collective_consume_with_both_submitted_s": 0.043749711,
+            "transport_host_interval_union_s": 12.822502601
+          },
+          "1": {
+            "kernel_union_s": 17.049002992,
+            "kernel_and_copy_union_s": 17.133186101,
+            "idle_s": 1.073618899,
+            "kernel_category_s": {
+              "other": 2.766281957999993,
+              "dense_exl3_gemm": 3.6857072520000003,
+              "attention_and_kv": 1.4869952229999985,
+              "expert_gate_up": 5.071233985999997,
+              "expert_down": 2.4388277490000005,
+              "expert_prepare_combine": 1.280010301999999,
+              "index_selection": 0.27192182899999995,
+              "collective_consume_including_wait": 0.046568378,
+              "collective_stage": 0.0014563150000000003
+            },
+            "no_kernel_while_copy_s": 0.084183109,
+            "idle_before_peer_submission_s": 0.109713988,
+            "idle_with_both_ranks_submitted_s": 0.842063428,
+            "idle_during_host_gpu_event_wait_s": 0.033560841,
+            "engram_join_union_s": 0.000675638,
+            "engram_read_union_s": 1.287202372,
+            "idle_during_any_rank_engram_join_s": 0.000306973,
+            "collective_consume_union_s": 0.046568378,
+            "collective_consume_before_peer_submission_s": 0.000566749,
+            "collective_consume_with_both_submitted_s": 0.042133029,
+            "transport_host_interval_union_s": 12.314066778
+          }
+        }
+      }
+    ],
+    "limits": "Both-submitted intervals include network/protocol/CPU polling, not pure wire time. Host observations are not GPU completion timestamps. Intersections can overlap; never sum them as exclusive phases. Client SSE timing bounds retain boundary uncertainty. Instrumented runs are not acceptance throughput."
+  },
+  "untraced_control": {
+    "cases": [
+      {
+        "label": "retained937 reference",
+        "run": "research-20261204T173902Z-reference",
+        "n": 3,
+        "tokens": 32768,
+        "cached_tokens": [
+          0,
+          0,
+          0
+        ],
+        "rate_median": 1831.9425299591476,
+        "rate_min": 1817.168997326763,
+        "rate_max": 1836.2703403729486,
+        "rate_population_stdev": 8.177533692216313,
+        "engine_s_median": 17.887024000000004,
+        "ttft_s_median": 17.89117400799296,
+        "ttft_s_min": 17.8489388290036,
+        "ttft_s_max": 18.03668727198965,
+        "output_hashes": [
+          "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+        ]
+      },
+      {
+        "label": "diagnostic v2, tracing off",
+        "run": "research-20261204T173051Z-control",
+        "n": 3,
+        "tokens": 32768,
+        "cached_tokens": [
+          0,
+          0,
+          0
+        ],
+        "rate_median": 1809.4240467640698,
+        "rate_min": 1786.7718358126374,
+        "rate_max": 1832.7471670806215,
+        "rate_population_stdev": 18.770016537876494,
+        "engine_s_median": 18.10963,
+        "ttft_s_median": 18.113315545982914,
+        "ttft_s_min": 17.883221159980167,
+        "ttft_s_max": 18.343399409000995,
+        "output_hashes": [
+          "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+        ]
+      }
+    ],
+    "rate_median_change_pct": -1.2292134074522454,
+    "limits": "Three samples each in separate windows, candidate before reference. Overlapping ranges and evolving filesystem/thermal state prevent assigning the median gap to instrumentation. No new speedup claimed. These raw-ID prompts omit text tokenization and request queuing; both prompt cache tiers are disabled."
+  },
+  "counters": {
+    "experts": {
+      "run": "research-20261204T174226Z-counters",
+      "kernel": "tf_ds_exl3_pf_experts_gu64_k6",
+      "tokens": 32768,
+      "ranks": {
+        "0": {
+          "dispatches": 305,
+          "captured_dispatches": 305,
+          "rejected_normalization_dispatches": [],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 305,
+              "mean": 38.46001172459017,
+              "median": 39.891395,
+              "min": 6.248197,
+              "max": 43.948222
+            },
+            "OccupancyPercent": {
+              "n": 305,
+              "mean": 24.832596016393442,
+              "median": 24.852574,
+              "min": 24.0642,
+              "max": 24.943051
+            },
+            "MemUnitBusy": {
+              "n": 305,
+              "mean": 95.9107503737705,
+              "median": 95.903932,
+              "min": 93.849527,
+              "max": 99.377785
+            }
+          },
+          "by_grid_threads": {
+            "1403136": {
+              "L2CacheHit": {
+                "n": 288,
+                "mean": 40.21466390625,
+                "median": 40.048191,
+                "min": 36.442739,
+                "max": 43.948222
+              },
+              "OccupancyPercent": {
+                "n": 288,
+                "mean": 24.850372086805557,
+                "median": 24.8584275,
+                "min": 24.708085,
+                "max": 24.943051
+              },
+              "MemUnitBusy": {
+                "n": 288,
+                "mean": 95.78508928125,
+                "median": 95.8670265,
+                "min": 93.849527,
+                "max": 97.123576
+              }
+            },
+            "919296": {
+              "L2CacheHit": {
+                "n": 17,
+                "mean": 8.734139470588236,
+                "median": 8.275636,
+                "min": 6.248197,
+                "max": 10.807386
+              },
+              "OccupancyPercent": {
+                "n": 17,
+                "mean": 24.531448470588234,
+                "median": 24.569495,
+                "min": 24.0642,
+                "max": 24.766924
+              },
+              "MemUnitBusy": {
+                "n": 17,
+                "mean": 98.03959711764706,
+                "median": 98.16156,
+                "min": 95.006297,
+                "max": 99.377785
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "256",
+              "45568",
+              "0"
+            ]
+          ]
+        },
+        "1": {
+          "dispatches": 299,
+          "captured_dispatches": 305,
+          "rejected_normalization_dispatches": [
+            {
+              "process": "920890",
+              "dispatch": "25513",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 101.797411
+              }
+            },
+            {
+              "process": "920890",
+              "dispatch": "25525",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 101.726054
+              }
+            },
+            {
+              "process": "920890",
+              "dispatch": "25743",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 101.019391
+              }
+            },
+            {
+              "process": "920890",
+              "dispatch": "25911",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 100.731961
+              }
+            },
+            {
+              "process": "920890",
+              "dispatch": "25923",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 100.820271
+              }
+            },
+            {
+              "process": "920890",
+              "dispatch": "26007",
+              "grid_threads": "1403136",
+              "invalid_percentages": {
+                "MemUnitBusy": 101.548382
+              }
+            }
+          ],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 299,
+              "mean": 38.397346819397995,
+              "median": 40.053449,
+              "min": 6.709763,
+              "max": 43.943335
+            },
+            "OccupancyPercent": {
+              "n": 299,
+              "mean": 24.840432642140467,
+              "median": 24.853087,
+              "min": 24.081525,
+              "max": 25.93583
+            },
+            "MemUnitBusy": {
+              "n": 299,
+              "mean": 96.00381037792643,
+              "median": 95.988344,
+              "min": 93.957275,
+              "max": 99.905989
+            }
+          },
+          "by_grid_threads": {
+            "1403136": {
+              "L2CacheHit": {
+                "n": 282,
+                "mean": 40.18167131914893,
+                "median": 40.2481825,
+                "min": 36.098089,
+                "max": 43.943335
+              },
+              "OccupancyPercent": {
+                "n": 282,
+                "mean": 24.85850256028369,
+                "median": 24.857712,
+                "min": 24.679571,
+                "max": 25.93583
+              },
+              "MemUnitBusy": {
+                "n": 282,
+                "mean": 95.89575230851064,
+                "median": 95.966631,
+                "min": 93.957275,
+                "max": 99.905989
+              }
+            },
+            "919296": {
+              "L2CacheHit": {
+                "n": 17,
+                "mean": 8.798552176470588,
+                "median": 8.748747,
+                "min": 6.709763,
+                "max": 10.735268
+              },
+              "OccupancyPercent": {
+                "n": 17,
+                "mean": 24.540684588235294,
+                "median": 24.517537,
+                "min": 24.081525,
+                "max": 24.75912
+              },
+              "MemUnitBusy": {
+                "n": 17,
+                "mean": 97.79630305882353,
+                "median": 98.404255,
+                "min": 95.013428,
+                "max": 99.549701
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "256",
+              "45568",
+              "0"
+            ]
+          ]
+        }
+      },
+      "clock_midpoint_uncertainty_ns": 35574,
+      "limits": "Unweighted dispatch metrics from a single compatible counter group. Only fully contained prefill dispatches are included; client/SSE boundary uncertainty remains. Whole dispatch groups with any percentage outside [0,100] or non-finite are listed and excluded; this can bias the surviving shape mix. Memory-unit busy is not measured DRAM bandwidth. Counter collection perturbs execution; these are diagnostic measurements, not throughput acceptance."
+    },
+    "index": {
+      "run": "research-20261204T174524Z-counters",
+      "kernel": "tf_ds_aux_index_rows_h32_d128",
+      "tokens": 131072,
+      "ranks": {
+        "0": {
+          "dispatches": 871,
+          "captured_dispatches": 881,
+          "rejected_normalization_dispatches": [
+            {
+              "process": "997878",
+              "dispatch": "49676",
+              "grid_threads": "54272",
+              "invalid_percentages": {
+                "OccupancyPercent": 1380.275927,
+                "MemUnitBusy": 1065.727124
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49682",
+              "grid_threads": "54272",
+              "invalid_percentages": {
+                "OccupancyPercent": 1377.31983,
+                "MemUnitBusy": 1053.839937
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49688",
+              "grid_threads": "54272",
+              "invalid_percentages": {
+                "OccupancyPercent": 1384.142055,
+                "MemUnitBusy": 1108.065337
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49694",
+              "grid_threads": "54272",
+              "invalid_percentages": {
+                "OccupancyPercent": 1392.66018,
+                "MemUnitBusy": 1648.264851
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49700",
+              "grid_threads": "58880",
+              "invalid_percentages": {
+                "OccupancyPercent": 1215.255917,
+                "MemUnitBusy": 1059.462499
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49761",
+              "grid_threads": "53248",
+              "invalid_percentages": {
+                "OccupancyPercent": 1397.890644,
+                "MemUnitBusy": 1472.92319
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49768",
+              "grid_threads": "53248",
+              "invalid_percentages": {
+                "OccupancyPercent": 1391.855229,
+                "MemUnitBusy": 1143.860849
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49774",
+              "grid_threads": "53248",
+              "invalid_percentages": {
+                "OccupancyPercent": 1388.8486,
+                "MemUnitBusy": 1382.585768
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49781",
+              "grid_threads": "53248",
+              "invalid_percentages": {
+                "OccupancyPercent": 1398.805908,
+                "MemUnitBusy": 1606.35336
+              }
+            },
+            {
+              "process": "997878",
+              "dispatch": "49787",
+              "grid_threads": "53248",
+              "invalid_percentages": {
+                "OccupancyPercent": 1403.98504,
+                "MemUnitBusy": 1080.419375
+              }
+            }
+          ],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 871,
+              "mean": 53.08073726636051,
+              "median": 53.455557,
+              "min": 21.927786,
+              "max": 60.79041
+            },
+            "OccupancyPercent": {
+              "n": 871,
+              "mean": 23.13517811021814,
+              "median": 23.155086,
+              "min": 19.843067,
+              "max": 24.877491
+            },
+            "MemUnitBusy": {
+              "n": 871,
+              "mean": 22.25398477382319,
+              "median": 21.31912,
+              "min": 14.868417,
+              "max": 50.026495
+            }
+          },
+          "by_grid_threads": {
+            "65536": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 49.28021558333333,
+                "median": 51.033570499999996,
+                "min": 39.179615,
+                "max": 53.082188
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 22.60520875,
+                "median": 22.64133,
+                "min": 21.46266,
+                "max": 23.002025
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 28.74355,
+                "median": 25.662999499999998,
+                "min": 20.415642,
+                "max": 49.179046
+              }
+            },
+            "58368": {
+              "L2CacheHit": {
+                "n": 66,
+                "mean": 53.46009631818182,
+                "median": 53.50308,
+                "min": 52.835109,
+                "max": 53.822453
+              },
+              "OccupancyPercent": {
+                "n": 66,
+                "mean": 23.561186803030303,
+                "median": 23.565246000000002,
+                "min": 23.369017,
+                "max": 23.733105
+              },
+              "MemUnitBusy": {
+                "n": 66,
+                "mean": 21.382043893939393,
+                "median": 20.58291,
+                "min": 15.093015,
+                "max": 27.849711
+              }
+            },
+            "59392": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 51.80165795833334,
+                "median": 52.8402855,
+                "min": 45.718103,
+                "max": 53.934967
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 23.739743875000002,
+                "median": 23.6889325,
+                "min": 23.3904,
+                "max": 24.065232
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 21.064716583333333,
+                "median": 20.7779275,
+                "min": 18.158586,
+                "max": 27.035586
+              }
+            },
+            "52480": {
+              "L2CacheHit": {
+                "n": 45,
+                "mean": 52.71755122222222,
+                "median": 52.762451,
+                "min": 49.652185,
+                "max": 53.572385
+              },
+              "OccupancyPercent": {
+                "n": 45,
+                "mean": 22.0804602,
+                "median": 22.00255,
+                "min": 21.318538,
+                "max": 22.831695
+              },
+              "MemUnitBusy": {
+                "n": 45,
+                "mean": 22.174473955555555,
+                "median": 20.222273,
+                "min": 16.051844,
+                "max": 33.761072
+              }
+            },
+            "53248": {
+              "L2CacheHit": {
+                "n": 19,
+                "mean": 52.27868194736842,
+                "median": 53.260561,
+                "min": 48.129172,
+                "max": 53.671393
+              },
+              "OccupancyPercent": {
+                "n": 19,
+                "mean": 22.245617210526316,
+                "median": 22.249555,
+                "min": 21.744182,
+                "max": 22.397047
+              },
+              "MemUnitBusy": {
+                "n": 19,
+                "mean": 22.72870752631579,
+                "median": 22.423599,
+                "min": 17.359172,
+                "max": 29.558456
+              }
+            },
+            "47872": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.72617133333333,
+                "median": 53.724837,
+                "min": 53.714312,
+                "max": 53.739365
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 23.169019666666667,
+                "median": 23.185209,
+                "min": 23.136148,
+                "max": 23.185702
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 24.477182333333335,
+                "median": 24.90832,
+                "min": 22.743403,
+                "max": 25.779824
+              }
+            },
+            "53760": {
+              "L2CacheHit": {
+                "n": 69,
+                "mean": 53.61652872463768,
+                "median": 53.617521,
+                "min": 50.273612,
+                "max": 54.627026
+              },
+              "OccupancyPercent": {
+                "n": 69,
+                "mean": 22.01816324637681,
+                "median": 21.951668,
+                "min": 21.582307,
+                "max": 23.115344
+              },
+              "MemUnitBusy": {
+                "n": 69,
+                "mean": 20.17757007246377,
+                "median": 19.638761,
+                "min": 15.161614,
+                "max": 29.146921
+              }
+            },
+            "43776": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.80545133333333,
+                "median": 53.830906,
+                "min": 53.72235,
+                "max": 53.863098
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 21.389558,
+                "median": 21.384744,
+                "min": 21.371792,
+                "max": 21.412138
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 23.077330666666665,
+                "median": 23.047435,
+                "min": 21.889915,
+                "max": 24.294642
+              }
+            },
+            "44032": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.192441583333334,
+                "median": 53.539247,
+                "min": 51.827562,
+                "max": 53.913244
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 21.460191000000002,
+                "median": 21.492516000000002,
+                "min": 21.29646,
+                "max": 21.556308
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 24.712797583333334,
+                "median": 24.3496875,
+                "min": 19.987188,
+                "max": 30.230884
+              }
+            },
+            "40448": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.931897,
+                "median": 53.927852,
+                "min": 53.907276,
+                "max": 53.960563
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 24.375273,
+                "median": 24.367209,
+                "min": 24.352234,
+                "max": 24.406376
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 22.437651,
+                "median": 22.685646,
+                "min": 20.568082,
+                "max": 24.059225
+              }
+            },
+            "50688": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.392000833333334,
+                "median": 53.7863755,
+                "min": 52.25174,
+                "max": 53.88989
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 24.441263333333332,
+                "median": 24.4400375,
+                "min": 24.256543,
+                "max": 24.608709
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 22.530165166666666,
+                "median": 22.337543,
+                "min": 20.389853,
+                "max": 25.561585
+              }
+            },
+            "37632": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 54.19541366666667,
+                "median": 54.224875,
+                "min": 54.038263,
+                "max": 54.323103
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 22.657716999999998,
+                "median": 22.705315,
+                "min": 22.537309,
+                "max": 22.730527
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 23.011914,
+                "median": 23.356737,
+                "min": 21.762001,
+                "max": 23.917004
+              }
+            },
+            "56320": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 53.301952875,
+                "median": 53.064963000000006,
+                "min": 52.50795,
+                "max": 54.713984
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 22.775417958333332,
+                "median": 22.7734635,
+                "min": 22.518236,
+                "max": 22.99561
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 22.105076625,
+                "median": 22.194146,
+                "min": 15.91971,
+                "max": 28.86188
+              }
+            },
+            "35072": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 54.371627,
+                "median": 54.36203,
+                "min": 54.305366,
+                "max": 54.447485
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 21.255937,
+                "median": 21.327414,
+                "min": 21.112732,
+                "max": 21.327665
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 24.403217666666666,
+                "median": 23.958946,
+                "min": 23.037327,
+                "max": 26.21338
+              }
+            },
+            "61440": {
+              "L2CacheHit": {
+                "n": 83,
+                "mean": 50.463570313253015,
+                "median": 53.407693,
+                "min": 21.927786,
+                "max": 60.79041
+              },
+              "OccupancyPercent": {
+                "n": 83,
+                "mean": 24.119522373493975,
+                "median": 24.62061,
+                "min": 21.393279,
+                "max": 24.877491
+              },
+              "MemUnitBusy": {
+                "n": 83,
+                "mean": 24.93882465060241,
+                "median": 21.338872,
+                "min": 16.739162,
+                "max": 50.026495
+              }
+            },
+            "32768": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 54.354428166666665,
+                "median": 54.3066765,
+                "min": 54.096204,
+                "max": 54.658777
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 20.319371666666665,
+                "median": 20.082258,
+                "min": 19.843067,
+                "max": 21.81249
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 24.314523333333334,
+                "median": 23.0166135,
+                "min": 18.242064,
+                "max": 37.513733
+              }
+            },
+            "30976": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 54.21785366666667,
+                "median": 54.2254975,
+                "min": 54.141798,
+                "max": 54.263995
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 21.491920166666667,
+                "median": 21.4967755,
+                "min": 21.411289,
+                "max": 21.576832
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 23.448275666666667,
+                "median": 23.542732,
+                "min": 19.730731,
+                "max": 27.364033
+              }
+            },
+            "55296": {
+              "L2CacheHit": {
+                "n": 60,
+                "mean": 53.675294316666665,
+                "median": 53.636309,
+                "min": 53.086561,
+                "max": 54.334876
+              },
+              "OccupancyPercent": {
+                "n": 60,
+                "mean": 22.47756575,
+                "median": 22.489127500000002,
+                "min": 22.178499,
+                "max": 22.68646
+              },
+              "MemUnitBusy": {
+                "n": 60,
+                "mean": 20.139517,
+                "median": 19.6363025,
+                "min": 15.282714,
+                "max": 28.747206
+              }
+            },
+            "52736": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 53.41411316666667,
+                "median": 53.446815,
+                "min": 53.262438,
+                "max": 53.514143
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 22.166182833333334,
+                "median": 22.229337,
+                "min": 21.793833,
+                "max": 22.317389
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 23.229017333333335,
+                "median": 22.862455500000003,
+                "min": 19.759407,
+                "max": 28.112523
+              }
+            },
+            "50176": {
+              "L2CacheHit": {
+                "n": 21,
+                "mean": 53.87792157142857,
+                "median": 53.977585,
+                "min": 53.339843,
+                "max": 54.290675
+              },
+              "OccupancyPercent": {
+                "n": 21,
+                "mean": 24.20753280952381,
+                "median": 24.170024,
+                "min": 24.015694,
+                "max": 24.372834
+              },
+              "MemUnitBusy": {
+                "n": 21,
+                "mean": 22.768584714285716,
+                "median": 22.338215,
+                "min": 19.614282,
+                "max": 31.338615
+              }
+            },
+            "46848": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 53.35987826666667,
+                "median": 53.470814,
+                "min": 52.724231,
+                "max": 53.672088
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 22.546619133333333,
+                "median": 22.597299,
+                "min": 22.17311,
+                "max": 22.774852
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 22.090669733333332,
+                "median": 20.405305,
+                "min": 16.624604,
+                "max": 29.022566
+              }
+            },
+            "47616": {
+              "L2CacheHit": {
+                "n": 18,
+                "mean": 53.90462605555555,
+                "median": 53.9074575,
+                "min": 53.641867,
+                "max": 54.108547
+              },
+              "OccupancyPercent": {
+                "n": 18,
+                "mean": 22.9644615,
+                "median": 22.970785499999998,
+                "min": 22.671214,
+                "max": 23.179707
+              },
+              "MemUnitBusy": {
+                "n": 18,
+                "mean": 22.74884822222222,
+                "median": 21.731436000000002,
+                "min": 19.729061,
+                "max": 29.546429
+              }
+            },
+            "45568": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 53.94509433333333,
+                "median": 53.975478499999994,
+                "min": 53.777641,
+                "max": 54.078769
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 22.25617,
+                "median": 22.1567255,
+                "min": 21.739922,
+                "max": 23.245049
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 22.846702166666667,
+                "median": 21.8778765,
+                "min": 17.229299,
+                "max": 31.304549
+              }
+            },
+            "59904": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 53.46555993939394,
+                "median": 53.114567,
+                "min": 52.361459,
+                "max": 55.514236
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 24.074108333333335,
+                "median": 24.160002,
+                "min": 23.634638,
+                "max": 24.226319
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 20.68837296969697,
+                "median": 20.164114,
+                "min": 17.502969,
+                "max": 26.037771
+              }
+            },
+            "41984": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.78867644444444,
+                "median": 53.751654,
+                "min": 53.708859,
+                "max": 53.969523
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 21.222832333333333,
+                "median": 20.721214,
+                "min": 20.634683,
+                "max": 22.280045
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 24.755640222222222,
+                "median": 25.566946,
+                "min": 17.344527,
+                "max": 32.731372
+              }
+            },
+            "59136": {
+              "L2CacheHit": {
+                "n": 48,
+                "mean": 54.2449573125,
+                "median": 53.865735,
+                "min": 52.756688,
+                "max": 59.36452
+              },
+              "OccupancyPercent": {
+                "n": 48,
+                "mean": 23.682422770833334,
+                "median": 23.6990645,
+                "min": 22.40777,
+                "max": 24.007292
+              },
+              "MemUnitBusy": {
+                "n": 48,
+                "mean": 21.484081166666666,
+                "median": 21.339669999999998,
+                "min": 17.02603,
+                "max": 28.745147
+              }
+            },
+            "60672": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.02644522222222,
+                "median": 53.007921,
+                "min": 52.917619,
+                "max": 53.121203
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 24.430189555555554,
+                "median": 24.422533,
+                "min": 24.387289,
+                "max": 24.47556
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 22.628312,
+                "median": 21.943085,
+                "min": 20.927421,
+                "max": 26.729121
+              }
+            },
+            "56832": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 53.11924696969697,
+                "median": 53.216184,
+                "min": 51.731154,
+                "max": 53.686085
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 22.953078424242424,
+                "median": 22.920702,
+                "min": 22.772607,
+                "max": 23.205336
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 20.167120303030302,
+                "median": 19.994246,
+                "min": 14.868417,
+                "max": 25.575818
+              }
+            },
+            "54528": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.273118555555556,
+                "median": 53.280435,
+                "min": 53.135309,
+                "max": 53.411312
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 22.380172666666667,
+                "median": 22.285854,
+                "min": 22.037168,
+                "max": 22.693711
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 20.98590122222222,
+                "median": 20.431113,
+                "min": 17.887688,
+                "max": 25.481419
+              }
+            },
+            "57600": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 53.347911625,
+                "median": 53.3189685,
+                "min": 51.813232,
+                "max": 55.217242
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 23.25889683333333,
+                "median": 23.2768515,
+                "min": 22.976079,
+                "max": 23.47738
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 21.282487291666666,
+                "median": 20.998728999999997,
+                "min": 16.752759,
+                "max": 25.656131
+              }
+            },
+            "52992": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.164498888888886,
+                "median": 53.182044,
+                "min": 53.016188,
+                "max": 53.277564
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 21.922749,
+                "median": 21.652934,
+                "min": 21.577165,
+                "max": 22.386679
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 20.096838555555557,
+                "median": 19.957161,
+                "min": 17.987407,
+                "max": 22.884227
+              }
+            },
+            "49152": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.83283075,
+                "median": 53.7808895,
+                "min": 53.635755,
+                "max": 54.096162
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 23.75050125,
+                "median": 23.741492,
+                "min": 23.598372,
+                "max": 23.966999
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 26.5061575,
+                "median": 26.397298,
+                "min": 20.986591,
+                "max": 31.967885
+              }
+            },
+            "60416": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 52.9351695,
+                "median": 52.9450975,
+                "min": 52.688778,
+                "max": 53.111472
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 24.294329166666667,
+                "median": 24.317693,
+                "min": 24.17586,
+                "max": 24.371764
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 21.57696325,
+                "median": 20.9252165,
+                "min": 19.618924,
+                "max": 26.008962
+              }
+            },
+            "57344": {
+              "L2CacheHit": {
+                "n": 36,
+                "mean": 53.986579222222225,
+                "median": 54.24873,
+                "min": 53.166002,
+                "max": 54.529387
+              },
+              "OccupancyPercent": {
+                "n": 36,
+                "mean": 23.188237944444445,
+                "median": 23.1918025,
+                "min": 22.94578,
+                "max": 23.397678
+              },
+              "MemUnitBusy": {
+                "n": 36,
+                "mean": 22.350341944444445,
+                "median": 21.639270500000002,
+                "min": 19.465453,
+                "max": 28.322961
+              }
+            },
+            "54272": {
+              "L2CacheHit": {
+                "n": 8,
+                "mean": 53.2993945,
+                "median": 53.292547,
+                "min": 53.13717,
+                "max": 53.46498
+              },
+              "OccupancyPercent": {
+                "n": 8,
+                "mean": 22.155023,
+                "median": 22.1125835,
+                "min": 21.975807,
+                "max": 22.572136
+              },
+              "MemUnitBusy": {
+                "n": 8,
+                "mean": 22.087356,
+                "median": 22.427984000000002,
+                "min": 17.419277,
+                "max": 27.07141
+              }
+            },
+            "58880": {
+              "L2CacheHit": {
+                "n": 17,
+                "mean": 53.27181788235294,
+                "median": 53.282858,
+                "min": 52.991956,
+                "max": 53.460128
+              },
+              "OccupancyPercent": {
+                "n": 17,
+                "mean": 23.623485764705883,
+                "median": 23.608033,
+                "min": 23.540203,
+                "max": 23.80927
+              },
+              "MemUnitBusy": {
+                "n": 17,
+                "mean": 22.092468647058823,
+                "median": 22.409495,
+                "min": 18.819092,
+                "max": 25.47031
+              }
+            },
+            "51200": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 54.013370466666665,
+                "median": 54.025893,
+                "min": 53.718337,
+                "max": 54.181527
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 24.779326933333333,
+                "median": 24.778965,
+                "min": 24.698941,
+                "max": 24.837537
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 22.9135386,
+                "median": 22.677063,
+                "min": 19.022952,
+                "max": 26.689974
+              }
+            },
+            "60928": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 54.17419115151515,
+                "median": 53.326238,
+                "min": 52.339671,
+                "max": 59.896569
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 24.274615727272728,
+                "median": 24.336947,
+                "min": 23.498134,
+                "max": 24.425178
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 22.05309709090909,
+                "median": 20.830679,
+                "min": 18.689006,
+                "max": 33.923888
+              }
+            },
+            "60160": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 53.116168933333334,
+                "median": 53.14294,
+                "min": 52.780222,
+                "max": 53.473251
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 24.100684,
+                "median": 24.090902,
+                "min": 24.009668,
+                "max": 24.160797
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 21.868878666666667,
+                "median": 21.681739,
+                "min": 18.736608,
+                "max": 26.036869
+              }
+            },
+            "55040": {
+              "L2CacheHit": {
+                "n": 18,
+                "mean": 53.70508794444444,
+                "median": 53.755174999999994,
+                "min": 53.391618,
+                "max": 54.013269
+              },
+              "OccupancyPercent": {
+                "n": 18,
+                "mean": 22.396186888888888,
+                "median": 22.388547,
+                "min": 22.297986,
+                "max": 22.570069
+              },
+              "MemUnitBusy": {
+                "n": 18,
+                "mean": 23.604375222222224,
+                "median": 23.268163,
+                "min": 19.039932,
+                "max": 28.271776
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "248",
+              "34816",
+              "0"
+            ]
+          ]
+        },
+        "1": {
+          "dispatches": 881,
+          "captured_dispatches": 881,
+          "rejected_normalization_dispatches": [],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 881,
+              "mean": 53.08921123723042,
+              "median": 53.455633,
+              "min": 21.946661,
+              "max": 60.534951
+            },
+            "OccupancyPercent": {
+              "n": 881,
+              "mean": 23.114259867196367,
+              "median": 23.110081,
+              "min": 20.021627,
+              "max": 24.863036
+            },
+            "MemUnitBusy": {
+              "n": 881,
+              "mean": 22.107752141884223,
+              "median": 21.306889,
+              "min": 15.095177,
+              "max": 52.654879
+            }
+          },
+          "by_grid_threads": {
+            "65536": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 49.27385341666667,
+                "median": 50.9385535,
+                "min": 39.30383,
+                "max": 53.080048
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 22.628597583333335,
+                "median": 22.706375,
+                "min": 21.657927,
+                "max": 22.969032
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 28.231895375,
+                "median": 26.488920999999998,
+                "min": 18.508073,
+                "max": 47.120804
+              }
+            },
+            "58368": {
+              "L2CacheHit": {
+                "n": 66,
+                "mean": 53.469382742424244,
+                "median": 53.5169995,
+                "min": 52.790362,
+                "max": 53.79821
+              },
+              "OccupancyPercent": {
+                "n": 66,
+                "mean": 23.562794166666666,
+                "median": 23.5612115,
+                "min": 23.33068,
+                "max": 23.822063
+              },
+              "MemUnitBusy": {
+                "n": 66,
+                "mean": 21.49528990909091,
+                "median": 21.7425725,
+                "min": 15.171607,
+                "max": 26.96243
+              }
+            },
+            "59392": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 51.894535958333336,
+                "median": 52.9104065,
+                "min": 46.162303,
+                "max": 54.216798
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 23.691612666666668,
+                "median": 23.678629,
+                "min": 22.708371,
+                "max": 24.052754
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 20.906277875,
+                "median": 20.837091,
+                "min": 15.095177,
+                "max": 25.445103
+              }
+            },
+            "52480": {
+              "L2CacheHit": {
+                "n": 45,
+                "mean": 52.73784415555556,
+                "median": 52.740985,
+                "min": 49.690451,
+                "max": 53.591827
+              },
+              "OccupancyPercent": {
+                "n": 45,
+                "mean": 21.919655044444443,
+                "median": 21.605586,
+                "min": 21.118494,
+                "max": 22.857819
+              },
+              "MemUnitBusy": {
+                "n": 45,
+                "mean": 21.96523202222222,
+                "median": 19.440231,
+                "min": 15.770566,
+                "max": 33.990901
+              }
+            },
+            "53248": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 52.48232183333333,
+                "median": 53.275454999999994,
+                "min": 48.106341,
+                "max": 53.652559
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 22.188493916666665,
+                "median": 22.259318,
+                "min": 21.704522,
+                "max": 22.458551
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 21.219468208333332,
+                "median": 21.538299000000002,
+                "min": 16.735286,
+                "max": 30.635721
+              }
+            },
+            "47872": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.768610333333335,
+                "median": 53.751312,
+                "min": 53.727933,
+                "max": 53.826586
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 23.134748333333334,
+                "median": 23.156569,
+                "min": 23.085554,
+                "max": 23.162122
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 22.131158333333335,
+                "median": 20.583662,
+                "min": 20.561346,
+                "max": 25.248467
+              }
+            },
+            "53760": {
+              "L2CacheHit": {
+                "n": 69,
+                "mean": 53.55830063768116,
+                "median": 53.547491,
+                "min": 50.23654,
+                "max": 54.569761
+              },
+              "OccupancyPercent": {
+                "n": 69,
+                "mean": 22.00292604347826,
+                "median": 21.967989,
+                "min": 21.610054,
+                "max": 22.412358
+              },
+              "MemUnitBusy": {
+                "n": 69,
+                "mean": 19.596412507246377,
+                "median": 18.981541,
+                "min": 15.434363,
+                "max": 27.557398
+              }
+            },
+            "43776": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.907174,
+                "median": 53.886057,
+                "min": 53.835578,
+                "max": 53.999887
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 21.315287666666666,
+                "median": 21.335915,
+                "min": 21.179477,
+                "max": 21.430471
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 25.052959666666666,
+                "median": 22.617838,
+                "min": 22.165982,
+                "max": 30.375059
+              }
+            },
+            "44032": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.239462083333336,
+                "median": 53.5558045,
+                "min": 51.927846,
+                "max": 53.988217
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 21.465043083333335,
+                "median": 21.479053999999998,
+                "min": 21.259552,
+                "max": 21.603634
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 24.819919666666667,
+                "median": 25.537944000000003,
+                "min": 17.325565,
+                "max": 30.344141
+              }
+            },
+            "40448": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 53.93206966666667,
+                "median": 53.923565,
+                "min": 53.909418,
+                "max": 53.963226
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 24.328907666666666,
+                "median": 24.324834,
+                "min": 24.262867,
+                "max": 24.399022
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 24.698223,
+                "median": 22.558383,
+                "min": 22.203269,
+                "max": 29.333017
+              }
+            },
+            "50688": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.436112666666666,
+                "median": 53.786407999999994,
+                "min": 52.311563,
+                "max": 53.905611
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 24.417837666666667,
+                "median": 24.420541999999998,
+                "min": 24.245056,
+                "max": 24.600072
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 23.594173666666666,
+                "median": 23.867387,
+                "min": 20.732574,
+                "max": 26.684186
+              }
+            },
+            "37632": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 54.109799,
+                "median": 54.115071,
+                "min": 53.980355,
+                "max": 54.233971
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 22.732718333333334,
+                "median": 22.809592,
+                "min": 22.539363,
+                "max": 22.8492
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 25.239911,
+                "median": 25.5945,
+                "min": 23.786055,
+                "max": 26.339178
+              }
+            },
+            "56320": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 53.40669858333333,
+                "median": 53.2314045,
+                "min": 52.897524,
+                "max": 54.831208
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 22.775462583333333,
+                "median": 22.774095,
+                "min": 22.367986,
+                "max": 23.256927
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 22.363985708333335,
+                "median": 22.318156000000002,
+                "min": 18.242595,
+                "max": 27.24182
+              }
+            },
+            "35072": {
+              "L2CacheHit": {
+                "n": 3,
+                "mean": 54.272801666666666,
+                "median": 54.29416,
+                "min": 54.221619,
+                "max": 54.302626
+              },
+              "OccupancyPercent": {
+                "n": 3,
+                "mean": 21.200488,
+                "median": 21.232875,
+                "min": 21.116523,
+                "max": 21.252066
+              },
+              "MemUnitBusy": {
+                "n": 3,
+                "mean": 23.367377333333334,
+                "median": 21.247699,
+                "min": 20.712954,
+                "max": 28.141479
+              }
+            },
+            "61440": {
+              "L2CacheHit": {
+                "n": 83,
+                "mean": 50.49172354216868,
+                "median": 53.520091,
+                "min": 21.946661,
+                "max": 60.534951
+              },
+              "OccupancyPercent": {
+                "n": 83,
+                "mean": 24.113507373493977,
+                "median": 24.624486,
+                "min": 21.392712,
+                "max": 24.863036
+              },
+              "MemUnitBusy": {
+                "n": 83,
+                "mean": 24.652768156626507,
+                "median": 21.205384,
+                "min": 16.027846,
+                "max": 52.654879
+              }
+            },
+            "32768": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 54.33448933333333,
+                "median": 54.2876845,
+                "min": 54.217853,
+                "max": 54.556516
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 20.3918715,
+                "median": 20.1156655,
+                "min": 20.021627,
+                "max": 21.825204
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 23.7943525,
+                "median": 23.073808,
+                "min": 16.90736,
+                "max": 37.405986
+              }
+            },
+            "30976": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 54.19413016666667,
+                "median": 54.228970000000004,
+                "min": 53.915267,
+                "max": 54.30178
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 21.480716,
+                "median": 21.450241,
+                "min": 21.372913,
+                "max": 21.6243
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 24.472617333333332,
+                "median": 25.525646000000002,
+                "min": 19.372708,
+                "max": 28.456372
+              }
+            },
+            "55296": {
+              "L2CacheHit": {
+                "n": 60,
+                "mean": 53.724605866666664,
+                "median": 53.6825335,
+                "min": 52.911625,
+                "max": 54.264116
+              },
+              "OccupancyPercent": {
+                "n": 60,
+                "mean": 22.47077325,
+                "median": 22.4743165,
+                "min": 22.189785,
+                "max": 22.851215
+              },
+              "MemUnitBusy": {
+                "n": 60,
+                "mean": 20.400636483333333,
+                "median": 19.763325000000002,
+                "min": 15.155669,
+                "max": 30.088288
+              }
+            },
+            "52736": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 53.42594966666667,
+                "median": 53.455909500000004,
+                "min": 53.278457,
+                "max": 53.566461
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 22.080297666666667,
+                "median": 22.108319,
+                "min": 21.756422,
+                "max": 22.285397
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 23.05761366666667,
+                "median": 21.979675999999998,
+                "min": 19.002291,
+                "max": 27.994765
+              }
+            },
+            "50176": {
+              "L2CacheHit": {
+                "n": 21,
+                "mean": 53.83969919047619,
+                "median": 53.958815,
+                "min": 53.120815,
+                "max": 54.290255
+              },
+              "OccupancyPercent": {
+                "n": 21,
+                "mean": 24.198486904761904,
+                "median": 24.219211,
+                "min": 23.894203,
+                "max": 24.385934
+              },
+              "MemUnitBusy": {
+                "n": 21,
+                "mean": 23.675172333333332,
+                "median": 23.985558,
+                "min": 19.28313,
+                "max": 30.590398
+              }
+            },
+            "46848": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 53.30178386666667,
+                "median": 53.418999,
+                "min": 52.761393,
+                "max": 53.622353
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 22.610010133333333,
+                "median": 22.625893,
+                "min": 22.323682,
+                "max": 22.838289
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 20.138844066666667,
+                "median": 20.174507,
+                "min": 15.658128,
+                "max": 22.51561
+              }
+            },
+            "47616": {
+              "L2CacheHit": {
+                "n": 18,
+                "mean": 53.92541055555556,
+                "median": 53.936471999999995,
+                "min": 53.750631,
+                "max": 54.091205
+              },
+              "OccupancyPercent": {
+                "n": 18,
+                "mean": 22.954936,
+                "median": 22.9711225,
+                "min": 22.686265,
+                "max": 23.113431
+              },
+              "MemUnitBusy": {
+                "n": 18,
+                "mean": 22.447299,
+                "median": 21.3632385,
+                "min": 19.224442,
+                "max": 29.855315
+              }
+            },
+            "45568": {
+              "L2CacheHit": {
+                "n": 6,
+                "mean": 53.93390816666667,
+                "median": 53.9783125,
+                "min": 53.690846,
+                "max": 54.184343
+              },
+              "OccupancyPercent": {
+                "n": 6,
+                "mean": 22.155263,
+                "median": 22.205387,
+                "min": 21.935176,
+                "max": 22.231674
+              },
+              "MemUnitBusy": {
+                "n": 6,
+                "mean": 21.227713666666666,
+                "median": 20.400768499999998,
+                "min": 17.576915,
+                "max": 27.669732
+              }
+            },
+            "59904": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 53.55563451515152,
+                "median": 53.134189,
+                "min": 52.712352,
+                "max": 55.786977
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 24.075620303030302,
+                "median": 24.169781,
+                "min": 23.646036,
+                "max": 24.222489
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 20.327230696969696,
+                "median": 19.524521,
+                "min": 17.462162,
+                "max": 25.303458
+              }
+            },
+            "41984": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.81762444444444,
+                "median": 53.744846,
+                "min": 53.710604,
+                "max": 54.006951
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 21.23486088888889,
+                "median": 20.806263,
+                "min": 20.48662,
+                "max": 22.284861
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 25.36316688888889,
+                "median": 24.067539,
+                "min": 16.155206,
+                "max": 34.706175
+              }
+            },
+            "59136": {
+              "L2CacheHit": {
+                "n": 48,
+                "mean": 54.25996908333333,
+                "median": 53.8884605,
+                "min": 52.880478,
+                "max": 59.577445
+              },
+              "OccupancyPercent": {
+                "n": 48,
+                "mean": 23.6920915,
+                "median": 23.6943065,
+                "min": 22.58218,
+                "max": 24.00283
+              },
+              "MemUnitBusy": {
+                "n": 48,
+                "mean": 21.365262333333334,
+                "median": 20.7853805,
+                "min": 15.457395,
+                "max": 31.354178
+              }
+            },
+            "60672": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 52.990001666666664,
+                "median": 52.983397,
+                "min": 52.848226,
+                "max": 53.14283
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 24.40648511111111,
+                "median": 24.394111,
+                "min": 24.348872,
+                "max": 24.48057
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 22.19373311111111,
+                "median": 22.029207,
+                "min": 21.186034,
+                "max": 23.507858
+              }
+            },
+            "56832": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 53.20017275757576,
+                "median": 53.282402,
+                "min": 51.786931,
+                "max": 53.762871
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 22.92931084848485,
+                "median": 22.913613,
+                "min": 22.702174,
+                "max": 23.17545
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 20.458917242424242,
+                "median": 20.62025,
+                "min": 16.081004,
+                "max": 27.843865
+              }
+            },
+            "54528": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.28342744444444,
+                "median": 53.254597,
+                "min": 53.195236,
+                "max": 53.46212
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 22.229854444444445,
+                "median": 22.130478,
+                "min": 21.961221,
+                "max": 22.680443
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 21.823818777777777,
+                "median": 21.031988,
+                "min": 17.030527,
+                "max": 25.295909
+              }
+            },
+            "57600": {
+              "L2CacheHit": {
+                "n": 24,
+                "mean": 53.41753979166667,
+                "median": 53.344758,
+                "min": 52.166882,
+                "max": 55.239011
+              },
+              "OccupancyPercent": {
+                "n": 24,
+                "mean": 23.219552916666668,
+                "median": 23.2486035,
+                "min": 23.004883,
+                "max": 23.424251
+              },
+              "MemUnitBusy": {
+                "n": 24,
+                "mean": 22.493239916666667,
+                "median": 22.1340815,
+                "min": 18.004232,
+                "max": 28.609197
+              }
+            },
+            "52992": {
+              "L2CacheHit": {
+                "n": 9,
+                "mean": 53.154950444444445,
+                "median": 53.134526,
+                "min": 53.049783,
+                "max": 53.275152
+              },
+              "OccupancyPercent": {
+                "n": 9,
+                "mean": 22.134197,
+                "median": 22.259842,
+                "min": 21.544253,
+                "max": 22.338611
+              },
+              "MemUnitBusy": {
+                "n": 9,
+                "mean": 21.964941444444445,
+                "median": 21.561703,
+                "min": 18.534686,
+                "max": 25.745712
+              }
+            },
+            "49152": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.84863625,
+                "median": 53.8657435,
+                "min": 53.680541,
+                "max": 53.963753
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 23.781672833333335,
+                "median": 23.7295265,
+                "min": 23.616008,
+                "max": 24.086731
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 22.26619275,
+                "median": 21.6875215,
+                "min": 20.186086,
+                "max": 24.831058
+              }
+            },
+            "60416": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 52.908431666666665,
+                "median": 52.901360499999996,
+                "min": 52.744562,
+                "max": 53.020357
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 24.282880833333333,
+                "median": 24.280601500000003,
+                "min": 24.204795,
+                "max": 24.371269
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 21.86106225,
+                "median": 21.441772999999998,
+                "min": 19.900036,
+                "max": 24.131344
+              }
+            },
+            "57344": {
+              "L2CacheHit": {
+                "n": 36,
+                "mean": 53.95208780555556,
+                "median": 54.1621845,
+                "min": 53.106415,
+                "max": 54.627117
+              },
+              "OccupancyPercent": {
+                "n": 36,
+                "mean": 23.217584777777777,
+                "median": 23.210739500000003,
+                "min": 22.946494,
+                "max": 23.432266
+              },
+              "MemUnitBusy": {
+                "n": 36,
+                "mean": 22.209071777777776,
+                "median": 21.760451500000002,
+                "min": 18.791838,
+                "max": 27.672767
+              }
+            },
+            "54272": {
+              "L2CacheHit": {
+                "n": 12,
+                "mean": 53.26081741666667,
+                "median": 53.263579,
+                "min": 53.010304,
+                "max": 53.383113
+              },
+              "OccupancyPercent": {
+                "n": 12,
+                "mean": 22.093793833333333,
+                "median": 22.087626,
+                "min": 21.990107,
+                "max": 22.197362
+              },
+              "MemUnitBusy": {
+                "n": 12,
+                "mean": 19.862607583333332,
+                "median": 19.570026,
+                "min": 16.034452,
+                "max": 24.430379
+              }
+            },
+            "58880": {
+              "L2CacheHit": {
+                "n": 18,
+                "mean": 53.206721888888886,
+                "median": 53.1945075,
+                "min": 52.751596,
+                "max": 53.531216
+              },
+              "OccupancyPercent": {
+                "n": 18,
+                "mean": 23.65567938888889,
+                "median": 23.644165,
+                "min": 23.569626,
+                "max": 23.836032
+              },
+              "MemUnitBusy": {
+                "n": 18,
+                "mean": 23.062894944444444,
+                "median": 21.8955985,
+                "min": 19.643562,
+                "max": 31.625716
+              }
+            },
+            "51200": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 53.9706374,
+                "median": 54.015569,
+                "min": 53.682277,
+                "max": 54.173858
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 24.789594466666667,
+                "median": 24.776696,
+                "min": 24.729398,
+                "max": 24.861908
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 23.685422466666665,
+                "median": 24.015409,
+                "min": 20.920737,
+                "max": 29.077907
+              }
+            },
+            "60928": {
+              "L2CacheHit": {
+                "n": 33,
+                "mean": 54.08418981818182,
+                "median": 53.289446,
+                "min": 52.276627,
+                "max": 60.229319
+              },
+              "OccupancyPercent": {
+                "n": 33,
+                "mean": 24.27706303030303,
+                "median": 24.331756,
+                "min": 23.56271,
+                "max": 24.409025
+              },
+              "MemUnitBusy": {
+                "n": 33,
+                "mean": 21.633542606060605,
+                "median": 20.824548,
+                "min": 18.473665,
+                "max": 33.671395
+              }
+            },
+            "60160": {
+              "L2CacheHit": {
+                "n": 15,
+                "mean": 53.064997866666666,
+                "median": 53.11695,
+                "min": 52.688715,
+                "max": 53.400103
+              },
+              "OccupancyPercent": {
+                "n": 15,
+                "mean": 24.112067533333335,
+                "median": 24.106035,
+                "min": 24.055294,
+                "max": 24.215873
+              },
+              "MemUnitBusy": {
+                "n": 15,
+                "mean": 21.923970466666667,
+                "median": 21.553685,
+                "min": 16.223981,
+                "max": 28.907492
+              }
+            },
+            "55040": {
+              "L2CacheHit": {
+                "n": 18,
+                "mean": 53.60095511111111,
+                "median": 53.616077000000004,
+                "min": 52.94303,
+                "max": 53.956072
+              },
+              "OccupancyPercent": {
+                "n": 18,
+                "mean": 22.425171333333335,
+                "median": 22.418115999999998,
+                "min": 22.213352,
+                "max": 22.646397
+              },
+              "MemUnitBusy": {
+                "n": 18,
+                "mean": 22.613451666666666,
+                "median": 23.0730285,
+                "min": 16.803354,
+                "max": 28.259485
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "248",
+              "34816",
+              "0"
+            ]
+          ]
+        }
+      },
+      "clock_midpoint_uncertainty_ns": 29744,
+      "limits": "Unweighted dispatch metrics from a single compatible counter group. Only fully contained prefill dispatches are included; client/SSE boundary uncertainty remains. Whole dispatch groups with any percentage outside [0,100] or non-finite are listed and excluded; this can bias the surviving shape mix. Memory-unit busy is not measured DRAM bandwidth. Counter collection perturbs execution; these are diagnostic measurements, not throughput acceptance."
+    },
+    "dense": {
+      "run": "research-20261204T174925Z-counters",
+      "kernel": "tf_ds_exl3_gemm_k10_m256",
+      "tokens": 32768,
+      "ranks": {
+        "0": {
+          "dispatches": 2720,
+          "captured_dispatches": 2720,
+          "rejected_normalization_dispatches": [],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 2720,
+              "mean": 67.69110635845588,
+              "median": 71.578018,
+              "min": 0.0,
+              "max": 86.079887
+            },
+            "OccupancyPercent": {
+              "n": 2720,
+              "mean": 21.29500830367647,
+              "median": 20.0418945,
+              "min": 0.0,
+              "max": 24.960551
+            },
+            "MemUnitBusy": {
+              "n": 2720,
+              "mean": 59.42948779632353,
+              "median": 59.238587,
+              "min": 0.0,
+              "max": 95.606241
+            }
+          },
+          "by_grid_threads": {
+            "262144": {
+              "L2CacheHit": {
+                "n": 320,
+                "mean": 60.059719871875,
+                "median": 60.4549875,
+                "min": 0.0,
+                "max": 66.059052
+              },
+              "OccupancyPercent": {
+                "n": 320,
+                "mean": 24.405827890625,
+                "median": 24.4827085,
+                "min": 0.0,
+                "max": 24.592155
+              },
+              "MemUnitBusy": {
+                "n": 320,
+                "mean": 41.440974159375,
+                "median": 41.460975,
+                "min": 0.0,
+                "max": 48.269651
+              }
+            },
+            "16384": {
+              "L2CacheHit": {
+                "n": 1280,
+                "mean": 73.59324856328125,
+                "median": 73.66381899999999,
+                "min": 0.0,
+                "max": 84.004076
+              },
+              "OccupancyPercent": {
+                "n": 1280,
+                "mean": 19.8154444046875,
+                "median": 19.799618,
+                "min": 0.0,
+                "max": 21.747328
+              },
+              "MemUnitBusy": {
+                "n": 1280,
+                "mean": 59.523640240625,
+                "median": 59.344141500000006,
+                "min": 0.0,
+                "max": 94.063617
+              }
+            },
+            "81920": {
+              "L2CacheHit": {
+                "n": 320,
+                "mean": 46.523456275,
+                "median": 46.915949999999995,
+                "min": 0.0,
+                "max": 52.301115
+              },
+              "OccupancyPercent": {
+                "n": 320,
+                "mean": 24.815535778125,
+                "median": 24.8947775,
+                "min": 0.0,
+                "max": 24.960551
+              },
+              "MemUnitBusy": {
+                "n": 320,
+                "mean": 71.969548453125,
+                "median": 71.7433935,
+                "min": 0.0,
+                "max": 82.894485
+              }
+            },
+            "204800": {
+              "L2CacheHit": {
+                "n": 32,
+                "mean": 76.19782203125,
+                "median": 76.50936250000001,
+                "min": 72.367716,
+                "max": 78.346477
+              },
+              "OccupancyPercent": {
+                "n": 32,
+                "mean": 24.74273178125,
+                "median": 24.7534395,
+                "min": 24.522097,
+                "max": 24.854781
+              },
+              "MemUnitBusy": {
+                "n": 32,
+                "mean": 57.65704478125,
+                "median": 57.429351999999994,
+                "min": 48.030715,
+                "max": 66.048435
+              }
+            },
+            "20480": {
+              "L2CacheHit": {
+                "n": 304,
+                "mean": 82.34254118092105,
+                "median": 82.48617899999999,
+                "min": 75.775672,
+                "max": 86.079887
+              },
+              "OccupancyPercent": {
+                "n": 304,
+                "mean": 24.688376746710528,
+                "median": 24.6884925,
+                "min": 24.469332,
+                "max": 24.850327
+              },
+              "MemUnitBusy": {
+                "n": 304,
+                "mean": 62.60537745723684,
+                "median": 57.831783,
+                "min": 41.502717,
+                "max": 95.606241
+              }
+            },
+            "8192": {
+              "L2CacheHit": {
+                "n": 416,
+                "mean": 62.33631901682692,
+                "median": 62.563016,
+                "min": 48.603061,
+                "max": 75.892879
+              },
+              "OccupancyPercent": {
+                "n": 416,
+                "mean": 17.849244146634614,
+                "median": 17.853094,
+                "min": 16.718411,
+                "max": 18.499828
+              },
+              "MemUnitBusy": {
+                "n": 416,
+                "mean": 63.94307845192308,
+                "median": 65.452303,
+                "min": 29.219119,
+                "max": 92.704105
+              }
+            },
+            "65536": {
+              "L2CacheHit": {
+                "n": 48,
+                "mean": 50.23881733333333,
+                "median": 50.290935000000005,
+                "min": 48.465723,
+                "max": 51.406044
+              },
+              "OccupancyPercent": {
+                "n": 48,
+                "mean": 22.614538770833335,
+                "median": 22.6258605,
+                "min": 22.162201,
+                "max": 22.724402
+              },
+              "MemUnitBusy": {
+                "n": 48,
+                "mean": 35.191650958333334,
+                "median": 35.215934000000004,
+                "min": 30.004198,
+                "max": 38.89135
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "256",
+              "60416",
+              "0"
+            ]
+          ]
+        },
+        "1": {
+          "dispatches": 2720,
+          "captured_dispatches": 2720,
+          "rejected_normalization_dispatches": [],
+          "metrics": {
+            "L2CacheHit": {
+              "n": 2720,
+              "mean": 67.7431473180147,
+              "median": 71.557613,
+              "min": 0.0,
+              "max": 86.380847
+            },
+            "OccupancyPercent": {
+              "n": 2720,
+              "mean": 20.71773553970588,
+              "median": 19.91957,
+              "min": 0.0,
+              "max": 26.186171
+            },
+            "MemUnitBusy": {
+              "n": 2720,
+              "mean": 58.62001860073529,
+              "median": 58.849832500000005,
+              "min": 0.0,
+              "max": 95.12726
+            }
+          },
+          "by_grid_threads": {
+            "262144": {
+              "L2CacheHit": {
+                "n": 320,
+                "mean": 59.97857155,
+                "median": 60.309901999999994,
+                "min": 0.0,
+                "max": 67.193622
+              },
+              "OccupancyPercent": {
+                "n": 320,
+                "mean": 24.23434205,
+                "median": 24.486583500000002,
+                "min": 0.0,
+                "max": 24.594756
+              },
+              "MemUnitBusy": {
+                "n": 320,
+                "mean": 42.379103365625,
+                "median": 42.903981,
+                "min": 0.0,
+                "max": 48.232778
+              }
+            },
+            "16384": {
+              "L2CacheHit": {
+                "n": 1280,
+                "mean": 73.6331339046875,
+                "median": 73.572729,
+                "min": 0.0,
+                "max": 83.499993
+              },
+              "OccupancyPercent": {
+                "n": 1280,
+                "mean": 19.0946650484375,
+                "median": 19.6946205,
+                "min": 0.0,
+                "max": 21.974808
+              },
+              "MemUnitBusy": {
+                "n": 1280,
+                "mean": 56.11569648671875,
+                "median": 57.3210135,
+                "min": 0.0,
+                "max": 92.883553
+              }
+            },
+            "81920": {
+              "L2CacheHit": {
+                "n": 320,
+                "mean": 47.422475740625,
+                "median": 47.5797885,
+                "min": 0.0,
+                "max": 53.510792
+              },
+              "OccupancyPercent": {
+                "n": 320,
+                "mean": 24.7920647125,
+                "median": 24.895502,
+                "min": 0.0,
+                "max": 26.186171
+              },
+              "MemUnitBusy": {
+                "n": 320,
+                "mean": 68.331738821875,
+                "median": 68.25563349999999,
+                "min": 0.0,
+                "max": 85.071475
+              }
+            },
+            "204800": {
+              "L2CacheHit": {
+                "n": 32,
+                "mean": 73.36651190625,
+                "median": 75.716058,
+                "min": 0.0,
+                "max": 78.514723
+              },
+              "OccupancyPercent": {
+                "n": 32,
+                "mean": 23.9857868125,
+                "median": 24.772764,
+                "min": 0.0,
+                "max": 24.841993
+              },
+              "MemUnitBusy": {
+                "n": 32,
+                "mean": 56.23275271875,
+                "median": 58.350555,
+                "min": 0.0,
+                "max": 62.380533
+              }
+            },
+            "20480": {
+              "L2CacheHit": {
+                "n": 304,
+                "mean": 82.7940340131579,
+                "median": 82.84940399999999,
+                "min": 77.704172,
+                "max": 86.380847
+              },
+              "OccupancyPercent": {
+                "n": 304,
+                "mean": 23.84259945723684,
+                "median": 24.69983,
+                "min": 5.790567,
+                "max": 24.852697
+              },
+              "MemUnitBusy": {
+                "n": 304,
+                "mean": 72.05612619407894,
+                "median": 73.4947715,
+                "min": 9.424482,
+                "max": 95.12726
+              }
+            },
+            "8192": {
+              "L2CacheHit": {
+                "n": 416,
+                "mean": 61.868593848557694,
+                "median": 61.1120145,
+                "min": 49.422937,
+                "max": 76.902805
+              },
+              "OccupancyPercent": {
+                "n": 416,
+                "mean": 17.204277204326925,
+                "median": 17.862009999999998,
+                "min": 2.123755,
+                "max": 18.580167
+              },
+              "MemUnitBusy": {
+                "n": 416,
+                "mean": 64.48076360817308,
+                "median": 69.07566750000001,
+                "min": 4.263462,
+                "max": 93.188824
+              }
+            },
+            "65536": {
+              "L2CacheHit": {
+                "n": 48,
+                "mean": 49.75342525,
+                "median": 49.780179,
+                "min": 47.672746,
+                "max": 50.818179
+              },
+              "OccupancyPercent": {
+                "n": 48,
+                "mean": 21.873844,
+                "median": 22.6356075,
+                "min": 5.09253,
+                "max": 22.735986
+              },
+              "MemUnitBusy": {
+                "n": 48,
+                "mean": 34.6329475,
+                "median": 35.850961,
+                "min": 7.841203,
+                "max": 41.698985
+              }
+            }
+          },
+          "vgpr_lds_scratch": [
+            [
+              "256",
+              "60416",
+              "0"
+            ]
+          ]
+        }
+      },
+      "clock_midpoint_uncertainty_ns": 32534,
+      "limits": "Unweighted dispatch metrics from a single compatible counter group. Only fully contained prefill dispatches are included; client/SSE boundary uncertainty remains. Whole dispatch groups with any percentage outside [0,100] or non-finite are listed and excluded; this can bias the surviving shape mix. Memory-unit busy is not measured DRAM bandwidth. Counter collection perturbs execution; these are diagnostic measurements, not throughput acceptance."
+    }
+  },
+  "numerical": {
+    "passed": true,
+    "checks": [
+      {
+        "log": "research-20261204T171417Z-build-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T171808Z-timeline-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T171808Z-timeline-rank0.log",
+        "tokens": 93335,
+        "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T172157Z-build-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T172714Z-timeline-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T172714Z-timeline-rank0.log",
+        "tokens": 93335,
+        "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173051Z-control-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173051Z-control-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173051Z-control-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173902Z-reference-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173902Z-reference-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T173902Z-reference-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T174226Z-counters-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T174524Z-counters-rank0.log",
+        "tokens": 131072,
+        "sha256": "0af1db64558b14174adfbbc01334b686db125db1280396517be11641284eb1f0",
+        "passed": true
+      },
+      {
+        "log": "research-20261204T174925Z-counters-rank0.log",
+        "tokens": 32768,
+        "sha256": "341740a6b315be8fb13b7802b8dc393e405d36a16eb6a2585a8e6de575e091a7",
+        "passed": true
+      }
+    ],
+    "limits": "Full final-position vocabulary hashes at selected benchmark lengths, not every activation or all context lengths.",
+    "six_control_reference_full64_token_arrays_identical": true
+  },
+  "feature_checks": {
+    "api": {
+      "pass": 20,
+      "fail": 0,
+      "skipped": 0
+    },
+    "mixed_passed": true,
+    "mixed_max_decode_gap_s": 1.5252709669875912,
+    "eight_streams_exact": true,
+    "vision_small_and_large_passed": true,
+    "nine_original_boundaries_passed": true
+  },
+  "safety": {
+    "all_windows_restored": true,
+    "window_count": 12,
+    "max_window_s": 430.695,
+    "window_limit_s": 1200,
+    "production_deploy_original": "19e0e7d66b38",
+    "final_state_receipt": "final-state-20261204T175226Z.json",
+    "kernel_journal_receipt": "kernel-journal-check-20261204T175227Z.json",
+    "fresh_probe_receipt": "final-production-probe-20261204T175257Z.json",
+    "source_local_changes_preserved": true,
+    "no_permanent_promotion": true
+  },
+  "rejected_capture": {
+    "run": "research-20261204T171808Z-timeline",
+    "reasons": [
+      "host event overflow",
+      "rank1 profiler natural exit omitted finalization"
+    ],
+    "retained_raw_data": true
+  },
+  "limits": [
+    "Buffered replay pages can be warm despite zero engine prompt-cache hits.",
+    "Direct aligned replay is not predicted engine throughput.",
+    "Host storage stacks differ; no device-fault diagnosis or hardware change follows.",
+    "Some hardware counter groups report invalid percentages and are explicitly excluded; surviving metrics remain diagnostic.",
+    "Three untraced samples per bundle and evolving state do not isolate instrumentation overhead.",
+    "Instrumented timings are not throughput acceptance.",
+    "Frozen-schedule timing bounds are not physical silicon ceilings.",
+    "No new million-token run or 2000 uncached tokens/s claim."
+  ]
+}

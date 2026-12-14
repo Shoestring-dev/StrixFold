@@ -18,6 +18,7 @@ const tri = @import("tri.zig");
 const tri_basic = @import("tri_basic.zig");
 const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
+const tri_aux = @import("tri_aux.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
@@ -26,6 +27,9 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
 const blas = @import("blas.zig");
 const coll = @import("coll.zig");
+const index_rows = @import("prefill_index_rows.zig");
+const router_split = @import("prefill_router_split.zig");
+const engram_prefetch = @import("engram_prefetch.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
@@ -72,6 +76,7 @@ pub const Arena = struct {
     at: usize = 0, // its next free byte
     used: usize = 0,
     reserved: usize = 0,
+    communication: ?*const coll.Coll = null,
 
     const max_blocks = 1024;
     const block: usize = 256 << 20;
@@ -95,6 +100,7 @@ pub const Arena = struct {
     }
 
     pub fn deinit(a: *Arena) void {
+        if (a.communication) |comm| comm.releaseDevices();
         for (a.blocks[0..a.n]) |*b| b.free();
         a.n = 0;
     }
@@ -113,6 +119,17 @@ pub const Arena = struct {
         a.at = at + bytes;
         a.used += bytes;
         return a.blocks[a.cur.?].ptr + at;
+    }
+
+    /// GPU-direct buffers have independent ownership/coherence and are never suballocated with unrelated work.
+    pub fn takeComm(a: *Arena, bytes: usize) !u64 {
+        const comm = a.communication orelse return a.take(bytes);
+        if (!comm.directBuffers()) return a.take(bytes);
+        if (bytes == 0) return a.take(0);
+        const i = try a.grow(bytes);
+        a.used += bytes;
+        try comm.registerDevice(a.blocks[i].ptr, bytes);
+        return a.blocks[i].ptr;
     }
 };
 
@@ -141,7 +158,11 @@ pub const Engine = struct {
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
+    index_rows: index_rows.Mode = .off,
+    index_min_keys: usize = index_rows.default_min_keys,
+    router_split: router_split.Mode = .off,
     coll_bf16: bool = false, // opt-in TF_DS_COLL_DTYPE=bf16: transfer hidden attn/MoE gathers in bf16 (head stays fp32)
+    moe_atomic: bool = false, // default on for TP2 HIP (TF_DS_PREFILL_MOE_ATOMIC=0 to disable): fused fp32 atomicAdd in down_atomic (skips combine)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -457,7 +478,8 @@ pub const Chunk = struct {
     pa: u64, // fp32 [cap, D]: the attention partial
     ga: u64, // fp32 [world, cap, D]: its gather
     neg: u64, // int64 [cap], -1: no ring slot (model.py _neg)
-    ring_idx: u64, // int64 [ring]
+    ring_idx: u64, // int64 [ring]: window gather indices
+    ring_scatter_idx: u64 = 0, // int64 [ring]: post-attention ring scatter indices
     rslot: u64 = 0, // int64 [RING_EXTRA]: ring mode's slots, pos % R
     rslotv: u64 = 0, // int64 [cap]: a batched row's ring slot, slot * ring rows + pos % ring rows
     pm_: u64 = 0, // fp32 [16, heads, 8]: the split attention's partials (ring mode's rows)
@@ -482,6 +504,7 @@ pub const Chunk = struct {
     keys: u64 = 0, // int64 [rows of a block, n_comp]: at most key_elems
     score: u64 = 0, // fp32 [rows of a block, n_comp]: the candidate pool's layers' index scores
     tmax: u64 = 0, // int64 [rows of a block, cdiv(n_comp, 64)]
+    index_ref: u64 = 0, // check mode only: full-row reference selected indices
     cidx: u64 = 0, // int64 [cap, index_topk]: the selected latents
     max_comp: usize = 0,
     // the candidate pool past candidate_blocks blocks (model.py _candidates, apply_candidates): the chunk's block mask
@@ -500,6 +523,9 @@ pub const Chunk = struct {
     logits: u64, // fp32 [cap, experts]
     pick: u64, // int32 [cap, slots]
     wts: u64, // fp32 [cap, slots]
+    router_pack: u64 = 0, // [2, wire_rows, slots * 8] packed (pick, wts) exchange for TF_DS_PREFILL_ROUTER_SPLIT
+    router_ref_pick: u64 = 0, // check mode reference pick [cap, slots]
+    router_ref_wts: u64 = 0, // check mode reference wts [cap, slots]
     // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
     // weights (int32 / fp32 [cap, slots - 1]), its gate and up (fp32 [cap, I]) and their activation (bf16 [cap, I])
     pick_r: u64 = 0,
@@ -544,6 +570,31 @@ pub const Chunk = struct {
     // decode-sized chunk), else fp32 logits [n, E] (route_kc 0: hipBLAS / cuBLAS, or rowmm2's fallback)
     route_in: u64 = 0,
     route_kc: usize = 0,
+    // Per-chunk cached device upload keys so layer-invariant index tables upload once per chunk half instead of every layer.
+    cache_vis: IdxCacheKey = .{},
+    cache_wlo: WloCacheKey = .{},
+    cache_rslot: IdxCacheKey = .{},
+    cache_ring_gather: RingCacheKey = .{},
+    cache_ring_scatter: RingCacheKey = .{},
+    cache_raw: IdxCacheKey = .{},
+    cache_groups: IdxCacheKey = .{},
+
+    const IdxCacheKey = struct {
+        valid: bool = false,
+        start: usize = 0,
+        n: usize = 0,
+        extra: usize = 0,
+    };
+    const WloCacheKey = struct {
+        valid: bool = false,
+        val: i64 = 0,
+    };
+    const RingCacheKey = struct {
+        valid: bool = false,
+        base: usize = 0,
+        len: usize = 0,
+        ring_rows: usize = 0,
+    };
 
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
@@ -584,6 +635,7 @@ pub const Chunk = struct {
         // On HIP TP2, Engine.sendOf writes directly into the gather's own rank block, so pa/pm/head_l are unused.
         const in_place_hip = gpu.backend == .hip and two2d(e) == null;
         var ch: Chunk = undefined;
+        ch.index_ref = 0;
         ch.spans = &.{};
         ch.img_rows = 0;
         ch.cap = cap;
@@ -593,6 +645,13 @@ pub const Chunk = struct {
         ch.rows = try RowMap.init(gpa, cap);
         errdefer ch.rows.deinit(gpa);
         ch.owns_rows = true;
+        ch.cache_vis = .{};
+        ch.cache_wlo = .{};
+        ch.cache_rslot = .{};
+        ch.cache_ring_gather = .{};
+        ch.cache_ring_scatter = .{};
+        ch.cache_raw = .{};
+        ch.cache_groups = .{};
         // Cross-layer persistent state (distinct between split halves)
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
@@ -605,10 +664,11 @@ pub const Chunk = struct {
         ch.post = try a.take(cap * hc * 4);
         ch.comb = try a.take(cap * hc * hc * 4);
         ch.pa = if (in_place_hip) 0 else try a.take(cap * d * 4);
-        ch.ga = try a.take(e.world * cap * d * 4);
+        ch.ga = try a.takeComm(e.world * cap * d * 4);
         ch.pm = if (in_place_hip) 0 else try a.take(cap * d * 4);
-        ch.gm = try a.take(e.world * cap * d * 4);
-        ch.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * cap * d * 2) else 0;
+        // The previous consumer is ordered before reuse on e.s; each split half still owns its gather.
+        ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null) ch.ga else try a.takeComm(e.world * cap * d * 4);
+        ch.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.takeComm(e.world * cap * d * 2) else 0;
         // a based segment's compact post scratch: the bf16 collective staging (idle by the mixes) when it is large enough
         ch.hc_g = if (ch.g_bf16 != 0 and ch.cap >= 2 * ring_extra) ch.g_bf16 else 0;
         // Step-local compute scratch (never live across split halves on the single stream)
@@ -620,7 +680,7 @@ pub const Chunk = struct {
         ch.q = if (scratch) |o| o.q else try a.take(cap * hl * hd * 2);
         // wsrc holds one compact window a stream (window - 1 + its rows); a batched chunk at most four streams
         ch.wsrc = if (scratch) |o| o.wsrc else try a.take((4 * (c.window - 1) + cap) * hd * 2);
-        ch.wlo = if (scratch) |o| o.wlo else try a.take(8);
+        ch.wlo = try a.take(8);
         ch.wbase = if (scratch) |o| o.wbase else try a.take(cap * 8);
         ch.wsbase = if (scratch) |o| o.wsbase else try a.take(cap * 8);
         ch.cb1 = if (scratch) |o| o.cb1 else try a.take(cap * 8);
@@ -628,8 +688,9 @@ pub const Chunk = struct {
         ch.o = if (scratch) |o| o.o else try a.take(cap * hl * hd * 2);
         ch.u = if (scratch) |o| o.u else try a.take(cap * groups * o_lora * 2);
         ch.neg = if (scratch) |o| o.neg else try a.take(cap * 8);
-        ch.ring_idx = if (scratch) |o| o.ring_idx else try a.take((c.window + ring_extra) * 8);
-        ch.rslot = if (scratch) |o| o.rslot else try a.take(ring_extra * 8);
+        ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+        ch.ring_scatter_idx = try a.take((c.window + ring_extra) * 8);
+        ch.rslot = try a.take(ring_extra * 8);
         ch.rslotv = if (scratch) |o| o.rslotv else try a.take(cap * 8);
         ch.pm_ = if (scratch) |o| o.pm_ else try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.pl_ = if (scratch) |o| o.pl_ else try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
@@ -670,6 +731,9 @@ pub const Chunk = struct {
         }
         ch.pick_vl = if (scratch) |o| o.pick_vl else try a.take(cap * sl * 4);
         ch.wts_vl = if (scratch) |o| o.wts_vl else try a.take(cap * sl * 4);
+        ch.router_pack = if (scratch) |o| o.router_pack else if (e.router_split != .off) try a.take(2 * (cap / 2 + 1) * sl * 8) else 0;
+        ch.router_ref_pick = if (scratch) |o| o.router_ref_pick else if (e.router_split == .check) try a.take(cap * sl * 4) else 0;
+        ch.router_ref_wts = if (scratch) |o| o.router_ref_wts else if (e.router_split == .check) try a.take(cap * sl * 4) else 0;
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
@@ -678,19 +742,20 @@ pub const Chunk = struct {
         if (min_ratio != 0) {
             const ih = c.index_heads * c.index_head_dim;
             ch.max_comp = tokens / min_ratio;
+            if (scratch) |other| if (other.max_comp != ch.max_comp) return error.SharedChunkContext;
             ch.kvc = if (scratch) |o| o.kvc else try a.take(cap * c.head_dim * 4);
             ch.scc = if (scratch) |o| o.scc else try a.take(cap * c.head_dim * 4);
             ch.lat = if (scratch) |o| o.lat else try a.take(cap * c.head_dim * 2);
             ch.lat2 = if (scratch) |o| o.lat2 else try a.take(cap * c.head_dim * 2);
             ch.ik = if (scratch) |o| o.ik else try a.take(cap * c.index_head_dim * 2);
-            ch.groups = if (scratch) |o| o.groups else try a.take(cap * 8);
-            ch.gpos = if (scratch) |o| o.gpos else try a.take(cap * 8);
-            ch.raw_idx = if (scratch) |o| o.raw_idx else try a.take(raw_rows * 8);
+            ch.groups = try a.take(cap * 8);
+            ch.gpos = try a.take(cap * 8);
+            ch.raw_idx = try a.take(raw_rows * 8);
             ch.iq = if (scratch) |o| o.iq else try a.take(cap * ih * 2);
             ch.iq4 = if (scratch) |o| o.iq4 else try a.take(cap * ih * 2);
             ch.wl = if (scratch) |o| o.wl else try a.take(cap * c.index_heads * 4);
             ch.iw = if (scratch) |o| o.iw else try a.take(cap * c.index_heads * 2);
-            ch.vis = if (scratch) |o| o.vis else try a.take(cap * 8);
+            ch.vis = try a.take(cap * 8);
             ch.vis_blk = if (scratch) |o| o.vis_blk else try a.take(cap * 8);
             // the indexer's row blocks keep rows * n_comp under 2^24 (model.py rb), so their keys under key_elems
             const ke: usize = @min(cap * ch.max_comp, key_elems); // (typed: @min with a comptime bound narrows)
@@ -699,7 +764,8 @@ pub const Chunk = struct {
             ch.score = if (scratch) |o| o.score else try a.take(ke * 4);
             ch.tmax = if (scratch) |o| o.tmax else try a.take((ke / tri_index.tile + cap) * 8);
             // cidx can be reused across layers with idx_wq_b == null, so each split half keeps its own cidx and pool.
-            ch.cidx = try a.take(cap * c.index_topk * 8);
+            ch.cidx = if (e.index_rows != .off) try a.takeComm(cap * c.index_topk * 8) else try a.take(cap * c.index_topk * 8);
+            ch.index_ref = if (e.index_rows == .check) try a.take(cap * c.index_topk * 8) else 0;
             ch.ktop = if (scratch) |o| o.ktop else try a.take(cap * c.index_topk * 8);
             ch.cidxp = if (scratch) |o| o.cidxp else try a.take(cap * (c.index_topk + 16) * 8);
             // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
@@ -730,7 +796,7 @@ pub const Chunk = struct {
             const ek_n = if (engramHalves(e)) ew.n / 2 else ew.n; // engramHalves only stores this rank's column half in ek
             ch.eb = if (scratch) |o| o.eb else try a.take(cap * ew.k * 2);
             ch.ek = try a.take(cap * ek_n * 4);
-            ch.ekg = try a.take(e.world * cap * en * 4);
+            ch.ekg = try a.takeComm(e.world * cap * en * 4);
             // the HC compact prefers the Engram gather (idle during the mixes): never the collective staging buffer
             if (ch.ekg != 0) ch.hc_g = ch.ekg;
             ch.kv = if (scratch) |o| o.kv else try a.take(cap * en * 2);
@@ -768,7 +834,6 @@ pub const Chunk = struct {
         // prefill.Workspace: the largest prompt GEMM's rotated input and (only when unpack fallback is reachable) W_q and H
         var max_xk: usize = 0;
         var max_kn: usize = 0;
-        var need_unpack = false;
         for (e.w.layers) |lay| {
             var ls: [16]?weights.Linear = @splat(null);
             ls[0] = lay.wq_a;
@@ -790,18 +855,27 @@ pub const Chunk = struct {
                 const l = ol orelse continue;
                 if (l.dense != 0) continue; // (hipBLAS reads it as it is)
                 max_xk = @max(max_xk, l.k);
-                if (e.pf.gemm[l.k2][0] == null or e.pf.gemm[l.k2][1] == null) {
-                    need_unpack = true;
-                    max_kn = @max(max_kn, @as(usize, l.k) * l.n);
-                }
+                max_kn = @max(max_kn, exl3_prefill.unpackElements(e.pf, l));
             }
+            // Batched prompt matmul (wq_a+wkv+comp_wkv+comp_wgate, wq_b+idx_wq_b, wo_a[0..groups]) needs ws.xh.
+            if (lay.wq_a.dense == 0 and lay.wkv.dense == 0) max_xk = @max(max_xk, @as(usize, lay.wq_a.k) + lay.wkv.k);
+            if (lay.comp_wkv) |cw| if (lay.comp_wgate) |cg| if (cw.dense == 0 and cg.dense == 0) {
+                const comp_k = @as(usize, cw.k) + cg.k;
+                max_xk = @max(max_xk, comp_k);
+                if (lay.wq_a.dense == 0) max_xk = @max(max_xk, @as(usize, lay.wq_a.k) + comp_k);
+                if (lay.wq_a.dense == 0 and lay.wkv.dense == 0) max_xk = @max(max_xk, @as(usize, lay.wq_a.k) + lay.wkv.k + comp_k);
+            };
+            if (lay.idx_wq_b) |iqb| if (lay.wq_b.dense == 0 and iqb.dense == 0) {
+                max_xk = @max(max_xk, @as(usize, lay.wq_b.k) + iqb.k);
+            };
+            var wo_k: usize = 0;
+            for (lay.wo_a[0..lay.groups]) |wo| if (wo.dense == 0) {
+                wo_k += wo.k;
+            };
+            max_xk = @max(max_xk, wo_k);
         }
-        ch.ws = .{
-            .xh = try a.take(cap * max_xk * 2),
-            .w = if (need_unpack) try a.take(max_kn * 2) else 0,
-            .h = if (need_unpack) try a.take(128 * 128 * 2) else 0,
-        };
-        ch.blas_ws = try a.take(blas.Blas.workspace_bytes); // (Model opens BLAS on the first)
+        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = if (max_kn > 0) try a.take(max_kn * 2) else 0, .h = if (max_kn > 0) try a.take(128 * 128 * 2) else 0 };
+        ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -815,7 +889,7 @@ pub const Chunk = struct {
             ch.head_x = try a.take(d * 2);
             ch.head_l = if (in_place_hip) 0 else try a.take(l.n * 4);
             const hn = if (two2d(e)) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
-            ch.head_g = try a.take(e.world * hn * 4);
+            ch.head_g = try a.takeComm(e.world * hn * 4);
             ch.head_b = try a.take(e.world * hn * 4);
         }
         if (e.w.dspark) |ds| {
@@ -1269,6 +1343,11 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
     try mmRows(e, ch, ch.n, l, x, ldx, out, out_type, os);
 }
 
+/// Batched prompt mm for 2..4 dense EXL3 projections sharing the same row count (> 128).
+fn mmBatch(e: *const Engine, ch: *const Chunk, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, out_types: []const tri_markov.OutType, oss: []const usize) !void {
+    try exl3_prefill.matmulBatch(e.pf, e.t, ch.ws, ls, xs, .bf16, ldxs, outs, out_types, oss, ch.n);
+}
+
 /// TF_DS_REPLAY_FLOOR=1 (model.zig sets it on every rank): a small chunk whose window reaches below the floor reads it
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
@@ -1298,6 +1377,96 @@ pub var idx_split_min_comp: usize = indexer_split.default_min_comp;
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    try attentionPrepare(e, ch, cs, sh, li, ring, floor, kv_done);
+    const lay = e.w.layers[li];
+    if (two2d(e)) |t| return t.woB(e, ch, lay);
+    try attentionOutputRange(e, ch, li, 0, ch.n);
+    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), e.c.hidden, ch.attnOut(e), e.c.hidden, e.c.hidden, ch.n, false);
+}
+
+pub fn attentionOutputRange(e: *const Engine, ch: *Chunk, li: usize, first: usize, rows: usize) !void {
+    const lay = e.w.layers[li];
+    const uw = lay.groups * lay.wo_a[0].n;
+    try mmRows(e, ch, rows, lay.wo_b, ch.u + first * uw * 2, uw, ch.attnOut(e) + first * e.c.hidden * 4, .fp32, e.c.hidden);
+}
+
+fn ensureVisUploaded(e: *const Engine, ch: *Chunk, start: usize, n: usize, ratio: usize) !void {
+    const key: Chunk.IdxCacheKey = .{ .valid = true, .start = start, .n = n, .extra = ratio };
+    if (std.meta.eql(ch.cache_vis, key)) return;
+    var vis_host: [4096]i64 = undefined;
+    if (n > vis_host.len) return error.ChunkTooLong;
+    for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / ratio);
+    try upload(e, ch.vis, &vis_host, n * 8);
+    ch.cache_vis = key;
+}
+
+fn ensureWloUploaded(e: *const Engine, ch: *Chunk, val: i64) !void {
+    const key: Chunk.WloCacheKey = .{ .valid = true, .val = val };
+    if (std.meta.eql(ch.cache_wlo, key)) return;
+    var lo64: i64 = val;
+    try upload(e, ch.wlo, &lo64, 8);
+    ch.cache_wlo = key;
+}
+
+fn ensureRslotUploaded(e: *const Engine, ch: *Chunk, start: usize, n: usize, ring_rows: usize) !void {
+    const key: Chunk.IdxCacheKey = .{ .valid = true, .start = start, .n = n, .extra = ring_rows };
+    if (std.meta.eql(ch.cache_rslot, key)) return;
+    var slots: [ring_extra]i64 = undefined;
+    for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
+    try upload(e, ch.rslot, &slots, n * 8);
+    ch.cache_rslot = key;
+}
+
+fn ensureRingGatherUploaded(e: *const Engine, ch: *Chunk, lo: usize, len: usize, ring_rows: usize) !void {
+    const key: Chunk.RingCacheKey = .{ .valid = true, .base = lo, .len = len, .ring_rows = ring_rows };
+    if (std.meta.eql(ch.cache_ring_gather, key)) return;
+    var ridx: [256]i64 = undefined;
+    if (len > ridx.len) return error.WindowTooLong;
+    for (0..len) |j| ridx[j] = @intCast((lo + j) % ring_rows);
+    try upload(e, ch.ring_idx, &ridx, len * 8);
+    ch.cache_ring_gather = key;
+}
+
+fn ensureRingScatterUploaded(e: *const Engine, ch: *Chunk, base: usize, len: usize, ring_rows: usize) !void {
+    const key: Chunk.RingCacheKey = .{ .valid = true, .base = base, .len = len, .ring_rows = ring_rows };
+    if (std.meta.eql(ch.cache_ring_scatter, key)) return;
+    var idx: [256]i64 = undefined;
+    for (0..len) |j| idx[j] = @intCast((base + j) % ring_rows);
+    try upload(e, ch.ring_scatter_idx, &idx, len * 8);
+    ch.cache_ring_scatter = key;
+}
+
+fn ensureRawIdxUploaded(e: *const Engine, ch: *Chunk, base: usize, keep: usize) !void {
+    const key: Chunk.IdxCacheKey = .{ .valid = true, .start = base, .n = keep, .extra = raw_rows };
+    if (std.meta.eql(ch.cache_raw, key)) return;
+    var idx: [raw_rows]i64 = undefined;
+    for (0..keep) |j| idx[j] = @intCast((base + j) % raw_rows);
+    try upload(e, ch.raw_idx, &idx, keep * 8);
+    ch.cache_raw = key;
+}
+
+fn ensureGroupsUploaded(e: *const Engine, ch: *Chunk, start: usize, full: usize, ratio: usize) !void {
+    const key: Chunk.IdxCacheKey = .{ .valid = true, .start = start, .n = full, .extra = ratio };
+    if (std.meta.eql(ch.cache_groups, key)) return;
+    var g_host: [4096]i64 = undefined;
+    var p_host: [4096]i64 = undefined;
+    if (full > g_host.len) return error.ChunkTooLong;
+    for (0..full) |j| {
+        g_host[j] = @intCast(start / ratio + j);
+        p_host[j] = @intCast((start / ratio + j) * ratio);
+    }
+    try upload(e, ch.groups, &g_host, full * 8);
+    try upload(e, ch.gpos, &p_host, full * 8);
+    ch.cache_groups = key;
+}
+
+pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    return attentionPreparePending(e, ch, cs, sh, li, ring, floor, kv_done, null);
+}
+
+/// ZIP's preceding gather may overlap the query projections and local index scoring. It is drained only before
+/// exchanging indices; the next attention ticket must not have been reserved yet.
+pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1319,17 +1488,58 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const below = floor > start -| (c.window - 1);
     const ring_mode = !based and !force_compact and n <= ring_extra and !(replay_floor and below);
     const one_split = !based and !ring_mode and n <= tri.decode_rows;
-    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
-    if (n > 128) {
-        try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
+    const split_plan = try indexRowPlan(e, ch, li);
+    var idx_pend: ?coll.Coll.Pending = null;
+    var split_kk: usize = 0;
+    var comp: tri_attn.Comp = .none;
+    var n_idx: usize = 0;
+    var padded = false;
+    const batch_comp = !rows_based and lay.comp_wkv != null and lay.comp_wgate != null and !kv_done and lay.ratio == 2 and start % 2 == 0 and n > 128;
+    var iq_done = false;
+    if (split_plan) |plan| {
+        // Split-index v2: run half-row indexer + async prompt_index BEFORE wkv+wq_b+rope so wire hides behind GPU.
+        if (batch_comp) {
+            try mmBatch(e, ch, &.{ lay.wq_a, lay.comp_wkv.?, lay.comp_wgate.? }, &.{ ch.x, ch.x, ch.x }, &.{ c.hidden, c.hidden, c.hidden }, &.{ ch.qa, ch.kvc, ch.scc }, &.{ .bf16, .fp32, .fp32 }, &.{ lay.wq_a.n, hd, hd });
+        } else {
+            try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
+        }
+        try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
+        const r: usize = lay.ratio;
+        if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li, batch_comp);
+        const src = sh.kv_layer orelse return error.NoKvSource;
+        const n_comp_end = (start + n) / r;
+        try ensureVisUploaded(e, ch, start, n, r);
+        const wqb = lay.idx_wq_b.?;
+        const res = try indexerSplitBegin(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, plan, previous);
+        idx_pend = res.pending;
+        split_kk = res.kk;
+        comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
+        n_idx = split_kk;
+        // Now run wkv + wq_b + ropeHeads(q) while prompt_index transfers asynchronously on the RDMA bulk QP.
         try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
+        try probeAttn(e, ch, li, 1);
+        try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+        try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     } else {
-        try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
+        // attn_in: wq_a and wkv (plus comp_wkv+comp_wgate on ratio-2 kv sources) batched past 128 rows
+        if (batch_comp) {
+            try mmBatch(e, ch, &.{ lay.wq_a, lay.wkv, lay.comp_wkv.?, lay.comp_wgate.? }, &.{ ch.x, ch.x, ch.x, ch.x }, &.{ c.hidden, c.hidden, c.hidden, c.hidden }, &.{ ch.qa, ch.y, ch.kvc, ch.scc }, &.{ .bf16, .bf16, .fp32, .fp32 }, &.{ lay.wq_a.n, hd, hd, hd });
+        } else if (n > 128) {
+            try mmBatch(e, ch, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ .bf16, .bf16 }, &.{ lay.wq_a.n, hd });
+        } else {
+            try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
+        }
+        try probeAttn(e, ch, li, 1);
+        try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
+        if (!rows_based and n > 128 and lay.ratio != 0 and lay.idx_wq_b != null and (start + n) / lay.ratio > 0 and (start + n) / lay.ratio <= ch.max_comp) {
+            const wqb = lay.idx_wq_b.?;
+            try mmBatch(e, ch, &.{ lay.wq_b, wqb }, &.{ ch.qr, ch.qr }, &.{ lay.wq_a.n, lay.wq_a.n }, &.{ ch.q, ch.iq }, &.{ .bf16, .bf16 }, &.{ hl * hd, c.index_heads * c.index_head_dim });
+            iq_done = true;
+        } else {
+            try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
+        }
+        try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     }
-    try probeAttn(e, ch, li, 1);
-    try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
-    try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
-    try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     try probeAttn(e, ch, li, 0);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows. A batched chunk the
     // ring cannot carry packs one compact window a segment in wsrc, each row reading its own region (wsbase).
@@ -1342,9 +1552,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslotv, c.eps, true, rd, ch.wsrc, n, hd);
     } else if (ring_mode) {
         // kv_norm_rope into ring rows pos % R (and its rows out), the attention's window keys the ring, WLO zero
-        var slots: [ring_extra]i64 = undefined;
-        for (0..n) |j| slots[j] = @intCast((start + j) % ring_rows);
-        try upload(e, ch.rslot, &slots, n * 8);
+        try ensureRslotUploaded(e, ch, start, n, ring_rows);
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslot, c.eps, true, rd, ch.wsrc, n, hd);
     } else {
         if (seg_wsrc) {
@@ -1356,10 +1564,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         }
         if (start > lo) {
             // wsrc[:start - lo] = ring[arange(lo, start) % R]
-            var ridx: [256]i64 = undefined;
-            if (start - lo > ridx.len) return error.WindowTooLong;
-            for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
-            try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
+            try ensureRingGatherUploaded(e, ch, lo, start - lo, ring_rows);
             try fill(e, ch.invalid, 0, 4);
         }
         if (seg_wsrc) {
@@ -1380,31 +1585,39 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, ch.wsrc + (start - lo) * hd * 2, n, hd);
         }
     }
-    var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
-    try upload(e, ch.wlo, &lo64, 8);
-    var comp: tri_attn.Comp = .none;
-    var n_idx: usize = 0;
-    var padded = false;
-    if (lay.ratio != 0) {
+    try ensureWloUploaded(e, ch, if (ring_mode) 0 else @intCast(lo));
+    if (idx_pend) |ip| {
+        try index_rows.endAsync(e.comm, ip, e.s);
+        if (e.index_rows == .check) try checkIndexRows(e, ch, li, n * split_kk, split_kk);
+        if (split_kk % 16 != 0 and (n > tri.decode_rows or one_split)) {
+            const kp = (split_kk + 15) / 16 * 16;
+            try fill(e, ch.cidxp, 0xff, n * kp * 8);
+            try e.ops.copyRows(e.s, ch.cidx, split_kk * 8, ch.cidxp, kp * 8, split_kk * 8, n);
+            padded = true;
+        }
+    } else if (lay.ratio != 0) {
         const r: usize = lay.ratio;
-        if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
+        if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li, batch_comp);
         const src = sh.kv_layer orelse return error.NoKvSource;
         var n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers); a batched
         // chunk's rows have their own positions, and its scan covers its longest row's extent
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
         if (rows_based) {
+            var vis_host: [4096]i64 = undefined;
+            if (n > vis_host.len) return error.ChunkTooLong;
             n_comp_end = 0;
             for (0..n) |i| {
                 const v: usize = @intCast(@divFloor(ch.rows.pos[i] + 1, @as(i64, @intCast(r))));
                 vis_host[i] = @intCast(v);
                 n_comp_end = @max(n_comp_end, v);
             }
-        } else for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+            ch.cache_vis = .{};
+            try upload(e, ch.vis, &vis_host, n * 8);
+        } else {
+            try ensureVisUploaded(e, ch, start, n, r);
+        }
         // a batched chunk reads the pool itself: the indexer offsets each segment's key plane by its compressed base
-        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, rows_based);
+        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, rows_based, previous, iq_done);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
@@ -1452,8 +1665,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
                 const slot: usize = @intCast(s.slot);
                 const ring_s = ring + slot * e.ringBytes();
                 for (0..keep) |j| idx[j] = @intCast((start + s.n - keep + j) % ring_rows);
-                try upload(e, ch.ring_idx, &idx, keep * 8);
-                try e.ops.scatterRows(e.s, ch.wsrc + (off + start - lo + s.n - keep) * hd * 2, hd * 2, ch.ring_idx, ring_s, hd * 2, hd * 2, keep);
+                ch.cache_ring_scatter = .{};
+                try upload(e, ch.ring_scatter_idx, &idx, keep * 8);
+                try e.ops.scatterRows(e.s, ch.wsrc + (off + start - lo + s.n - keep) * hd * 2, hd * 2, ch.ring_scatter_idx, ring_s, hd * 2, hd * 2, keep);
             }
             off += (start - lo) + s.n;
             r0 += s.n;
@@ -1461,10 +1675,8 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         const keep: usize = if (based or ring_mode) 0 else @min(n, ring_rows);
         if (keep > 0) {
-            var idx: [256]i64 = undefined;
-            for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
-            try upload(e, ch.ring_idx, &idx, keep * 8);
-            try e.ops.scatterRows(e.s, ch.wsrc + (start - lo + n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
+            try ensureRingScatterUploaded(e, ch, start + n - keep, keep, ring_rows);
+            try e.ops.scatterRows(e.s, ch.wsrc + (start - lo + n - keep) * hd * 2, hd * 2, ch.ring_scatter_idx, ring, hd * 2, hd * 2, keep);
         }
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
@@ -1473,10 +1685,17 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
     if (n > 128) {
+        var xs: [4]u64 = undefined;
+        var outs: [4]u64 = undefined;
         for (lay.wo_a[0..groups], 0..) |wo, g| {
-            try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
+            xs[g] = ch.o + g * gk * 2;
+            outs[g] = ch.u + col * 2;
             col += wo.n;
         }
+        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
+        const oss = [_]usize{ uw, uw, uw, uw };
+        const ots = [_]tri_markov.OutType{ .bf16, .bf16, .bf16, .bf16 };
+        try mmBatch(e, ch, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], ots[0..groups], oss[0..groups]);
     } else {
         // one group: the column blocks of o read in place, written into u's column blocks
         var xs: [4]u64 = undefined;
@@ -1491,18 +1710,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
-    if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
-    try probeAttn(e, ch, li, 3);
-    try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
-    // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
-    if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
+    if (two2d(e) == null) try probeAttn(e, ch, li, 3); // the 2D path probes nothing here (its woB runs in attention)
 }
 
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
 /// _compress's new latents (ratio 1: RMSNorm of the bf16 projection; ratio 2: of the pairs' softmax-weighted kv), its
 /// positional store's last RAW rows, then the index keys (RMSNorm of idx_wk's projection, RoPE) and the RoPE'd latents
 /// into the caches as FP4 (fp4_store).
-fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize) !void {
+fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, comp_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1518,8 +1733,14 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         try mm(e, ch, cwkv, ch.x, c.hidden, ch.lat2, .bf16, hd);
     } else {
         if (r != 2) return notPorted(@src());
-        try mm(e, ch, cwkv, ch.x, c.hidden, ch.kvc, .fp32, hd);
-        try mm(e, ch, lay.comp_wgate.?, ch.x, c.hidden, ch.scc, .fp32, hd);
+        if (!comp_done) {
+            if (n > 128) {
+                try mmBatch(e, ch, &.{ cwkv, lay.comp_wgate.? }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.kvc, ch.scc }, &.{ .fp32, .fp32 }, &.{ hd, hd });
+            } else {
+                try mm(e, ch, cwkv, ch.x, c.hidden, ch.kvc, .fp32, hd);
+                try mm(e, ch, lay.comp_wgate.?, ch.x, c.hidden, ch.scc, .fp32, hd);
+            }
+        }
     }
     sh.kv_layer = li;
     const rot = e.compressed;
@@ -1541,9 +1762,14 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         } else {
             // rk[pw] = kv[-keep:], rs[pw] = score[-keep:]: pw = the segment's positions start + seg_n - keep .. % RAW
             const keep: usize = @min(seg_n, raw_rows);
-            var idx: [raw_rows]i64 = undefined;
-            for (0..keep) |j| idx[j] = @intCast(seg_slot * raw_rows + (seg_start + seg_n - keep + j) % raw_rows);
-            try upload(e, ch.raw_idx, &idx, keep * 8);
+            if (based) {
+                var idx: [raw_rows]i64 = undefined;
+                for (0..keep) |j| idx[j] = @intCast(seg_slot * raw_rows + (seg_start + seg_n - keep + j) % raw_rows);
+                ch.cache_raw = .{};
+                try upload(e, ch.raw_idx, &idx, keep * 8);
+            } else {
+                try ensureRawIdxUploaded(e, ch, seg_start + seg_n - keep, keep);
+            }
             try e.ops.scatterRows(e.s, ch.kvc + (s0 + seg_n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_kv[li], hd * 4, hd * 4, keep);
             try e.ops.scatterRows(e.s, ch.scc + (s0 + seg_n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
             if (full > 0) {
@@ -1554,15 +1780,20 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         if (full > 0) {
             // groups first // r .. and their positions group * r (the rotations _rot reads); a batched row's group is
             // its stream's pool row (extent base + relative group), its rotation its own position
-            var g_host: [4096]i64 = undefined;
-            var p_host: [4096]i64 = undefined;
-            if (full > g_host.len) return error.ChunkTooLong;
-            for (0..full) |j| {
-                g_host[j] = @intCast(seg_base / r + seg_start / r + j);
-                p_host[j] = @intCast((seg_start / r + j) * r);
+            if (based) {
+                var g_host: [4096]i64 = undefined;
+                var p_host: [4096]i64 = undefined;
+                if (full > g_host.len) return error.ChunkTooLong;
+                for (0..full) |j| {
+                    g_host[j] = @intCast(seg_base / r + seg_start / r + j);
+                    p_host[j] = @intCast((seg_start / r + j) * r);
+                }
+                ch.cache_groups = .{};
+                try upload(e, ch.groups, &g_host, full * 8);
+                try upload(e, ch.gpos, &p_host, full * 8);
+            } else {
+                try ensureGroupsUploaded(e, ch, seg_start, full, r);
             }
-            try upload(e, ch.groups, &g_host, full * 8);
-            try upload(e, ch.gpos, &p_host, full * 8);
             if (lay.idx_wk) |iwk| {
                 const id = c.index_head_dim;
                 try mmRows(e, ch, full, iwk, ch.lat + s0 * hd * 2, hd, ch.lat2 + s0 * hd * 2, .bf16, id);
@@ -1591,7 +1822,7 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
-fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope, pool: bool) !void {
+fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope, pool: bool, previous: ?*?coll.Coll.Pending, iq_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1625,7 +1856,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             r0 += seg.n;
         }
     } else {
-        try mm(e, ch, wqb, ch.qr, lay.wq_a.n, ch.iq, .bf16, ih * id);
+        if (!iq_done) try mm(e, ch, wqb, ch.qr, lay.wq_a.n, ch.iq, .bf16, ih * id);
         try tri_norm.ropeHeads(e.t, ch.iq, rope.cos, rope.sin, ch.pos, c.rope_dim, false, n, ih, id);
         try tri_attn.fp4QdP2(e.t, ch.iq, ch.iq4, n * ih * id);
         if (n <= tri.decode_rows) {
@@ -1637,8 +1868,9 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, exact.indexScale(id, ih));
     }
     const kk = @min(c.index_topk, n_comp_end);
-    // rows in blocks so the [rows, n_comp] keys stay bounded at long contexts
-    const rb_cap = @max(16, @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1))));
+    // Align row blocks to RT=8 waves so aux_index_rows_h32_d128 never wastes dead waves at long contexts.
+    const raw_rb = @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1)));
+    const rb_cap = @max(16, raw_rb & ~@as(usize, 7));
     if (rb_cap * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     // a batched chunk reads the pool's caches (not a view): each sequence segment's keys start at its stream's
@@ -1664,7 +1896,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     // compressed keys or more, at least two row blocks, and [2, big, kk] int64 fitting ch.keys. Off: the loop below
     // runs every block on every rank, as before.
     const ke: usize = @min(ch.cap * ch.max_comp, key_elems); // ch.keys' elements (Chunk.init)
-    const plan = indexer_split.splitOf(.{
+    const split_plan = indexer_split.splitOf(.{
         .enabled = idx_split and !based and two2d(e) == null and e.comm.world == 2,
         .world = e.comm.world,
         .keyed = keyed,
@@ -1675,13 +1907,13 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         .capacity = ke,
         .threshold = idx_split_min_comp,
     });
-    if (plan.split) {
-        // TODO(indexer-split): the wiring this spike leaves out, with the loop below running only plan.rows[rank]:
-        //   const big = @max(plan.rows[0].len(), plan.rows[1].len());
+    if (split_plan.split) {
+        // TODO(indexer-split): the wiring this spike leaves out, with the loop below running only split_plan.rows[rank]:
+        //   const big = @max(split_plan.rows[0].len(), split_plan.rows[1].len());
         //   const row = kk * 8;
         //   const send = if (e.comm.rank == 0) ch.cidx else ch.cidx + (n - big) * row;
         //   try e.comm.allGather(.at(.prompt_idx, li), send, ch.keys, big * kk, .i64, e.s);
-        //   rank 0: copyRows(keys + (plan.rows[0].len() + 2 * big - n) * row, cidx + h0 * row, n - h0 rows)
+        //   rank 0: copyRows(keys + (split_plan.rows[0].len() + 2 * big - n) * row, cidx + h0 * row, n - h0 rows)
         //   rank 1: copyRows(keys, cidx, h0 rows)
         // (coll.Phase.prompt_idx and the switch's plan-text field are already in place.) ch.keys is free by then (the
         // blocks' launches before the gather are done with it, same stream) and holds ke int64, the fit checked above.
@@ -1689,45 +1921,176 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         // an incomplete selection, which is worse than not reading.
         return error.IndexerSplitNotWired;
     }
-    var seg_row: usize = 0;
-    while (seg_row < n) {
-        const seg = if (based) ch.rows.segAt(seg_row) else RowMap.Seg{ .row = 0, .n = n, .seq = 0, .slot = 0, .base = 0, .pos = @intCast(ch.start) };
-        const seg_n = seg.n;
-        const seg_end = (@as(usize, @intCast(seg.pos)) + seg_n) / lay.ratio;
-        if (based and seg_end != n_comp_end) return notPorted(@src()); // equal-length segments keep one cidx stride
-        const at: usize = if (pool) @intCast(@divTrunc(seg.base, @as(i64, @intCast(lay.ratio)))) else 0;
-        const k = indexKeyAt(k0, at, c.index_head_dim);
-        const rb = @min(rb_cap, seg_n);
-        var r0 = seg.row;
-        while (r0 < seg.row + seg_n) : (r0 += rb) {
-            // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
-            // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
-            const m = @min(seg.row + seg_n, r0 + rb) - r0;
-            const q = ch.iq4 + r0 * ih * id * 2;
-            const wb = ch.iw + r0 * ih * 2;
-            const vr = try visBlock(e, ch, r0, m);
-            const out = ch.cidx + r0 * kk * 8;
-            if (keyed) {
-                try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
-                try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
-            } else {
-                try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
-                const mrows = ch.pool + r0 * ch.pool_ms;
-                if (pooled and li == c.candidate_source) {
-                    try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
-                    try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
-                    try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
-                } else if (pooled and c.candidate_source < li) {
-                    if (!sh.pool) return error.NoCandidatePool;
-                    try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
+    if (try indexRowPlan(e, ch, li)) |plan| {
+        if (e.index_rows == .check) try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb_cap, keyed, 0, n, ch.index_ref);
+        try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb_cap, keyed, plan.first, plan.end, ch.cidx);
+        // Equal-sized wire slices; only rank 1 may have a final padding row, beyond the logical output.
+        if (plan.end < plan.first + plan.wire_rows) try fill(e, ch.cidx + plan.end * kk * 8, 0xff, (plan.first + plan.wire_rows - plan.end) * kk * 8);
+        try index_rows.exchange(e.comm, previous, coll.Site.at(.prompt_index, li), ch.cidx + plan.first * kk * 8, ch.cidx, plan.wire_rows * kk, e.s);
+        if (e.index_rows == .check) try checkIndexRows(e, ch, li, n * kk, kk);
+    } else {
+        var seg_row: usize = 0;
+        while (seg_row < n) {
+            const seg = if (based) ch.rows.segAt(seg_row) else RowMap.Seg{ .row = 0, .n = n, .seq = 0, .slot = 0, .base = 0, .pos = @intCast(ch.start) };
+            const seg_n = seg.n;
+            const seg_end = (@as(usize, @intCast(seg.pos)) + seg_n) / lay.ratio;
+            if (based and seg_end != n_comp_end) return notPorted(@src()); // equal-length segments keep one cidx stride
+            const at: usize = if (pool) @intCast(@divTrunc(seg.base, @as(i64, @intCast(lay.ratio)))) else 0;
+            const k = indexKeyAt(k0, at, c.index_head_dim);
+            const rb = @min(rb_cap, seg_n);
+            var r0 = seg.row;
+            while (r0 < seg.row + seg_n) : (r0 += rb) {
+                // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
+                // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
+                const m = @min(seg.row + seg_n, r0 + rb) - r0;
+                const q = ch.iq4 + r0 * ih * id * 2;
+                const wb = ch.iw + r0 * ih * 2;
+                const vr = try visBlock(e, ch, r0, m);
+                const out = ch.cidx + r0 * kk * 8;
+                if (keyed) {
+                    try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
+                    try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
+                } else {
+                    try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
+                    const mrows = ch.pool + r0 * ch.pool_ms;
+                    if (pooled and li == c.candidate_source) {
+                        try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
+                        try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
+                        try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
+                    } else if (pooled and c.candidate_source < li) {
+                        if (!sh.pool) return error.NoCandidatePool;
+                        try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
+                    }
+                    try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
                 }
-                try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
             }
+            seg_row += seg_n;
         }
-        seg_row += seg_n;
     }
     if (pooled and li == c.candidate_source) sh.pool = true;
     sh.kk = kk;
+}
+
+/// Prepare index queries and head weights for rows [first, end) using strictly row-invariant prompt kernels.
+fn indexerPrepRows(e: *const Engine, ch: *Chunk, lay: weights.Layer, wqb: weights.Linear, rope: Rope, first: usize, end: usize) !void {
+    const c = e.c;
+    const ih = c.index_heads;
+    const id = c.index_head_dim;
+    const m = end - first;
+    const iq_off = ch.iq + first * ih * id * 2;
+    const iq4_off = ch.iq4 + first * ih * id * 2;
+    const wl_off = ch.wl + first * ih * 4;
+    const iw_off = ch.iw + first * ih * 2;
+    if (m > 128) {
+        try mmRows(e, ch, m, wqb, ch.qr + first * lay.wq_a.n * 2, lay.wq_a.n, iq_off, .bf16, ih * id);
+    } else {
+        try mm(e, ch, wqb, ch.qr, lay.wq_a.n, ch.iq, .bf16, ih * id);
+    }
+    try tri_norm.ropeHeads(e.t, iq_off, rope.cos, rope.sin, ch.pos + first * 8, c.rope_dim, false, m, ih, id);
+    try tri_attn.fp4QdP2(e.t, iq_off, iq4_off, m * ih * id);
+    if (m <= tri.decode_rows) {
+        try tri_norm.rowmm2(e.t, ch.x + first * c.hidden * 2, c.hidden, lay.idx_proj_h, wl_off, m, c.hidden, ih);
+    } else if (!try tri_norm.gateLogits(e.t, ch.x + first * c.hidden * 2, lay.idx_proj_h, wl_off, m, c.hidden, ih)) {
+        try e.ops.toF32(e.s, ch.x + first * c.hidden * 2, ch.xf + first * c.hidden * 4, m * c.hidden);
+        try e.blas.xwT(ch.xf + first * c.hidden * 4, lay.idx_proj, wl_off, m, c.hidden, ih);
+    }
+    try e.exact.bf16Scale(e.s, wl_off, iw_off, m * ih, exact.indexScale(id, ih));
+}
+
+fn indexerSplitBegin(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope, plan: index_rows.Plan, previous: ?*?coll.Coll.Pending) !struct { pending: coll.Coll.Pending, kk: usize } {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    if (n_comp_end > ch.max_comp) return error.ChunkTooLong;
+    const kk = @min(c.index_topk, n_comp_end);
+    const raw_rb = @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1)));
+    const rb = @max(16, raw_rb & ~@as(usize, 7));
+    if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
+    const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
+    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
+    if (e.index_rows == .check) {
+        try indexerPrepRows(e, ch, lay, wqb, rope, 0, n);
+        try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb, keyed, 0, n, ch.index_ref);
+    }
+    try indexerPrepRows(e, ch, lay, wqb, rope, plan.first, plan.end);
+    try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb, keyed, plan.first, plan.end, ch.cidx);
+    if (plan.end < plan.first + plan.wire_rows) try fill(e, ch.cidx + plan.end * kk * 8, 0xff, (plan.first + plan.wire_rows - plan.end) * kk * 8);
+    const pending = try index_rows.beginAsync(e.comm, previous, coll.Site.at(.prompt_index, li), ch.cidx + plan.first * kk * 8, ch.cidx, plan.wire_rows * kk, e.s);
+    sh.kk = kk;
+    return .{ .pending = pending, .kk = kk };
+}
+
+/// Independent query rows before candidate source; decode, pooled, edited, BF16 wire and image chunks stay full.
+pub fn indexRowPlan(e: *const Engine, ch: *const Chunk, li: usize) !?index_rows.Plan {
+    if (e.index_rows == .off or gpu.backend != .hip or e.world != 2 or two2d(e) != null or ch.spans.len != 0 or batchChunk(ch) or idx_split) return null;
+    // A tail must keep the same per-row score arithmetic, even if its new batch is decode-sized.
+    // Triton's decode/prompt alternatives are outside this first experiment.
+    if (e.c.index_heads != tri_aux.index_heads or e.c.index_head_dim != tri_aux.index_dim) return null;
+    const aux = e.t.aux orelse return null;
+    if (aux.index == null) return null;
+    const lay = e.w.layers[li];
+    if (ch.n < index_rows.min_rows or lay.ratio == 0 or lay.idx_wq_b == null or li >= e.c.candidate_source or lay.wo_b_edit != null) return null;
+    const nkeys = (ch.start + ch.n) / lay.ratio;
+    const kk = @min(e.c.index_topk, nkeys);
+    if (nkeys < e.index_min_keys or kk == 0 or kk & (kk - 1) != 0) return null;
+    if (!e.comm.directBuffers()) return error.IndexRowsNeedsDmaBuf;
+    return try index_rows.Plan.init(ch.n, ch.cap, e.comm.rank);
+}
+
+fn checkIndexRows(e: *const Engine, ch: *const Chunk, li: usize, count: usize, kk: usize) !void {
+    const a = std.heap.page_allocator;
+    const expected = try a.alloc(i64, count);
+    defer a.free(expected);
+    const got = try a.alloc(i64, count);
+    defer a.free(got);
+    try e.s.synchronize();
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(expected), ch.index_ref);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got), ch.cidx);
+    for (expected, got, 0..) |want, value, i| if (want != value) {
+        std.log.err("prefill index rows mismatch: layer={d} row={d} column={d} expected={d} actual={d}", .{ li, i / kk, i % kk, want, value });
+        e.comm.abort(.device_fault);
+        return error.IndexRowsMismatch;
+    };
+    std.log.info("prefill_index_rows verified: rank={d} layer={d} start={d} rows={d} indices={d}", .{ e.comm.rank, li, ch.start, ch.n, count });
+}
+
+fn indexSelectRows(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, src: usize, n_comp_end: usize, kk: usize, rb: usize, keyed: bool, first: usize, end: usize, out_base: u64) !void {
+    const c = e.c;
+    const ih = c.index_heads;
+    const id = c.index_head_dim;
+    const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+    const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
+    const cb = c.candidate_block;
+    const nbk = (n_comp_end + cb - 1) / cb;
+    const pooled = !keyed and nbk > c.candidate_blocks;
+    if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
+    const pk = @min(c.candidate_blocks, nbk);
+    var r0: usize = first;
+    while (r0 < end) : (r0 += rb) {
+        // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
+        // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
+        const m = @min(end, r0 + rb) - r0;
+        const q = ch.iq4 + r0 * ih * id * 2;
+        const wb = ch.iw + r0 * ih * 2;
+        const vr = try visBlock(e, ch, r0, m);
+        const out = out_base + r0 * kk * 8;
+        if (keyed) {
+            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
+            try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
+        } else {
+            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
+            const mrows = ch.pool + r0 * ch.pool_ms;
+            if (pooled and li == c.candidate_source) {
+                try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
+                try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
+                try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
+            } else if (pooled and c.candidate_source < li) {
+                if (!sh.pool) return error.NoCandidatePool;
+                try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
+            }
+            try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
+        }
+    }
 }
 
 /// A segment's key plane: the pool's FP4 codes and E8M0 scales from row `at` on (the segment's compressed base).
@@ -1796,10 +2159,42 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     swapStreams(ch, src);
 }
 
+pub fn routerSplitPlan(e: *const Engine, ch: *const Chunk) !?router_split.Plan {
+    if (e.router_split == .off or gpu.backend != .hip or e.world != 2 or two2d(e) != null or ch.spans.len != 0) return null;
+    if (ch.n < router_split.min_rows or ch.router_pack == 0) return null;
+    const aux = e.t.aux orelse return null;
+    if (aux.gate == null or aux.route_parts == null) return null;
+    if (e.c.hidden != tri_aux.gate_d or e.c.experts % tri_aux.gate_bn != 0) return null;
+    return try router_split.Plan.init(ch.n, e.comm.rank);
+}
+
+fn checkRouterSplit(e: *const Engine, ch: *const Chunk, li: usize, count: usize, sl: usize) !void {
+    const a = std.heap.page_allocator;
+    const exp_p = try a.alloc(i32, count);
+    defer a.free(exp_p);
+    const got_p = try a.alloc(i32, count);
+    defer a.free(got_p);
+    const exp_w = try a.alloc(u32, count);
+    defer a.free(exp_w);
+    const got_w = try a.alloc(u32, count);
+    defer a.free(got_w);
+    try e.s.synchronize();
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(exp_p), ch.router_ref_pick);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got_p), ch.pick);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(exp_w), ch.router_ref_wts);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got_w), ch.wts);
+    for (exp_p, got_p, exp_w, got_w, 0..) |wp, gp, ww, gw, i| if (wp != gp or ww != gw) {
+        std.log.err("prefill router split mismatch: layer={d} row={d} slot={d} pick={d}/{d} wts=0x{x}/0x{x}", .{ li, i / sl, i % sl, wp, gp, ww, gw });
+        e.comm.abort(.device_fault);
+        return error.RouterSplitMismatch;
+    };
+    std.log.info("prefill_router_split verified: rank={d} layer={d} start={d} rows={d} slots={d}", .{ e.comm.rank, li, ch.start, ch.n, sl });
+}
+
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
-pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1807,6 +2202,35 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const sl = e.slots();
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
     const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
+    if (try routerSplitPlan(e, ch)) |plan| {
+        if (e.router_split == .check) {
+            if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) return error.MissingKernel;
+            try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.router_ref_pick, ch.router_ref_wts, n, c.experts, sl);
+        }
+        const m = plan.end - plan.first;
+        const x_off = ch.x + plan.first * d * 2;
+        const lg_off = ch.logits + plan.first * c.experts * 4;
+        const pk_off = ch.pick + plan.first * sl * 4;
+        const wt_off = ch.wts + plan.first * sl * 4;
+        if (!try tri_norm.gateLogits(e.t, x_off, lay.gate_w, lg_off, m, d, c.experts)) return error.MissingKernel;
+        try tri_norm.route(e.t, lg_off, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, pk_off, wt_off, m, c.experts, sl);
+        const wire_half = plan.wire_rows * sl * 4;
+        const wire_bytes = plan.wireBytes(sl);
+        const own_bytes = m * sl * 4;
+        const send_base = ch.router_pack + @as(u64, e.comm.rank) * wire_bytes;
+        try gpu.copyD2DAsync(e.d, e.s.handle, send_base, pk_off, own_bytes);
+        try gpu.copyD2DAsync(e.d, e.s.handle, send_base + wire_half, wt_off, own_bytes);
+        try e.comm.allGather(.at(.prompt_router, li), send_base, ch.router_pack, wire_bytes, .u8, e.s);
+        const peer: u64 = 1 - e.comm.rank;
+        const peer_base = ch.router_pack + peer * wire_bytes;
+        const peer_bytes = plan.peer_rows * sl * 4;
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.pick + plan.peer_first * sl * 4, peer_base, peer_bytes);
+        try gpu.copyD2DAsync(e.d, e.s.handle, ch.wts + plan.peer_first * sl * 4, peer_base + wire_half, peer_bytes);
+        if (e.router_split == .check) try checkRouterSplit(e, ch, li, n * sl, sl);
+        ch.route_in = ch.logits;
+        ch.route_kc = 0;
+        return;
+    }
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
@@ -1823,6 +2247,15 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+}
+
+pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    const d = c.hidden;
+    const sl = e.slots();
+    try moeRouting(e, ch, li);
     if (two2d(e)) |t| {
         if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
         return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
@@ -1843,10 +2276,28 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (n < exl3_experts.exact_rows) {
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
     } else {
-        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit)) {
+            try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        }
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
     if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+/// The unchanged full-chunk routing/GU/down path, exposing only the final independent-row combine.
+pub fn moeTilePlan(e: *const Engine, ch: *Chunk, li: usize) ?exl3_experts.PfPlan {
+    if (e.moe_atomic) return null;
+    const pf = e.ex.pf orelse return null;
+    if (pf.combine_range == null or e.w.layers[li].shared != null or two2d(e) != null) return null;
+    return exl3_experts.pfPlan(e.w.layers[li].experts, ch.xs, ch.x, e.c.hidden, ch.pick, ch.wts, ch.moeOut(e), ch.n, e.c.swiglu_limit);
+}
+pub fn moeTilePrepare(e: *const Engine, ch: *Chunk, li: usize, plan: exl3_experts.PfPlan) !void {
+    try moeRouting(e, ch, li);
+    try exl3_experts.promptPfPrefix(&e.ex.pf.?, e.s, plan);
+    if (pfHistOn()) try pfHist(e, ch, li, e.w.layers[li].experts.count);
+}
+pub fn moeTileOutput(e: *const Engine, plan: exl3_experts.PfPlan, first: usize, rows: usize) !void {
+    try exl3_experts.promptPfRange(&e.ex.pf.?, e.s, plan, first, rows);
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
@@ -1961,6 +2412,8 @@ pub const EngramHost = struct {
     ahead_start: usize = 0,
     ahead_n: usize = 0,
     ahead_err: ?anyerror = null,
+    prefetch: ?*engram_prefetch.Ring = null, // optional 3-slot continuous background prefetch ring (WS4)
+    trace_io: bool = false, // optional CPU intervals; does not synchronize the GPU or change ZIP
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     p_rows: u64 = 0,
@@ -2002,6 +2455,7 @@ pub const EngramHost = struct {
             .w = try gpa.alloc(u8, cap * k * t.row_w),
             .s = try gpa.alloc(u8, cap * k * t.row_s),
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
+            .trace_io = if (std.c.getenv("TF_DS_PREFILL_IO_STATS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
         };
     }
 };
@@ -2025,7 +2479,19 @@ pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, s
     }
 }
 
+/// Continuous prefetch ring callback: hashes, reads, and decodes Engram layer `j` into `out`.
+pub fn engramPrefetchRead(ctx: *anyopaque, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, out: []u16) anyerror!void {
+    const eh: *EngramHost = @ptrCast(@alignCast(ctx));
+    try engramAheadInto(eh, c, seq, start, n, j, out);
+}
+
 fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
+    try engramAheadInto(eh, c, seq, start, n, j, eh.ahead_rows[j]);
+    eh.ahead_ready[j] = true;
+}
+
+fn engramAheadInto(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, out: []u16) !void {
+    const t0 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
@@ -2035,17 +2501,22 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
         for (0..k) |q| eh.ahead_flat[j][r * k + q] = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
+    const t1 = if (eh.trace_io) coll.Timer.nowNs() else 0;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     if (eh.paio) |aio| {
         try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     } else if (eh.rcache) |rc| {
         try rc.gather(eh.pool, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+        engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     } else {
-        try eh.pool.gatherDecode(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w]);
+        try eh.pool.gatherDecode(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], out[0 .. m * t.row_w]);
     }
-    eh.ahead_ready[j] = true;
+    // The ordered worker gather includes its fused decode; this is not exclusive disk time.
+    const t2 = if (eh.trace_io) coll.Timer.nowNs() else 0;
+    if (eh.trace_io) std.log.info("prefill_io read lo={d} start={d} rows={d} layer={d} begin_ns={d} read_begin_ns={d} read_end_ns={d} end_ns={d}", .{
+        eh.lo, start, n, li, t0, t1, t2, coll.Timer.nowNs(),
+    });
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
@@ -2167,24 +2638,31 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const m = n * k;
     const prof = eh.io != null;
     var tq = if (prof) pstamp(e, eh) else 0;
-    // the rows read ahead (fillChunk's thread) when they cover this chunk's, else read here
-    var rows: []u16 = eh.rows;
-    if (l < 2 and eh.ahead_ready[l] and eh.ahead_start <= ch.start and ch.start + n <= eh.ahead_start + eh.ahead_n) {
-        rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
-        if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
-    } else {
-        eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
-        for (0..n) |r| {
-            for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
-        }
-        if (eh.paio) |aio| {
-            try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-            engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
-        } else if (eh.rcache) |rc| {
-            try rc.gather(eh.pool, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-            engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    // the rows read ahead (continuous prefetch ring or fillChunk's thread) when they cover this chunk's, else read here
+    var rows: []const u16 = eh.rows;
+    var from_ring = false;
+    if (eh.prefetch) |ring| if (l < 2 and ring.hasSubchunk(ch.start, n)) {
+        rows = try ring.waitLayer(ch.start, n, l);
+        from_ring = true;
+    };
+    if (!from_ring) {
+        if (l < 2 and eh.ahead_ready[l] and eh.ahead_start <= ch.start and ch.start + n <= eh.ahead_start + eh.ahead_n) {
+            rows = eh.ahead_rows[l][(ch.start - eh.ahead_start) * k * t.row_w ..];
+            if (ch.start + n == eh.ahead_start + eh.ahead_n) eh.ahead_ready[l] = false;
         } else {
-            try eh.pool.gatherDecode(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w]);
+            eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
+            for (0..n) |r| {
+                for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
+            }
+            if (eh.paio) |aio| {
+                try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+                engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+            } else if (eh.rcache) |rc| {
+                try rc.gather(eh.pool, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+                engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+            } else {
+                try eh.pool.gatherDecode(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w]);
+            }
         }
     }
     if (m * t.row_w != n * ew.k) return error.EngramShape;
@@ -2192,6 +2670,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
     const rows_x = halves and engramPeer(e, li) != null; // the rows exchange (engramPeerLoad)
     const own_rows = if (rows_x) engramRowsAt(e, ch, ew.k, e.comm.rank) else ch.eb;
     try upload(e, own_rows, rows.ptr, m * t.row_w * 2);
+    if (from_ring) eh.prefetch.?.consumeLayer(ch.start + n, l);
     if (prof) eh.p_upload += lap(e, eh, &tq);
     if (rows_x) {
         // rows exchange: this rank's column half into ek; the peer's projection of it after the rows gather (engramSum)
@@ -2349,7 +2828,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
         // bytes spare
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
-        const buf = try a.take(2 * bytes);
+        const buf = try a.takeComm(2 * bytes);
         const own = buf + r * bytes;
         try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4);
@@ -2420,7 +2899,7 @@ fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: 
 pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, host_pos: []i64) !bool {
     try attnMixes(e, ch, li);
     if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
-    try kvSourceUpdate(e, ch, cs, sh, li);
+    try kvSourceUpdate(e, ch, cs, sh, li, false);
     const first = @max(ch.start, replay) - ch.start;
     if (first >= ch.n) return false;
     if (first == 0) return true;
@@ -2812,4 +3291,21 @@ test "hd ** -0.5 as the served build passes it" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "partitioning keeps the original Triton path when native row-invariant scoring is unavailable" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var c: Config = undefined;
+    c.index_heads = tri_aux.index_heads;
+    c.index_head_dim = tri_aux.index_dim;
+    var e: Engine = undefined;
+    e.index_rows = .split;
+    e.world = 2;
+    e.coll_bf16 = false;
+    e.c = &c;
+    e.t.aux = null;
+    var ch: Chunk = undefined;
+    ch.spans = &.{};
+    // The eligibility check must stop before touching any layer or GPU pointer on the Triton-only path.
+    try std.testing.expect((try indexRowPlan(&e, &ch, 0)) == null);
 }

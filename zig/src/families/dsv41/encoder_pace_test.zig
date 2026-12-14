@@ -329,9 +329,9 @@ test "budget: queued jobs wait unreserved until rows are freed; a lone large job
     try std.testing.expectEqual(@as(usize, 32), e.charged);
     // a cancel of the job waiting for the budget frees nothing it does not hold
     e.forget(&j3);
-    try std.testing.expectEqual(@as(usize, 32), e.charged);
-    try chargesMatch(&e);
+    // The worker may reserve j4 before forget returns; observe the charge after that reservation.
     waitReady(&e, &j4); // j4 (16 + 4 more bytes fit: 36 <= 40) starts now that j3 is gone
+    try chargesMatch(&e);
     try std.testing.expectEqual(@as(usize, 36), e.charged);
     // the forget after the prompt pass frees j1's rows: a large job queued now waits until it is alone
     e.forget(&j1);

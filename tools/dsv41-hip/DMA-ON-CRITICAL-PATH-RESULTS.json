@@ -1,0 +1,3898 @@
+{
+  "schema": "strixfold-dma-critical-path-review/1",
+  "date_utc": "2026-12-06",
+  "active_native_commit": "6f2c542741dcece533ce66b08d412b7ed240436d",
+  "final_native_equals": "092453d22ca4ace209cff0842633384d4e20f38d",
+  "archive_branch": "perf/dma-on-candidates-20261205",
+  "accepted_native_optimizations": [],
+  "target_2000_met": false,
+  "fixture_manifest_sha256": "7515998db4c0dad208b6cd1a99aa116ad2ccbbeaef5700671e4390281b62e7a8",
+  "source_files_sha256": {
+    "dma-realtext-baseline-summary.json": "9d9bb3fe658f58f5d4c8b2d15e823d9e8b0aa1c985724556164a93231a68f774",
+    "dma-balanced-20261205T221039Z-summary.json": "1a3bb17bd6516d7ea090658184ca3e4f5d8d91be24213bedb65441ab4473793c",
+    "dma-helper-screen-20261205T225936Z-summary.json": "72295f49798c79cbde20106f035f890044cd4e3e664fab98c57a2a461b5615e8",
+    "dma-early-rx-20261205T232823Z-summary.json": "c6aa3854b728eeb1cba4bc2c73faa0e83b8283ac002dc3617f87c75f77ffea32",
+    "dma-bank-20261205T234209Z-andromeda.json": "3ff63150e3d0334d0958feeb48723e1039d1d8eb2d46c7e5bba2d6063e422ff7",
+    "dma-bank-20261205T234209Z-vivian.json": "e48a55898a4accb7c80c42eb37a116a79ba5c5ed4d88fcd8a5be953aaaf2f1f5",
+    "dma-helper-screen-20261205T234803Z-summary.json": "ca2e3efb8e3b00b47072b575f455ed0675b6b9d08e14e77138d8149f947c51bb",
+    "dma-helper8-public-full-logits.json": "d9658632ad69036aa882d0fcf1b6ea5d5b0a45a5454dff3956c86844447bbe78",
+    "dma-residency-public-rank0.json": "984cb858a51d6b9b2d852b5bc6e13f3d914e94a1825f3428df4d849a4082f9ff",
+    "dma-residency-public-rank1.json": "83d6e154e1722ebe31d62d35e3c7f3d43d49c66b3770ad38521b1815d4533967"
+  },
+  "reports": {
+    "dma-realtext-baseline-summary.json": {
+      "run": "dma-20261205T210007Z-realtext-baseline",
+      "commit": "6f2c542741dcece533ce66b08d412b7ed240436d",
+      "cells": [
+        {
+          "case": "code-32768",
+          "samples": 3,
+          "cached_tokens": [
+            0,
+            0,
+            0
+          ],
+          "throughput": {
+            "median": 1790.065149346816,
+            "min": 1785.2642259701681,
+            "max": 1799.6934787199482
+          },
+          "ttft": {
+            "median": 18.30987441103207,
+            "min": 18.21155617601471,
+            "max": 18.359167038986925
+          },
+          "identical_tokens_across_repetitions": true,
+          "source": "/home/andromeda/tfp/prefill-optimization/results/dma-20261205T210007Z-realtext-baseline-code-32768.jsonl"
+        },
+        {
+          "case": "code-65536",
+          "samples": 3,
+          "cached_tokens": [
+            0,
+            0,
+            0
+          ],
+          "throughput": {
+            "median": 1735.3648102990685,
+            "min": 1723.6505496292784,
+            "max": 1751.037734868531
+          },
+          "ttft": {
+            "median": 37.77257455798099,
+            "min": 37.43481195799541,
+            "max": 38.029634271981195
+          },
+          "identical_tokens_across_repetitions": true,
+          "source": "/home/andromeda/tfp/prefill-optimization/results/dma-20261205T210007Z-realtext-baseline-code-65536.jsonl"
+        },
+        {
+          "case": "docs-32768",
+          "samples": 3,
+          "cached_tokens": [
+            0,
+            0,
+            0
+          ],
+          "throughput": {
+            "median": 1759.4092663116244,
+            "min": 1633.1775066281791,
+            "max": 1770.3512732854977
+          },
+          "ttft": {
+            "median": 18.62880079902243,
+            "min": 18.51325892598834,
+            "max": 20.06807304895483
+          },
+          "identical_tokens_across_repetitions": true,
+          "source": "/home/andromeda/tfp/prefill-optimization/results/dma-20261205T210007Z-realtext-baseline-docs-32768.jsonl"
+        },
+        {
+          "case": "docs-65536",
+          "samples": 3,
+          "cached_tokens": [
+            0,
+            0,
+            0
+          ],
+          "throughput": {
+            "median": 1724.3592663169181,
+            "min": 1596.8614421289396,
+            "max": 1736.0413452063492
+          },
+          "ttft": {
+            "median": 38.01370316505199,
+            "min": 37.75804995704675,
+            "max": 41.047844889049884
+          },
+          "identical_tokens_across_repetitions": true,
+          "source": "/home/andromeda/tfp/prefill-optimization/results/dma-20261205T210007Z-realtext-baseline-docs-65536.jsonl"
+        },
+        {
+          "case": "warmup",
+          "samples": 1,
+          "cached_tokens": [
+            0
+          ],
+          "throughput": {
+            "median": 1491.9403894051836,
+            "min": 1491.9403894051836,
+            "max": 1491.9403894051836
+          },
+          "ttft": {
+            "median": 2.7466302270186134,
+            "min": 2.7466302270186134,
+            "max": 2.7466302270186134
+          },
+          "identical_tokens_across_repetitions": true,
+          "source": "/home/andromeda/tfp/prefill-optimization/results/dma-20261205T210007Z-realtext-baseline-warmup.jsonl"
+        }
+      ],
+      "full_vocab_logit_hashes": [
+        {
+          "prompt_logits": "request",
+          "sha256": "15948e5994abffbb5d030b90f626e463a9f27163cd7ad3f0ffa9ff689900e839",
+          "rows": 42
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "c73e67c2658419d01dc4f7bdfb2b95b150111a3dfb051a738174aecde0e9bc3b",
+          "rows": 4096
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "b5cc3f698574cd7c6cae5806ec867739e96cb5d83bdc932be9b38ca2be61d343",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "b5cc3f698574cd7c6cae5806ec867739e96cb5d83bdc932be9b38ca2be61d343",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "b5cc3f698574cd7c6cae5806ec867739e96cb5d83bdc932be9b38ca2be61d343",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "7fe34b2648661af998b56858071f5def72fcb414b71923c1cfd1a1dd97243dbc",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "7fe34b2648661af998b56858071f5def72fcb414b71923c1cfd1a1dd97243dbc",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "7fe34b2648661af998b56858071f5def72fcb414b71923c1cfd1a1dd97243dbc",
+          "rows": 32768
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9babd226617792af56885e51167b58f51e9c16772990e2737c81410a76be912f",
+          "rows": 65536
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9babd226617792af56885e51167b58f51e9c16772990e2737c81410a76be912f",
+          "rows": 65536
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9babd226617792af56885e51167b58f51e9c16772990e2737c81410a76be912f",
+          "rows": 65536
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "3624f56d297b42e826d1922b338bc9cec9ac4a354599f25353ddfc9db6a187bc",
+          "rows": 65536
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "3624f56d297b42e826d1922b338bc9cec9ac4a354599f25353ddfc9db6a187bc",
+          "rows": 65536
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "3624f56d297b42e826d1922b338bc9cec9ac4a354599f25353ddfc9db6a187bc",
+          "rows": 65536
+        }
+      ],
+      "limits": [
+        "Prompt-KV-cache cold, filesystem cache naturally unpurged.",
+        "First-after-start4K warmup separated; all three cell repetitions retained.",
+        "Diagnostic CPU I/O logging enabled; no GPU profiler."
+      ]
+    },
+    "dma-balanced-20261205T221039Z-summary.json": {
+      "run": "dma-balanced-20261205T221039Z",
+      "controller_commit": "cca9e6adcc19bf514b2a18071bbfd574360fc86d",
+      "bundle": "dma-first-token-v3",
+      "results": [
+        {
+          "tokens": 512,
+          "modes": {
+            "0": {
+              "median": 0.7848309879773296,
+              "p95": 0.8440811079926789,
+              "min": 0.7503389029880054,
+              "max": 0.9171825459925458
+            },
+            "1": {
+              "median": 0.7876631489780266,
+              "p95": 0.871634264010936,
+              "min": 0.7404783929814585,
+              "max": 0.9157298649661243
+            }
+          },
+          "exact_tokens_equal": true,
+          "p95_reduction_percent": -3.264278249726704,
+          "median_reduction_percent": -0.3608625352569117
+        }
+      ],
+      "client": "Vivian loopback, raw exact token IDs",
+      "design": "32 distinct input pairs per size, balanced AB/BA, same native process and background decoder",
+      "limits": "Screen only. Private control introduces the same small per-admission read for both modes. Prefill timer shifts initial head work into decode; no GPU prompt throughput claim."
+    },
+    "dma-helper-screen-20261205T225936Z-summary.json": {
+      "run": "dma-helper-screen-20261205T225936Z",
+      "bundle": "dma-engram-helper-v4",
+      "controller_commit": "e3e27eb779dc34dfa2a3f2e9d5093f1464a9e9e8",
+      "heads": 4,
+      "family": "code",
+      "seed": 20261207,
+      "summary": [
+        {
+          "tokens": 32768,
+          "modes": {
+            "0": {
+              "samples": 3,
+              "median_tps": 1774.7983081570478,
+              "min_tps": 1587.067722864886,
+              "max_tps": 1780.5252658208806,
+              "median_ttft": 18.4670200929977
+            },
+            "1": {
+              "samples": 3,
+              "median_tps": 1773.270426824698,
+              "min_tps": 1772.5588651771748,
+              "max_tps": 1777.6478682900074,
+              "median_ttft": 18.48318692302564
+            }
+          },
+          "throughput_improvement_percent": -0.08608760360698797,
+          "ttft_reduction_percent": -0.08754433550473006
+        },
+        {
+          "tokens": 65536,
+          "modes": {
+            "0": {
+              "samples": 3,
+              "median_tps": 1748.555779265537,
+              "min_tps": 1671.9815402379872,
+              "max_tps": 1753.6004116850968,
+              "median_ttft": 37.487675076001324
+            },
+            "1": {
+              "samples": 3,
+              "median_tps": 1747.7708228041306,
+              "min_tps": 1416.5301870869885,
+              "max_tps": 1748.1849670177337,
+              "median_ttft": 37.504381753038615
+            }
+          },
+          "throughput_improvement_percent": -0.044891702667682054,
+          "ttft_reduction_percent": -0.04456578596410132
+        }
+      ],
+      "diagnostic": false,
+      "design": "Same native processes, separate uncached requests, balanced mode order, first4K per mode warmups separate",
+      "limits": "Mode0 keeps a small RC job-header handshake for same-process comparison. A retention result also needs an original6f control, fresh-text and concurrency/decode gates. Filesystem caches unpurged; repeated-prefix and first-look performance are separate classes."
+    },
+    "dma-early-rx-20261205T232823Z-summary.json": {
+      "run": "dma-early-rx-20261205T232823Z",
+      "bundle": "dma-early-rx-v1",
+      "order": "01",
+      "reps": 3,
+      "summary": [
+        {
+          "tokens": 32768,
+          "modes": {
+            "0": {
+              "median_tps": 1770.4310460385016,
+              "median_ttft": 18.513237528968602
+            },
+            "1": {
+              "median_tps": 1758.6470525568084,
+              "median_ttft": 18.63639084296301
+            }
+          },
+          "throughput_improvement_percent": -0.6656002507446357
+        },
+        {
+          "tokens": 65536,
+          "modes": {
+            "0": {
+              "median_tps": 1743.442683177869,
+              "median_ttft": 37.597566430980805
+            },
+            "1": {
+              "median_tps": 1743.7068137493575,
+              "median_ttft": 37.59214535704814
+            }
+          },
+          "throughput_improvement_percent": 0.015149942928260884
+        }
+      ],
+      "full_logits": {
+        "512": "04cf9ba1b0c55e6538b5674f7b1e846bbbc6b4f2ebbcf64b7ca0f412fb137c09",
+        "4096": "c73e67c2658419d01dc4f7bdfb2b95b150111a3dfb051a738174aecde0e9bc3b",
+        "16384": "37c870d0fc24cf4b67b3ba7bdaf54a5366b46bdb8028a5780dad432061a6713c",
+        "32768": "6c3e5536621bb267727610ec348fb9e44ff977d52f7a5e20719ec1d93b69d9f1",
+        "65536": "9b9635799a494360cdeb1dcc64e5f7fba30afd2d21a1aef61fd63ada75832850"
+      },
+      "passed": true,
+      "limits": "Separate processes within one guarded window. First context repetition is a declared warmup. Require reversed-order confirmation and decode/concurrency/long-context gates before retention."
+    },
+    "dma-bank-20261205T234209Z-andromeda.json": {
+      "run": "dma-bank-20261205T234209Z",
+      "host": "andromeda",
+      "proof": "/home/andromeda/tfp/prefill-optimization/research/wmma-real-kernel-v1/proof.json",
+      "records": [
+        {
+          "kind": "occupancy",
+          "mode": 0,
+          "blocks_per_cu": 2
+        },
+        {
+          "kind": "occupancy",
+          "mode": 1,
+          "blocks_per_cu": 2
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 1,
+          "experts": 32,
+          "bytes": 73728,
+          "nonzero": 36864,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 15,
+          "experts": 32,
+          "bytes": 1105920,
+          "nonzero": 552960,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 16,
+          "experts": 32,
+          "bytes": 1179648,
+          "nonzero": 589824,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 17,
+          "experts": 32,
+          "bytes": 1253376,
+          "nonzero": 626688,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 31,
+          "experts": 32,
+          "bytes": 2285568,
+          "nonzero": 1142784,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 32,
+          "experts": 32,
+          "bytes": 2359296,
+          "nonzero": 1179648,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 33,
+          "experts": 32,
+          "bytes": 2433024,
+          "nonzero": 1216512,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 48,
+          "experts": 32,
+          "bytes": 3538944,
+          "nonzero": 1769472,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 49,
+          "experts": 32,
+          "bytes": 3612672,
+          "nonzero": 1806336,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 64,
+          "experts": 32,
+          "bytes": 4718592,
+          "nonzero": 2359296,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 8.827541351
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 8.793663025
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 8.776462555
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 8.831221581
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 8.831781387
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 8.804101944
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 8.848103523
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 8.839464188
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 8.829303741
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 8.832544327
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 8.841065407
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 8.870423317
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 8.846664429
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 8.854545593
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 8.87698555
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 8.853466988
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 8.863625526
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 8.817188263
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 8.868745804
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 8.849466324
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 8.831987381
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 8.8627882
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 8.847908974
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 8.840229988
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 8.882827759
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 8.873348236
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 8.880228043
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 8.886307716
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 9.136618614
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 9.458129883
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 9.294095039
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 8.901387215
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 8.902787209
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 8.873868942
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 8.867789268
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 8.882629395
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 8.875668526
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 8.86374855
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 8.847868919
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 8.864468575
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 8.915067673
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 8.842590332
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 8.851509094
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 8.874669075
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 8.907189369
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 8.886229515
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 8.868189812
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 8.844711304
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 16,
+          "baseline_ms": 8.86404705,
+          "candidate_ms": 8.858666897,
+          "time_reduction_percent": 0.0607
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 11.76585865
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 11.755660057
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 11.739821434
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 11.708141327
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 11.652862549
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 11.528944969
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 11.522344589
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 11.682739258
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 11.645900726
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 11.487505913
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 11.595703125
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 11.694461823
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 11.647023201
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 11.493108749
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 11.533588409
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 11.637384415
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 11.667222977
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 11.55142498
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 11.545625687
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 11.705499649
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 11.665822029
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 11.509507179
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 11.581744194
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 11.688342094
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 11.649823189
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 11.51378727
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 11.571145058
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 11.703701019
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 11.622783661
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 11.559426308
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 11.610584259
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 11.671181679
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 11.712060928
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 11.565945625
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 11.550065994
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 11.653384209
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 11.737021446
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 11.574947357
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 11.554986954
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 11.713981628
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 11.679983139
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 11.540826797
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 11.612984657
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 11.693382263
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 11.650343895
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 11.523826599
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 11.58926487
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 11.722781181
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 32,
+          "baseline_ms": 11.681361198,
+          "candidate_ms": 11.553205967,
+          "time_reduction_percent": 1.09709
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 14.99467659
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 15.033716202
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 15.00995636
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 15.042235374
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 15.02427578
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 15.078434944
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 15.032997131
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 15.059715271
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 15.041035652
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 15.085035324
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 15.060834885
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 15.90408802
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 15.631095886
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 15.10639286
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 15.126433372
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 15.065355301
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 15.098514557
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 15.11063385
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 15.082514763
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 15.051035881
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 15.06643486
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 15.119954109
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 15.125112534
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 15.134552956
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 15.074754715
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 15.08763504
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 15.090754509
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 15.081154823
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 15.057636261
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 15.086194992
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 15.070916176
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 15.095234871
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 15.068634987
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 15.074115753
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 15.079634666
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 15.086235046
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 15.073036194
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 15.067234993
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 15.089794159
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 15.061635017
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 15.091916084
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 15.052597046
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 15.099394798
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 15.055476189
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 15.071195602
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 15.079595566
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 15.082956314
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 15.074316025
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 48,
+          "baseline_ms": 15.069915295,
+          "candidate_ms": 15.082735538,
+          "time_reduction_percent": -0.08507
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 18.618284225
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 18.346092224
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 18.430290222
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 18.5742836
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 18.609363556
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 18.400569916
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 18.400648117
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 18.594724655
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 18.554124832
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 18.435768127
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 18.379329681
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 18.573564529
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 18.583164215
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 18.463047028
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 18.398248672
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 18.621442795
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 18.567043304
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 18.416887283
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 18.450727463
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 18.623601913
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 18.957271576
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 19.231344223
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 18.386610031
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 18.606243134
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 18.627403259
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 18.423248291
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 18.46244812
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 18.659801483
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 18.613523483
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 18.482847214
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 18.386289597
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 18.615364075
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 18.630001068
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 18.4379673
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 18.38697052
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 18.69960022
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 18.607843399
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 18.397928238
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 18.412647247
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 18.580963135
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 18.5971241
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 18.356531143
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 18.415327072
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 18.58348465
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 18.590644836
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 18.406929016
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 18.37597084
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 18.625644684
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 64,
+          "baseline_ms": 18.608603477,
+          "candidate_ms": 18.409788132,
+          "time_reduction_percent": 1.06841
+        }
+      ]
+    },
+    "dma-bank-20261205T234209Z-vivian.json": {
+      "run": "dma-bank-20261205T234209Z",
+      "host": "vivian",
+      "proof": "/home/andromeda/tfp/prefill-optimization/research/wmma-real-kernel-v1/proof.json",
+      "records": [
+        {
+          "kind": "occupancy",
+          "mode": 0,
+          "blocks_per_cu": 2
+        },
+        {
+          "kind": "occupancy",
+          "mode": 1,
+          "blocks_per_cu": 2
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 1,
+          "experts": 32,
+          "bytes": 73728,
+          "nonzero": 36864,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 15,
+          "experts": 32,
+          "bytes": 1105920,
+          "nonzero": 552960,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 16,
+          "experts": 32,
+          "bytes": 1179648,
+          "nonzero": 589824,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 17,
+          "experts": 32,
+          "bytes": 1253376,
+          "nonzero": 626688,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 31,
+          "experts": 32,
+          "bytes": 2285568,
+          "nonzero": 1142784,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 32,
+          "experts": 32,
+          "bytes": 2359296,
+          "nonzero": 1179648,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 33,
+          "experts": 32,
+          "bytes": 2433024,
+          "nonzero": 1216512,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 48,
+          "experts": 32,
+          "bytes": 3538944,
+          "nonzero": 1769472,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 49,
+          "experts": 32,
+          "bytes": 3612672,
+          "nonzero": 1806336,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "correctness",
+          "rows_per_expert": 64,
+          "experts": 32,
+          "bytes": 4718592,
+          "nonzero": 2359296,
+          "exact": true,
+          "guards": true
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 8.793686867
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 8.828286171
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 8.812486649
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 8.836364746
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 8.824726105
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 8.800127029
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 8.825531006
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 8.827691078
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 8.882728577
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 8.820091248
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 8.819450378
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 8.83757019
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 8.841211319
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 8.852731705
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 8.853372574
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 8.865451813
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 8.826333046
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 8.849171638
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 8.83765316
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 8.857851982
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 8.866691589
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 9.339323997
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 9.071091652
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 8.82653904
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 8.907216072
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 8.836938858
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 8.876297951
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 8.845578194
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 8.873217583
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 8.843016624
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 8.860896111
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 8.878655434
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 8.868935585
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 8.862736702
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 8.863736153
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 8.872975349
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 8.894775391
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 8.881217957
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 8.856858253
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 8.883618355
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 8.884937286
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 8.833059311
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 8.924176216
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 8.891217232
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 8.86165905
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 8.859659195
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 8.881777763
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 16,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 8.862217903
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 16,
+          "baseline_ms": 8.863834858,
+          "candidate_ms": 8.853052139,
+          "time_reduction_percent": 0.12165
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 11.678258896
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 11.515145302
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 11.549584389
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 11.644061089
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 11.635980606
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 11.53438282
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 11.578781128
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 11.669498444
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 11.598620415
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 11.50850296
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 11.537262917
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 11.670977592
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 11.654138565
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 11.5473423
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 11.545021057
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 11.648778915
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 11.623900414
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 11.548222542
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 11.554662704
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 11.68793869
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 11.632379532
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 11.540582657
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 11.522503853
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 11.692299843
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 11.678541183
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 11.545623779
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 11.588662148
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 11.694419861
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 11.656620979
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 11.535743713
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 11.558664322
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 11.706298828
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 11.633261681
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 11.569223404
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 11.570062637
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 11.683019638
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 11.656661034
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 11.543423653
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 11.587142944
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 11.692540169
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 11.652101517
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 11.535144806
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 11.576984406
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 11.67882061
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 11.661460876
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 11.54522419
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 11.585144043
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 32,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 11.68018055
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 32,
+          "baseline_ms": 11.66547966,
+          "candidate_ms": 11.54648304,
+          "time_reduction_percent": 1.02007
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 14.939126968
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 14.951367378
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 14.967246056
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 14.915727615
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 14.950687408
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 14.996286392
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 14.958686829
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 15.8227005
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 15.046724319
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 14.971687317
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 15.000645638
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 14.96784687
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 14.970726967
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 14.967686653
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 14.975406647
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 14.962726593
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 14.974686623
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 14.945487976
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 14.980286598
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 14.976647377
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 15.008646011
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 14.950087547
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 14.949687004
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 15.00444603
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 14.988045692
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 14.990966797
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 14.993006706
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 14.989566803
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 14.963328362
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 14.97844696
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 14.982247353
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 14.993766785
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 14.992567062
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 15.034126282
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 15.004686356
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 14.94824791
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 14.935809135
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 14.984607697
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 14.962687492
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 14.935809135
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 14.927569389
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 14.949648857
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 14.973407745
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 14.983286858
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 14.95612812
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 14.988607407
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 14.972288132
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 48,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 14.959528923
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 48,
+          "baseline_ms": 14.969286919,
+          "candidate_ms": 14.974407196,
+          "time_reduction_percent": -0.03421
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 0,
+          "milliseconds": 18.538063049
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 0,
+          "milliseconds": 18.391872406
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 1,
+          "milliseconds": 18.336832047
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 1,
+          "milliseconds": 18.493106842
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 2,
+          "milliseconds": 18.512306213
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 2,
+          "milliseconds": 18.315431595
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 3,
+          "milliseconds": 18.314512253
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 3,
+          "milliseconds": 18.639421463
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 4,
+          "milliseconds": 18.56410408
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 4,
+          "milliseconds": 18.373510361
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 5,
+          "milliseconds": 18.39358902
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 5,
+          "milliseconds": 18.516626358
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 6,
+          "milliseconds": 18.498147964
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 6,
+          "milliseconds": 18.340471268
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 7,
+          "milliseconds": 18.362672806
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 7,
+          "milliseconds": 18.53418541
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 8,
+          "milliseconds": 18.547506332
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 8,
+          "milliseconds": 19.074609756
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 9,
+          "milliseconds": 18.512266159
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 9,
+          "milliseconds": 18.644384384
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 10,
+          "milliseconds": 18.567106247
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 10,
+          "milliseconds": 18.390392303
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 11,
+          "milliseconds": 18.323991776
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 11,
+          "milliseconds": 18.592704773
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 12,
+          "milliseconds": 18.582864761
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 12,
+          "milliseconds": 18.341991425
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 13,
+          "milliseconds": 18.357112885
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 13,
+          "milliseconds": 18.649303436
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 14,
+          "milliseconds": 18.506948471
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 14,
+          "milliseconds": 18.372070312
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 15,
+          "milliseconds": 18.429508209
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 15,
+          "milliseconds": 18.632223129
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 16,
+          "milliseconds": 18.594024658
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 16,
+          "milliseconds": 18.407707214
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 17,
+          "milliseconds": 18.390789032
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 17,
+          "milliseconds": 18.593624115
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 18,
+          "milliseconds": 18.54766655
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 18,
+          "milliseconds": 18.390310287
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 19,
+          "milliseconds": 18.397188187
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 19,
+          "milliseconds": 18.604423523
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 20,
+          "milliseconds": 18.575904846
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 20,
+          "milliseconds": 18.346151352
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 21,
+          "milliseconds": 18.29583168
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 21,
+          "milliseconds": 18.501068115
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 22,
+          "milliseconds": 18.481348038
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 22,
+          "milliseconds": 18.32239151
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 1,
+          "repetition": 23,
+          "milliseconds": 18.352632523
+        },
+        {
+          "kind": "kernel_sample",
+          "rows_per_expert": 64,
+          "experts": 385,
+          "mode": 0,
+          "repetition": 23,
+          "milliseconds": 18.588703156
+        },
+        {
+          "kind": "kernel_summary",
+          "rows_per_expert": 64,
+          "baseline_ms": 18.565605164,
+          "candidate_ms": 18.367371559,
+          "time_reduction_percent": 1.06775
+        }
+      ]
+    },
+    "dma-helper-screen-20261205T234803Z-summary.json": {
+      "run": "dma-helper-screen-20261205T234803Z",
+      "bundle": "dma-engram-helper-v4",
+      "controller_commit": "2190e9c3a1dcaa35b8e49fa78f76dd204f32797f",
+      "heads": 8,
+      "family": "spark",
+      "seed": null,
+      "public_source": {
+        "url": "https://raw.githubusercontent.com/tonyd2wild/DeepSeek-V4.1-Flash-TP2-and-TP4-DGX-Sparks/74ac01362e96c1dc72df96737354ce408dceb272/README.md",
+        "commit": "74ac01362e96c1dc72df96737354ce408dceb272",
+        "commit_date": "2026-10-26T23:40:37Z",
+        "accessed_utc": "2026-12-04T06:59:04.966367+00:00",
+        "sha256": "e73fc1d88c15cd0e039ebd61c0c68b30bf623e899c7a265e127346bb6eb78dc2"
+      },
+      "summary": [
+        {
+          "tokens": 93335,
+          "modes": {
+            "0": {
+              "samples": 3,
+              "median_tps": 1797.0568239052398,
+              "min_tps": 1494.6019305065429,
+              "max_tps": 1816.8535332044178,
+              "median_ttft": 51.949317590973806
+            },
+            "1": {
+              "samples": 3,
+              "median_tps": 1737.7329986047682,
+              "min_tps": 1735.4635842805433,
+              "max_tps": 1745.81051303579,
+              "median_ttft": 53.72110217198497
+            }
+          },
+          "throughput_improvement_percent": -3.301165801287964,
+          "ttft_reduction_percent": -3.410602223808623
+        }
+      ],
+      "diagnostic": false,
+      "design": "Same native processes, separate uncached requests, balanced mode order, first4K per mode warmups separate",
+      "limits": "Mode0 keeps a small RC job-header handshake for same-process comparison. A retention result also needs an original6f control, fresh-text and concurrency/decode gates. Filesystem caches unpurged; repeated-prefix and first-look performance are separate classes."
+    },
+    "dma-helper8-public-full-logits.json": {
+      "run": "dma-helper-screen-20261205T234803Z",
+      "tokens": 93335,
+      "count": 6,
+      "equal": true,
+      "records": [
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        },
+        {
+          "prompt_logits": "request",
+          "sha256": "9de6258057410889d1fd4fb8de796433874111a03066b8cf217ea6fb382b3b34",
+          "rows": 93335
+        }
+      ]
+    },
+    "dma-residency-public-rank0.json": {
+      "schema": "strixfold-engram-residency/1",
+      "host": "vivian",
+      "input_sha256": "7e05ddfe16a80460aa82095fdb339d8c838e2a37644303f9fee1ab4ebf4a4e5a",
+      "query_and_hash_milliseconds": 9.828118,
+      "process_physical_read_delta": 0,
+      "records": [
+        {
+          "position": 0,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 1,
+          "scale_resident": 47
+        },
+        {
+          "position": 0,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 3,
+          "scale_resident": 49
+        },
+        {
+          "position": 4096,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 1,
+          "scale_resident": 50
+        },
+        {
+          "position": 4096,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 5,
+          "scale_resident": 51
+        },
+        {
+          "position": 32768,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 52,
+          "scale_resident": 58
+        },
+        {
+          "position": 32768,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 53,
+          "scale_resident": 59
+        },
+        {
+          "position": 65536,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 31,
+          "scale_resident": 56
+        },
+        {
+          "position": 65536,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 34,
+          "scale_resident": 59
+        }
+      ],
+      "limits": "Residency is a transient snapshot, not future latency or a delegation decision. Includes Python/hash overhead; no table contents read, populated, prefetched, advised or evicted."
+    },
+    "dma-residency-public-rank1.json": {
+      "schema": "strixfold-engram-residency/1",
+      "host": "andromeda",
+      "input_sha256": "7e05ddfe16a80460aa82095fdb339d8c838e2a37644303f9fee1ab4ebf4a4e5a",
+      "query_and_hash_milliseconds": 10.477606,
+      "process_physical_read_delta": 0,
+      "records": [
+        {
+          "position": 0,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 23,
+          "scale_resident": 58
+        },
+        {
+          "position": 0,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 27,
+          "scale_resident": 60
+        },
+        {
+          "position": 4096,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 24,
+          "scale_resident": 54
+        },
+        {
+          "position": 4096,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 26,
+          "scale_resident": 62
+        },
+        {
+          "position": 32768,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 20,
+          "scale_resident": 59
+        },
+        {
+          "position": 32768,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 30,
+          "scale_resident": 61
+        },
+        {
+          "position": 65536,
+          "layer": 1,
+          "sampled_rows": 64,
+          "weight_resident": 36,
+          "scale_resident": 57
+        },
+        {
+          "position": 65536,
+          "layer": 14,
+          "sampled_rows": 64,
+          "weight_resident": 35,
+          "scale_resident": 58
+        }
+      ],
+      "limits": "Residency is a transient snapshot, not future latency or a delegation decision. Includes Python/hash overhead; no table contents read, populated, prefetched, advised or evicted."
+    }
+  },
+  "limits": [
+    "Engine-cold does not mean filesystem-cold.",
+    "No new production performance improvement accepted.",
+    "Higher-context retention runs skipped because candidate gates failed."
+  ]
+}

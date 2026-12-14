@@ -1,5 +1,11 @@
 # Build and run: DeepSeek-V4.1-Flash-1017 (EXL3 2.9 bpw) on two Strix Halo boxes
 
+For the existing ROCm 10.1 Andromeda/Vivian Mellanox deployment on `jmejiaperez`,
+follow [direct bulk RDMA enablement](RDMA-ENABLEMENT.md). It documents the tested
+build and both-rank wrappers, activation, verification and rollback. The original
+hardware/USB4 examples below describe the earlier port; do not apply their network
+settings to the current RoCE pair.
+
 These are the commands this port runs, in order: build, prepare the inputs, deploy, serve, check and benchmark. The two
 boxes are called `node0` (rank 0, the server) and `node1` (rank 1, also the build box); give them those ssh names, or
 change `RANK0_HOST` / `RANK1_HOST` in `serve.conf`. Everything lives under `~/tfp` on both boxes (sources, deployments,

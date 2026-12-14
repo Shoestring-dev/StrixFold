@@ -68,3 +68,13 @@ extern "C" __global__ void tf_smoke_f16x2_lanes(const uint16_t* in, uint32_t* ou
     out[2] = lanes[1];
     out[3] = lanes[0];
 }
+
+// Isolated RDMA validation only: GPU-produced byte patterns and GPU-side consumers, including partial words.
+extern "C" __global__ void __launch_bounds__(256) tf_smoke_bulk_pattern(uint8_t* out, uint64_t n, uint32_t seed) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (uint8_t)(i * 37 + (uint64_t)seed * 17);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_smoke_bulk_verify(const uint8_t* in, uint64_t n, uint32_t seed, uint32_t* bad) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && in[i] != (uint8_t)(i * 37 + (uint64_t)seed * 17)) atomicAdd(bad, 1u);
+}

@@ -17,8 +17,8 @@ const archs = [_][]const u8{"gfx1151"};
 
 /// Device-code flags (ADAPTER.md 9.1): a raw code-object ELF (no offload bundle), wave32, no contraction, no fast math.
 pub const hip_flags = [_][]const u8{
-    "--offload-device-only", "--no-gpu-bundle-output", "-O3",                    "-std=c++20",
-    "-fno-gpu-rdc",          "-mno-wavefrontsize64",   "-ffp-contract=off",      "-fno-fast-math",
+    "--offload-device-only",   "--no-gpu-bundle-output", "-O3",               "-std=c++20",
+    "-fno-gpu-rdc",            "-mno-wavefrontsize64",   "-ffp-contract=off", "-fno-fast-math",
     "-fdenormal-fp-math=ieee", "-D__HIP_PLATFORM_AMD__",
 };
 
@@ -127,6 +127,8 @@ pub fn cudaGpuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
 /// One .hip file as a raw code object for `o.arch`.
 pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, version: std.Build.LazyPath) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
+    // Account for the device compiler too: a zero estimate lets it overlap a large native compile past --maxrss.
+    run.step.max_rss = 768 << 20;
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
     run.addArgs(&hip_flags);
@@ -309,7 +311,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
     const hip_gpu_host = gpuModule(b, host, .Debug, o);
     const hip_lanes_host = lanesModule(b, host, .Debug);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
+    const family_host_tests = b.addTest(.{ .max_rss = 1792 << 20, .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") });
+    const run_family_host_tests = b.addRunArtifact(family_host_tests);
+    // The suite contains strict host-wake latency probes. Run them after device compilation and the large native
+    // compile, instead of measuring scheduler contention with those compiler processes on a bounded build machine.
+    run_family_host_tests.step.dependOn(&isa_lint.step);
+    host_test.dependOn(&run_family_host_tests.step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),
@@ -324,13 +331,16 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // rank 1's process (tf-dsv41-lanes) for HIP: built (not run), and free of NVIDIA library names
     const hip_gpu = gpuModule(b, target, optimize, o);
     const hip_lanes = lanesModule(b, target, optimize);
-    const rank1 = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = b.createModule(.{
+    // Reserve a conservative compiler working set so --maxrss serializes the large native links on loaded APUs.
+    const native_compile_rss = 1792 << 20;
+    const rank1 = b.addExecutable(.{ .max_rss = native_compile_rss, .name = "tf-dsv41-lanes", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = hip_gpu }, .{ .name = "dsv41", .module = familyModule(b, target, optimize, o, hip_gpu, hip_lanes, "zig/src/families/dsv41/dsv41.zig") }, .{ .name = "lanes", .module = hip_lanes } },
     }) });
+    run_family_host_tests.step.dependOn(&rank1.step);
     host_test.dependOn(&rank1.step);
     host_test.dependOn(noNvidia(b, rank1));
     // the server's way out after hipBLAS was opened and closed (no device): its status and its C stdio line arrive
@@ -421,7 +431,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const eng = hipEngines(b, target, optimize, o);
     // the HTTP side keeps its safety checks; the engine below it runs at `optimize` (as zig/build/cuda.zig's server)
     const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
-    const server = b.addExecutable(.{ .name = "tensorfold-native", .root_module = b.createModule(.{
+    const server = b.addExecutable(.{ .max_rss = native_compile_rss, .name = "tensorfold-native", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/server/main.zig"),
         .target = target,
         .optimize = .ReleaseSafe,
@@ -435,7 +445,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     native.dependOn(&install_server.step);
     native.dependOn(&install_rank1.step);
     // the layer gate on HIP (tf-dsv41-layer: fixtures, --dump / --anchor / --replay-gather for w-ref's layer grading)
-    const layer_gate = b.addExecutable(.{ .name = "tf-dsv41-layer", .root_module = b.createModule(.{
+    const layer_gate = b.addExecutable(.{ .max_rss = native_compile_rss, .name = "tf-dsv41-layer", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),
         .target = target,
         .optimize = optimize,
@@ -460,5 +470,8 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family }, .{ .name = "smoke_kernels", .module = smoke_kernels } },
     }) });
-    gpu_test.dependOn(&b.addInstallArtifact(coll_check, .{ .dest_dir = .{ .override = install_test } }).step);
+    const install_coll = b.addInstallArtifact(coll_check, .{ .dest_dir = .{ .override = install_test } });
+    gpu_test.dependOn(&install_coll.step);
+    const coll_build = b.step("dsv41-hip-coll-build", "Build only the isolated HIP collective test program (does not run GPU work)");
+    coll_build.dependOn(&install_coll.step);
 }

@@ -1,19 +1,623 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-size="standard">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TensorFold Dashboard</title>
+<title>TensorFold — Telemetry Command Center</title>
 <style>
-:root{color-scheme:dark;--bg:#10141d;--panel:#181f2c;--ink:#eef2f7;--muted:#9ba8ba;--accent:#7dd3fc}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
-main{max-width:960px;margin:0 auto;padding:32px 20px}h1{font-size:28px;margin:0 0 8px}p{color:var(--muted)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-top:24px}.card{background:var(--panel);border:1px solid #283447;border-radius:14px;padding:18px}.label{color:var(--muted);font-size:13px}.value{font-size:28px;margin-top:8px;color:var(--accent)}
+:root{
+  color-scheme:dark;
+  --bg:#090e1a;--bg-elev:#0f172a;--panel:#111a2e;--panel-2:#16223a;--border:#22314d;--border-strong:#334a73;
+  --ink:#f8fafc;--ink-2:#cbd5e1;--muted:#8fa2bd;--grid:#1b2942;
+  --emerald:#34d399;--emerald-bg:rgba(16,185,129,.14);--emerald-b:rgba(52,211,153,.35);
+  --cyan:#38bdf8;--cyan-bg:rgba(56,189,248,.14);--cyan-b:rgba(56,189,248,.35);
+  --violet:#a78bfa;--violet-bg:rgba(167,139,250,.14);--violet-b:rgba(167,139,250,.35);
+  --amber:#fbbf24;--amber-bg:rgba(251,191,36,.15);--amber-b:rgba(251,191,36,.38);
+  --rose:#fb7185;--rose-bg:rgba(251,113,133,.15);--rose-b:rgba(251,113,133,.38);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  --fs-base:14px;--fs-kpi:28px;--fs-title:20px;--pad-card:16px;--gap:14px;--row-pad:9px;
+}
+html[data-theme="light"]{
+  color-scheme:light;
+  --bg:#eef2f7;--bg-elev:#e2e8f0;--panel:#ffffff;--panel-2:#f8fafc;--border:#cbd5e1;--border-strong:#94a3b8;
+  --ink:#0f172a;--ink-2:#334155;--muted:#475569;--grid:#e2e8f0;
+  --emerald:#047857;--emerald-bg:rgba(4,120,87,.10);--emerald-b:rgba(4,120,87,.30);
+  --cyan:#0369a1;--cyan-bg:rgba(3,105,161,.10);--cyan-b:rgba(3,105,161,.30);
+  --violet:#6d28d9;--violet-bg:rgba(109,40,217,.10);--violet-b:rgba(109,40,217,.30);
+  --amber:#b45309;--amber-bg:rgba(180,83,9,.11);--amber-b:rgba(180,83,9,.32);
+  --rose:#be123c;--rose-bg:rgba(190,18,60,.10);--rose-b:rgba(190,18,60,.30);
+}
+html[data-size="compact"]{--fs-base:12.5px;--fs-kpi:23px;--fs-title:17px;--pad-card:12px;--gap:10px;--row-pad:6px}
+html[data-size="large"]{--fs-base:16px;--fs-kpi:34px;--fs-title:23px;--pad-card:20px;--gap:18px;--row-pad:12px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 var(--fs-base)/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1}
+.wrap{max-width:1520px;margin:0 auto;padding:18px 20px 36px}
+
+/* Header */
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:14px 18px;background:var(--panel);border:1px solid var(--border);border-radius:14px;margin-bottom:var(--gap)}
+.brand{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.brand h1{margin:0;font-size:var(--fs-title);font-weight:700;letter-spacing:-.02em}
+.status-pill{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border:1px solid var(--emerald-b);background:var(--emerald-bg);color:var(--emerald)}
+.status-pill.warn{border-color:var(--amber-b);background:var(--amber-bg);color:var(--amber)}
+.status-pill.err{border-color:var(--rose-b);background:var(--rose-bg);color:var(--rose)}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.status-pill.live .dot{animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+.meta-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px;font-size:12.5px;color:var(--muted)}
+.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;background:var(--panel-2);border:1px solid var(--border);color:var(--ink-2);font-size:12px;font-weight:600}
+.chip.on{border-color:var(--cyan-b);color:var(--cyan)}
+
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.seg{display:inline-flex;background:var(--panel-2);border:1px solid var(--border);border-radius:9px;padding:2px}
+.seg button,.btn{appearance:none;border:0;background:transparent;color:var(--muted);font:600 12px var(--sans);padding:5px 10px;border-radius:7px;cursor:pointer;transition:background .15s,color .15s}
+.seg button:hover,.btn:hover{color:var(--ink)}
+.seg button.active{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--border-strong)}
+.btn{background:var(--panel-2);border:1px solid var(--border);color:var(--ink-2)}
+.btn.paused{border-color:var(--amber-b);background:var(--amber-bg);color:var(--amber)}
+.btn-xs{padding:2px 8px;font-size:11px;border-radius:6px}
+
+.banner{display:none;margin-bottom:var(--gap);padding:10px 14px;border-radius:10px;border:1px solid var(--amber-b);background:var(--amber-bg);color:var(--amber);font-weight:600;font-size:13px;align-items:center;justify-content:space-between}
+.banner.show{display:flex}
+
+/* KPI Grid */
+.kpi-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--gap);margin-bottom:var(--gap)}
+@media(max-width:1280px){.kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:720px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:var(--pad-card);display:flex;flex-direction:column;justify-content:space-between;min-width:0}
+.kpi-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.kpi-label{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.kpi-val{font-size:var(--fs-kpi);font-weight:700;line-height:1.12;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi-val.emerald{color:var(--emerald)}.kpi-val.cyan{color:var(--cyan)}.kpi-val.violet{color:var(--violet)}.kpi-val.amber{color:var(--amber)}
+.kpi-sub{margin-top:8px;font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+.kpi-sub strong{color:var(--ink-2);font-weight:600}
+.pill-sm{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;border:1px solid var(--border);background:var(--panel-2);color:var(--ink-2)}
+.pill-sm.warn{border-color:var(--amber-b);background:var(--amber-bg);color:var(--amber)}
+.pill-sm.good{border-color:var(--emerald-b);background:var(--emerald-bg);color:var(--emerald)}
+.pill-sm.cyan{border-color:var(--cyan-b);background:var(--cyan-bg);color:var(--cyan)}
+.pill-sm.err{border-color:var(--rose-b);background:var(--rose-bg);color:var(--rose)}
+
+/* Charts */
+.charts-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--gap);margin-bottom:var(--gap)}
+@media(max-width:1100px){.charts-grid{grid-template-columns:1fr}}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.panel-title{font-size:13.5px;font-weight:700;color:var(--ink);letter-spacing:-.01em}
+.panel-stats{display:flex;gap:10px;font-size:11.5px;color:var(--muted)}
+.panel-stats strong{color:var(--ink-2)}
+.chart-box{position:relative;width:100%;height:142px;user-select:none}
+.chart-box svg{width:100%;height:100%;display:block;overflow:visible}
+.chart-tip{position:absolute;top:6px;right:8px;background:var(--bg-elev);border:1px solid var(--border-strong);border-radius:7px;padding:3px 8px;font-size:11.5px;color:var(--ink);pointer-events:none;opacity:0;transition:opacity .12s;white-space:nowrap}
+.chart-tip.show{opacity:1}
+
+/* Split Row: Lanes + Latency */
+.split-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:var(--gap);margin-bottom:var(--gap)}
+@media(max-width:1040px){.split-grid{grid-template-columns:1fr}}
+.lanes-list{display:grid;gap:9px}
+.lane-row{display:grid;grid-template-columns:68px 54px 1fr 132px;align-items:center;gap:10px;font-size:12.5px}
+.lane-name{font-weight:700;color:var(--ink-2)}
+.lane-state{font-size:10.5px;font-weight:700;text-transform:uppercase;text-align:center;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:var(--panel-2);color:var(--muted)}
+.lane-state.active{border-color:var(--emerald-b);background:var(--emerald-bg);color:var(--emerald)}
+.bar-track{height:12px;background:var(--bg-elev);border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;background:var(--cyan);transition:width .25s ease}
+.bar-fill.warn{background:var(--amber)}.bar-fill.high{background:var(--rose)}
+.lane-meta{text-align:right;color:var(--muted);font-size:12px;white-space:nowrap}
+.lane-meta strong{color:var(--ink)}
+
+/* Tables */
+.table-wrap{width:100%;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;color:var(--muted);font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:0 10px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
+th.r,td.r{text-align:right}
+td{padding:var(--row-pad) 10px;border-bottom:1px solid var(--grid);color:var(--ink-2);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--panel-2)}
+.health-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
+.h-cell{background:var(--panel-2);border:1px solid var(--border);border-radius:9px;padding:8px 10px}
+.h-cell .hl{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:600}
+.h-cell .hv{font-size:15px;font-weight:700;color:var(--ink);margin-top:2px}
+.empty{padding:24px 10px;text-align:center;color:var(--muted);font-size:13px}
 </style>
 </head>
-<body><main><h1>TensorFold Dashboard</h1><p>Live server activity, refreshed once per second.</p><section class="grid" id="stats"></section></main>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div>
+      <div class="brand">
+        <h1 id="modelName">TensorFold Dashboard</h1>
+        <span class="status-pill live" id="statusPill"><span class="dot"></span><span id="statusText">Connecting</span></span>
+      </div>
+      <div class="meta-row">
+        <span class="chip num" id="ctxChip">— ctx</span>
+        <span class="chip num" id="laneChip">— lanes</span>
+        <span class="chip num" id="uptimeChip">up —</span>
+        <span class="chip" id="visionChip" style="display:none">Vision</span>
+        <span class="chip" id="thinkChip" style="display:none">Thinking</span>
+        <span class="chip" id="draftChip" style="display:none">MTP Drafts</span>
+        <span class="num" id="pollMeta">Poll: —</span>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Chart window">
+        <button id="win2m" class="active" type="button">2m</button>
+        <button id="win10m" type="button">10m</button>
+      </div>
+      <div class="seg" role="group" aria-label="Text size">
+        <button id="szCompact" type="button">Compact</button>
+        <button id="szStandard" class="active" type="button">Standard</button>
+        <button id="szLarge" type="button">Large</button>
+      </div>
+      <button id="themeBtn" class="btn" type="button">Light</button>
+      <button id="pauseBtn" class="btn" type="button">Pause</button>
+    </div>
+  </header>
+
+  <div class="banner" id="connBanner">
+    <span id="bannerText">Connection interrupted — displaying last known telemetry while reconnecting...</span>
+    <span class="num" id="bannerAge"></span>
+  </div>
+
+  <section class="kpi-grid" aria-label="Key telemetry">
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Decode Speed</span><span class="pill-sm good num" id="kpiTpot">— ms/tok</span></div>
+      <div class="kpi-val emerald num" id="kpiDecode">0.0 tok/s</div>
+      <div class="kpi-sub"><span>Peak <strong class="num" id="kpiDecodePeak">0.0</strong></span><span>Rounds <strong class="num" id="kpiRounds">0</strong></span></div>
+    </article>
+
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Prefill Speed</span><span class="pill-sm cyan num" id="kpiTtftAvg">TTFT —</span></div>
+      <div class="kpi-val cyan num" id="kpiPrefill">0 tok/s</div>
+      <div class="kpi-sub"><span>Peak <strong class="num" id="kpiPrefillPeak">0</strong></span><span>Prompt <strong class="num" id="kpiPromptTot">0</strong></span></div>
+    </article>
+
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Active Lanes</span><span class="pill-sm num" id="kpiWaiting">0 waiting</span></div>
+      <div class="kpi-val num" id="kpiLanes">0 / 0</div>
+      <div class="kpi-sub"><span>In flight <strong class="num" id="kpiInFlight">0 tok</strong></span><span>Conns <strong class="num" id="kpiConns">0</strong></span></div>
+    </article>
+
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Device Memory</span><button id="resetPeakBtn" class="btn btn-xs" type="button" title="Reset peak device memory">Reset Peak</button></div>
+      <div class="kpi-val num" id="kpiMemActive">—</div>
+      <div class="kpi-sub"><span>Peak <strong class="num" id="kpiMemPeak">—</strong></span><span>Cache <strong class="num" id="kpiMemCache">—</strong></span></div>
+    </article>
+
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Speculative MTP</span><span class="pill-sm num" id="kpiTokRound">— tok/rnd</span></div>
+      <div class="kpi-val violet num" id="kpiMtpRate">—</div>
+      <div class="kpi-sub"><span>Accepted <strong class="num" id="kpiMtpAcc">0</strong></span><span>Drafted <strong class="num" id="kpiMtpDrf">0</strong></span></div>
+    </article>
+
+    <article class="card">
+      <div class="kpi-head"><span class="kpi-label">Totals &amp; Cache</span><span class="pill-sm num" id="kpiCacheHit">Cache —</span></div>
+      <div class="kpi-val num" id="kpiGenTot">0 tok</div>
+      <div class="kpi-sub"><span>Done <strong class="num" id="kpiReqsDone">0 req</strong></span><span>Cached <strong class="num" id="kpiCachedTot">0</strong></span></div>
+    </article>
+  </section>
+
+  <section class="charts-grid" aria-label="Live throughput and load history">
+    <article class="card">
+      <div class="panel-head">
+        <span class="panel-title">Decode Throughput (tok/s)</span>
+        <span class="panel-stats num"><span>Avg <strong id="chDecAvg">0.0</strong></span><span>Peak <strong id="chDecPeak">0.0</strong></span></span>
+      </div>
+      <div class="chart-box" id="chartDecode"><div class="chart-tip num"></div></div>
+    </article>
+
+    <article class="card">
+      <div class="panel-head">
+        <span class="panel-title">Prefill Throughput (tok/s)</span>
+        <span class="panel-stats num"><span>Avg <strong id="chPreAvg">0</strong></span><span>Peak <strong id="chPrePeak">0</strong></span></span>
+      </div>
+      <div class="chart-box" id="chartPrefill"><div class="chart-tip num"></div></div>
+    </article>
+
+    <article class="card">
+      <div class="panel-head">
+        <span class="panel-title">Active Lanes &amp; Queue</span>
+        <span class="panel-stats num"><span>Max Run <strong id="chRunPeak">0</strong></span><span>Max Wait <strong id="chWaitPeak">0</strong></span></span>
+      </div>
+      <div class="chart-box" id="chartLanes"><div class="chart-tip num"></div></div>
+    </article>
+  </section>
+
+  <section class="split-grid">
+    <article class="card">
+      <div class="panel-head">
+        <span class="panel-title">Per-Lane KV Occupancy</span>
+        <span class="panel-stats num" id="lanesSummary">0 active • 0 tok held</span>
+      </div>
+      <div class="lanes-list" id="lanesList"><div class="empty">Waiting for lane snapshot...</div></div>
+    </article>
+
+    <article class="card">
+      <div class="panel-head">
+        <span class="panel-title">Latency Percentiles &amp; Server Health</span>
+        <span class="panel-stats">Finished requests</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Metric</th><th class="r">Avg</th><th class="r">p50</th><th class="r">p95</th><th class="r">Count</th></tr></thead>
+          <tbody id="latencyBody"><tr><td colspan="5" class="empty">No completed requests yet</td></tr></tbody>
+        </table>
+      </div>
+      <div class="health-strip">
+        <div class="h-cell"><div class="hl">Completed</div><div class="hv num" id="hDone">0</div></div>
+        <div class="h-cell"><div class="hl">Disconnects</div><div class="hv num" id="hDisc">0</div></div>
+        <div class="h-cell"><div class="hl">Preemptions</div><div class="hv num" id="hPreempt">—</div></div>
+      </div>
+    </article>
+  </section>
+
+  <section class="card">
+    <div class="panel-head">
+      <span class="panel-title">Recent Completed Requests (Anonymized — Zero Prompt Text)</span>
+      <span class="panel-stats num" id="recentCount">Last 0 of 24</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Finished</th><th class="r">Prompt</th><th class="r">Cache Hit</th><th class="r">Generated</th>
+            <th class="r">TTFT</th><th class="r">Prefill</th><th class="r">Decode</th><th class="r">MTP Accept</th><th class="r">Total</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="recentBody"><tr><td colspan="11" class="empty">Waiting for completed requests...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
 <script>
-const fields=[['running','Running'],['waiting','Waiting'],['generation_tokens_running','Tokens in flight'],['generation_tokens_total','Tokens finished'],['decode_tokens_per_second','Decode tokens/s'],['prefill_tokens_per_second','Prefill tokens/s'],['decode_rounds_total','Decode rounds']];
-function show(data){const memory=data.memory||{};const values={...data};const cards=fields.map(([k,label])=>'<article class="card"><div class="label">'+label+'</div><div class="value">'+(values[k]??0)+'</div></article>');if(memory.peak!=null)cards.push('<article class="card"><div class="label">Peak memory</div><div class="value">'+memory.peak+'</div></article>');document.querySelector('#stats').innerHTML=cards.join('')}
-async function poll(){try{const r=await fetch('/stats?poll=1');if(r.ok)show(await r.json())}catch(_){}}poll();setInterval(poll,1000)
-</script></body></html>
+const $=id=>document.getElementById(id);
+const MAX_HIST=600;
+const state={
+  hist:[],winSec:120,paused:false,lastOkMs:0,pollMs:0,
+  decodePeak:0,prefillPeak:0,hoverIdx:-1,lastData:null
+};
+
+function fmtInt(n){if(n==null||!isFinite(n))return'—';return Math.round(n).toLocaleString()}
+function fmtCompact(n){
+  if(n==null||!isFinite(n))return'—';
+  const a=Math.abs(n);
+  if(a>=1e6)return(n/1e6).toFixed(2)+'M';
+  if(a>=1e4)return(n/1e3).toFixed(1)+'K';
+  return Math.round(n).toLocaleString();
+}
+function fmtBytes(b){
+  if(b==null||!isFinite(b))return'—';
+  if(b>=1073741824)return(b/1073741824).toFixed(2)+' GiB';
+  if(b>=1048576)return(b/1048576).toFixed(1)+' MiB';
+  if(b>=1024)return(b/1024).toFixed(1)+' KiB';
+  return Math.round(b)+' B';
+}
+function fmtDur(s){
+  if(s==null||!isFinite(s)||s<=0)return'—';
+  if(s<1)return Math.round(s*1000)+' ms';
+  if(s<60)return s.toFixed(s<10?2:1)+' s';
+  const m=Math.floor(s/60),rem=Math.round(s-m*60);
+  return m+'m '+String(rem).padStart(2,'0')+'s';
+}
+function fmtMs(s){
+  if(s==null||!isFinite(s)||s<=0)return'—';
+  return(s*1000).toFixed(1)+' ms';
+}
+function fmtUp(sec){
+  if(sec==null||!isFinite(sec))return'up —';
+  const d=Math.floor(sec/86400),h=Math.floor((sec%86400)/3600),m=Math.floor((sec%3600)/60),s=Math.floor(sec%60);
+  if(d>0)return'up '+d+'d '+h+'h '+m+'m';
+  if(h>0)return'up '+h+'h '+String(m).padStart(2,'0')+'m';
+  return'up '+m+'m '+String(s).padStart(2,'0')+'s';
+}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+function fmtClock(epochS){
+  if(!epochS)return'—';
+  return new Date(epochS*1000).toLocaleTimeString([],{hour12:false});
+}
+
+function applyPrefs(){
+  const theme=localStorage.getItem('tf_dash_theme')||'dark';
+  const size=localStorage.getItem('tf_dash_size')||'standard';
+  document.documentElement.dataset.theme=theme;
+  document.documentElement.dataset.size=size;
+  $('themeBtn').textContent=theme==='dark'?'Light':'Dark';
+  ['Compact','Standard','Large'].forEach(n=>{
+    $('sz'+n).classList.toggle('active',n.toLowerCase()===size);
+  });
+}
+applyPrefs();
+
+$('themeBtn').onclick=()=>{
+  const next=document.documentElement.dataset.theme==='dark'?'light':'dark';
+  localStorage.setItem('tf_dash_theme',next);applyPrefs();renderCharts();
+};
+['Compact','Standard','Large'].forEach(n=>{
+  $('sz'+n).onclick=()=>{localStorage.setItem('tf_dash_size',n.toLowerCase());applyPrefs();renderCharts()};
+});
+$('win2m').onclick=()=>{state.winSec=120;$('win2m').classList.add('active');$('win10m').classList.remove('active');renderCharts()};
+$('win10m').onclick=()=>{state.winSec=600;$('win10m').classList.add('active');$('win2m').classList.remove('active');renderCharts()};
+$('pauseBtn').onclick=()=>{
+  state.paused=!state.paused;
+  $('pauseBtn').textContent=state.paused?'Resume':'Pause';
+  $('pauseBtn').classList.toggle('paused',state.paused);
+};
+$('resetPeakBtn').onclick=async()=>{
+  try{const r=await fetch('/stats?poll=1&reset_peak=1');if(r.ok)handleSnapshot(await r.json(),0)}catch(_){}
+};
+
+function renderChart(containerId,seriesList,opts){
+  const el=$(containerId);
+  const tip=el.querySelector('.chart-tip');
+  const slice=state.hist.slice(-state.winSec);
+  const W=460,H=136,padL=42,padR=8,padT=10,padB=20,pw=W-padL-padR,ph=H-padT-padB;
+  let ymax=opts.minMax||1;
+  for(const s of seriesList)for(const p of slice)if(p[s.key]>ymax)ymax=p[s.key];
+  if(opts.fixedMax&&opts.fixedMax>ymax)ymax=opts.fixedMax;
+  ymax=ymax<=1?1:(ymax<=10?Math.ceil(ymax):Math.ceil(ymax*1.12));
+
+  const xOf=i=>padL+(slice.length<=1?pw:i/(slice.length-1)*pw);
+  const yOf=v=>padT+ph-(Math.max(0,v)/ymax)*ph;
+  const ticks=[0,ymax/2,ymax];
+  let svg=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  for(const t of ticks){
+    const y=yOf(t).toFixed(1);
+    svg+=`<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="var(--grid)" stroke-width="1"/>`;
+    svg+=`<text x="${padL-6}" y="${(+y+3.5).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="10">${opts.fmtTick(t)}</text>`;
+  }
+  if(slice.length===1){
+    const x0=xOf(0).toFixed(1);
+    for(const s of seriesList){
+      const y0=yOf(slice[0][s.key]).toFixed(1);
+      svg+=`<circle cx="${x0}" cy="${y0}" r="3.5" fill="${s.color}" stroke="var(--panel)" stroke-width="1.5"/>`;
+    }
+  }else if(slice.length>=2){
+    for(const s of seriesList){
+      const pts=slice.map((p,i)=>`${xOf(i).toFixed(1)},${yOf(p[s.key]).toFixed(1)}`);
+      if(s.fill){
+        svg+=`<polygon points="${padL},${padT+ph} ${pts.join(' ')} ${xOf(slice.length-1).toFixed(1)},${padT+ph}" fill="${s.fill}"/>`;
+      }
+      svg+=`<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="${s.width||2}" stroke-linejoin="round" stroke-linecap="round"${s.dash?' stroke-dasharray="'+s.dash+'"':''}/>`;
+    }
+    if(state.hoverIdx>=0&&state.hoverIdx<slice.length){
+      const hx=xOf(state.hoverIdx).toFixed(1);
+      svg+=`<line x1="${hx}" y1="${padT}" x2="${hx}" y2="${padT+ph}" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="3,3"/>`;
+      for(const s of seriesList){
+        const hy=yOf(slice[state.hoverIdx][s.key]).toFixed(1);
+        svg+=`<circle cx="${hx}" cy="${hy}" r="3.5" fill="${s.color}" stroke="var(--panel)" stroke-width="1.5"/>`;
+      }
+    }
+  }
+  const t0=slice.length?fmtClock(Math.floor(slice[0].ts/1000)):'—';
+  const t1=slice.length?fmtClock(Math.floor(slice[slice.length-1].ts/1000)):'—';
+  svg+=`<text x="${padL}" y="${H-3}" fill="var(--muted)" font-family="var(--mono)" font-size="10">${t0}</text>`;
+  svg+=`<text x="${W-padR}" y="${H-3}" text-anchor="end" fill="var(--muted)" font-family="var(--mono)" font-size="10">${t1}</text>`;
+  svg+='</svg>';
+
+  const existing=el.querySelector('svg');
+  if(existing)existing.outerHTML=svg;else el.insertAdjacentHTML('afterbegin',svg);
+
+  if(state.hoverIdx>=0&&state.hoverIdx<slice.length){
+    const p=slice[state.hoverIdx];
+    tip.textContent=fmtClock(Math.floor(p.ts/1000))+' • '+seriesList.map(s=>s.label+': '+opts.fmtTip(p[s.key])).join(' | ');
+    tip.classList.add('show');
+  }else{
+    tip.classList.remove('show');
+  }
+}
+
+function wireHover(id){
+  const el=$(id);
+  el.addEventListener('mousemove',e=>{
+    const slice=state.hist.slice(-state.winSec);
+    if(slice.length<2)return;
+    const rect=el.getBoundingClientRect();
+    const leftPx=rect.width*(42/460),rightPx=rect.width*(8/460);
+    const frac=Math.max(0,Math.min(1,(e.clientX-rect.left-leftPx)/Math.max(1,rect.width-leftPx-rightPx)));
+    state.hoverIdx=Math.round(frac*(slice.length-1));
+    renderCharts();
+  });
+  el.addEventListener('mouseleave',()=>{state.hoverIdx=-1;renderCharts()});
+}
+['chartDecode','chartPrefill','chartLanes'].forEach(wireHover);
+
+function renderCharts(){
+  const slice=state.hist.slice(-state.winSec);
+  const avg=k=>slice.length?slice.reduce((a,p)=>a+p[k],0)/slice.length:0;
+  const max=k=>slice.length?slice.reduce((a,p)=>Math.max(a,p[k]),0):0;
+  $('chDecAvg').textContent=avg('dec').toFixed(1);
+  $('chDecPeak').textContent=max('dec').toFixed(1);
+  $('chPreAvg').textContent=Math.round(avg('pre')).toLocaleString();
+  $('chPrePeak').textContent=Math.round(max('pre')).toLocaleString();
+  $('chRunPeak').textContent=Math.round(max('run'));
+  $('chWaitPeak').textContent=Math.round(max('wait'));
+
+  const maxBatch=(state.lastData&&state.lastData.server&&state.lastData.server.max_batch_size)||8;
+  renderChart('chartDecode',[{key:'dec',label:'Dec',color:'var(--emerald)',fill:'var(--emerald-bg)'}],{minMax:10,fmtTick:v=>v.toFixed(0),fmtTip:v=>v.toFixed(1)+' tok/s'});
+  renderChart('chartPrefill',[{key:'pre',label:'Pre',color:'var(--cyan)',fill:'var(--cyan-bg)'}],{minMax:100,fmtTick:v=>fmtCompact(v),fmtTip:v=>Math.round(v).toLocaleString()+' tok/s'});
+  renderChart('chartLanes',[
+    {key:'run',label:'Run',color:'var(--violet)',fill:'var(--violet-bg)'},
+    {key:'wait',label:'Wait',color:'var(--amber)',dash:'4,3',width:1.8}
+  ],{fixedMax:maxBatch,minMax:maxBatch,fmtTick:v=>Math.round(v),fmtTip:v=>Math.round(v)});
+}
+
+function show(data){
+  state.lastData=data;
+  const srv=data.server||{};
+  const memory=data.memory||{};
+  const counters=data.counters||{};
+  const latency=data.latency||{};
+  const lanes=Array.isArray(data.lanes)?data.lanes:[];
+  const recent=Array.isArray(data.recent)?data.recent:[];
+
+  // Header & status
+  $('modelName').textContent=srv.model||'TensorFold Dashboard';
+  const st=srv.status||'ok';
+  const pill=$('statusPill');
+  pill.className='status-pill '+(st==='failed'?'err':(st==='warming'?'warn':'live'));
+  $('statusText').textContent=st==='failed'?'Failed':(st==='warming'?'Warming':'Live');
+  $('ctxChip').textContent=(srv.context_length?fmtCompact(srv.context_length):'—')+' ctx';
+  $('laneChip').textContent=(srv.max_batch_size||lanes.length||'—')+' lanes';
+  $('uptimeChip').textContent=fmtUp(srv.uptime_seconds);
+  $('visionChip').style.display=srv.vision?'inline-flex':'none';
+  $('visionChip').classList.toggle('on',!!srv.vision);
+  $('thinkChip').style.display=srv.thinking?'inline-flex':'none';
+  $('draftChip').style.display=srv.drafts?'inline-flex':'none';
+  $('pollMeta').textContent='Poll '+state.pollMs+'ms • '+fmtClock(Math.floor(Date.now()/1000));
+
+  // KPIs (preserve legacy field lookups for backward compatibility)
+  const dec=Number(data.decode_tokens_per_second||0);
+  const pre=Number(data.prefill_tokens_per_second||0);
+  if(dec>state.decodePeak)state.decodePeak=dec;
+  if(pre>state.prefillPeak)state.prefillPeak=pre;
+  const running=Number(data.running||0);
+  const waiting=Number(data.waiting||0);
+  const inFlight=Number(data.generation_tokens_running||0);
+  const promptTot=Number(data.prompt_tokens_total||0);
+  const cachedTot=Number(counters.prompt_cached_tokens_total||0);
+  const genTot=Number(data.generation_tokens_total||0);
+  const drafted=Number(data.mtp_drafted_total||0);
+  const accepted=Number(data.mtp_accepted_total||0);
+  const rounds=Number(data.decode_rounds_total||0);
+
+  $('kpiDecode').textContent=dec.toFixed(1)+' tok/s';
+  $('kpiDecodePeak').textContent=state.decodePeak.toFixed(1);
+  $('kpiRounds').textContent=fmtCompact(rounds);
+  $('kpiTpot').textContent=(latency.tpot&&latency.tpot.count>0)?(latency.tpot.avg*1000).toFixed(1)+' ms/tok':'— ms/tok';
+
+  $('kpiPrefill').textContent=Math.round(pre).toLocaleString()+' tok/s';
+  $('kpiPrefillPeak').textContent=Math.round(state.prefillPeak).toLocaleString();
+  $('kpiPromptTot').textContent=fmtCompact(promptTot)+' tok';
+  $('kpiTtftAvg').textContent=(latency.ttft&&latency.ttft.count>0)?'TTFT '+fmtDur(latency.ttft.avg):'TTFT —';
+
+  $('kpiLanes').textContent=running+' / '+(srv.max_batch_size||lanes.length||0);
+  const wPill=$('kpiWaiting');
+  wPill.textContent=waiting+' waiting';
+  wPill.className='pill-sm num'+(waiting>0?' warn':'');
+  $('kpiInFlight').textContent=fmtCompact(inFlight)+' tok';
+  $('kpiConns').textContent=fmtInt(srv.open_connections!=null?srv.open_connections:running);
+
+  $('kpiMemActive').textContent=memory.active!=null?fmtBytes(memory.active):'—';
+  $('kpiMemPeak').textContent=memory.peak!=null?fmtBytes(memory.peak):'—';
+  $('kpiMemCache').textContent=memory.cache!=null?fmtBytes(memory.cache):'—';
+
+  $('kpiMtpRate').textContent=drafted>0?((accepted/drafted)*100).toFixed(1)+'%':'—';
+  $('kpiTokRound').textContent=rounds>0?(genTot/rounds).toFixed(2)+' tok/rnd':'— tok/rnd';
+  $('kpiMtpAcc').textContent=fmtCompact(accepted);
+  $('kpiMtpDrf').textContent=fmtCompact(drafted);
+
+  $('kpiGenTot').textContent=fmtCompact(genTot)+' tok';
+  const cachePct=promptTot>0?(cachedTot/promptTot)*100:0;
+  const cPill=$('kpiCacheHit');
+  cPill.textContent=promptTot>0?'Cache '+cachePct.toFixed(1)+'%':'Cache —';
+  cPill.className='pill-sm num'+(cachePct>=25?' good':'');
+  $('kpiReqsDone').textContent=fmtInt(counters.requests_completed||0)+' req';
+  $('kpiCachedTot').textContent=fmtCompact(cachedTot);
+
+  // Per-Lane KV Occupancy
+  const ctx=srv.context_length||0;
+  const activeCount=lanes.filter(l=>l.active).length;
+  const heldTot=lanes.reduce((a,l)=>a+(l.tokens||0),0);
+  $('lanesSummary').textContent=activeCount+' active • '+fmtCompact(heldTot)+' tok held';
+  if(lanes.length){
+    $('lanesList').innerHTML=lanes.map(l=>{
+      const pct=(l.ratio||0)*100;
+      const cls=pct>=85?'high':(pct>=60?'warn':'');
+      const w=l.active?Math.max(1.5,Math.min(100,pct)):0;
+      return `<div class="lane-row">
+        <span class="lane-name num">Lane ${l.id}</span>
+        <span class="lane-state ${l.active?'active':''}">${l.active?'Active':'Idle'}</span>
+        <div class="bar-track"><div class="bar-fill ${cls}" style="width:${w.toFixed(2)}%"></div></div>
+        <span class="lane-meta num"><strong>${fmtCompact(l.tokens||0)}</strong> (${pct.toFixed(ctx>0?1:0)}%)</span>
+      </div>`;
+    }).join('');
+  }
+
+  // Latency Percentiles
+  const latRows=[
+    ['TTFT (First Token)',latency.ttft,fmtDur],
+    ['TPOT (Per Token)',latency.tpot,fmtMs],
+    ['Prefill Pass',latency.prefill,fmtDur],
+    ['Decode Phase',latency.decode,fmtDur],
+    ['End-to-End',latency.e2e,fmtDur],
+  ];
+  $('latencyBody').innerHTML=latRows.map(([name,h,fmt])=>{
+    const c=h&&h.count?h.count:0;
+    return `<tr>
+      <td>${name}</td>
+      <td class="r num">${c?fmt(h.avg):'—'}</td>
+      <td class="r num">${c?fmt(h.p50):'—'}</td>
+      <td class="r num">${c?fmt(h.p95):'—'}</td>
+      <td class="r num">${fmtInt(c)}</td>
+    </tr>`;
+  }).join('');
+
+  $('hDone').textContent=fmtInt(counters.requests_completed||0);
+  $('hDisc').textContent=fmtInt(counters.client_disconnections_total||0);
+  $('hPreempt').textContent=counters.preemptions_total!=null?fmtInt(counters.preemptions_total):'—';
+
+  // Recent Requests Table (Anonymized)
+  $('recentCount').textContent='Last '+recent.length+' of 24';
+  if(!recent.length){
+    $('recentBody').innerHTML='<tr><td colspan="11" class="empty">Waiting for completed requests...</td></tr>';
+  }else{
+    $('recentBody').innerHTML=recent.map(r=>{
+      const pTok=r.prompt_tokens||0,cTok=r.cached_tokens||0,gTok=r.generated_tokens||0;
+      const uncached=Math.max(0,pTok-cTok);
+      const hitPct=pTok>0?(cTok/pTok)*100:0;
+      const preTps=(r.prefill_s>0&&uncached>0)?Math.round(uncached/r.prefill_s):null;
+      const decTps=(r.decode_s>0&&gTok>1)?((gTok-1)/r.decode_s):null;
+      const mtpPct=r.drafted>0?((r.accepted/r.drafted)*100).toFixed(0)+'%':'—';
+      const rCls=r.reason==='stop'?'good':(r.reason==='length'?'warn':'err');
+      return `<tr>
+        <td class="num">#${r.seq}</td>
+        <td class="num">${fmtClock(r.finished_epoch_s)}</td>
+        <td class="r num">${fmtInt(pTok)}</td>
+        <td class="r num">${cTok>0?`<span class="pill-sm good">${hitPct.toFixed(0)}%</span>`:'—'}</td>
+        <td class="r num">${fmtInt(gTok)}</td>
+        <td class="r num">${fmtDur(r.ttft_s)}</td>
+        <td class="r num">${preTps!=null?preTps.toLocaleString()+' tok/s':'—'}</td>
+        <td class="r num">${decTps!=null?decTps.toFixed(1)+' tok/s':'—'}</td>
+        <td class="r num">${mtpPct}</td>
+        <td class="r num">${fmtDur(r.latency_s)}</td>
+        <td><span class="pill-sm ${rCls}">${esc(r.reason||'ok')}</span></td>
+      </tr>`;
+    }).join('');
+  }
+}
+
+function handleSnapshot(data,elapsedMs){
+  state.lastOkMs=Date.now();
+  state.pollMs=Math.round(elapsedMs);
+  $('connBanner').classList.remove('show');
+  state.hist.push({
+    ts:Date.now(),
+    dec:Number(data.decode_tokens_per_second||0),
+    pre:Number(data.prefill_tokens_per_second||0),
+    run:Number(data.running||0),
+    wait:Number(data.waiting||0),
+  });
+  if(state.hist.length>MAX_HIST)state.hist.shift();
+  show(data);
+  renderCharts();
+}
+
+async function poll(){
+  if(state.paused)return;
+  const t0=performance.now();
+  try{
+    const r=await fetch('/stats?poll=1',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    handleSnapshot(await r.json(),performance.now()-t0);
+  }catch(_){
+    const pill=$('statusPill');
+    pill.className='status-pill warn';
+    $('statusText').textContent='Reconnecting';
+    $('connBanner').classList.add('show');
+    if(state.lastOkMs)$('bannerAge').textContent='Last update '+Math.round((Date.now()-state.lastOkMs)/1000)+'s ago';
+  }
+}
+poll();
+setInterval(poll,1000);
+</script>
+</body>
+</html>

@@ -91,7 +91,7 @@ fn imageAndSymbols(r: *Receipt, e: *const Env) !void {
     try gpu.checkImage(&kit.image, kit.arch);
     for ([_][:0]const u8{ "tf_smoke_probe", "tf_smoke_step", "tf_smoke_wait_write", "tf_smoke_store_word", "tf_smoke_wave", "tf_smoke_xor", "tf_smoke_read_table", "tf_smoke_f16x2_lanes" }) |n| _ = try e.f(n);
     const g = try e.m.global("tf_smoke_table");
-    r.note("raw ELF gfx1151 {d} bytes, 7 kernels found, global {d} bytes", .{ kit.image.len, g.len });
+    r.note("raw ELF gfx1151 {d} bytes, 9 kernels found, global {d} bytes", .{ kit.image.len, g.len });
     try r.expect(g.len == 16, "global size {d}", .{g.len});
     const absent = e.m.function("tf_smoke_absent");
     try r.expect(errIs(absent, error.NotFound) or errIs(absent, error.NoKernelImage), "absent symbol was found", .{});

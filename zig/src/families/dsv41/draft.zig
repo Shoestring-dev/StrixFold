@@ -365,7 +365,7 @@ pub const Drafter = struct {
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
-        dr.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.take(e.world * R * d * 2) else 0;
+        dr.g_bf16 = if (e.coll_bf16 and two2d(e) == null) try a.takeComm(e.world * R * d * 2) else 0;
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
         {
@@ -689,9 +689,18 @@ pub const Drafter = struct {
         const rank = c.markov_rank;
         if (t.aux) |ax| if (ax.draft_hip) if (ax.draft_conf) |dc| {
             try tri_markov.draftConf(t, dc, .{
-                .xc = dr.xc, .emb = dr.ds.markov_embed, .tok = dr.out, .confw = dr.confw, .out = dr.conf,
-                .d = @intCast(d), .rank = @intCast(rank), .block = @intCast(n), .steps = @intCast(steps),
-                .ts = @intCast(ts), .n_streams = @intCast(N), .vocab = @intCast(c.vocab),
+                .xc = dr.xc,
+                .emb = dr.ds.markov_embed,
+                .tok = dr.out,
+                .confw = dr.confw,
+                .out = dr.conf,
+                .d = @intCast(d),
+                .rank = @intCast(rank),
+                .block = @intCast(n),
+                .steps = @intCast(steps),
+                .ts = @intCast(ts),
+                .n_streams = @intCast(N),
+                .vocab = @intCast(c.vocab),
             });
             return;
         };

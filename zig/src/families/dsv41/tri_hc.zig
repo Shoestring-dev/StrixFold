@@ -142,10 +142,10 @@ fn sinkhorn(t: Tri, part: u64, base: u64, scale: u64, pre_out: u64, post: u64, c
 fn fused(t: Tri, x: u64, fn_w: u64, part: u64, cnt: u64, base: u64, scale: u64, pre_in: u64, norm_w: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize) !void {
     const rb = hcRb(rows);
     try runRows(t, "_hc_fused", .{ tri.cdiv(rows, rb), hc_blocks + 1, 3 }, &.{
-        p("X", "*bf16", x),             p("FN", "*fp32", fn_w),          p("PART", "*fp32", part),         p("CNT", "*i32", cnt),
-        p("BASE", "*fp32", base),       p("SCALE", "*fp32", scale),      p("PRE_IN", "*fp32", pre_in),     p("NW", "*bf16", norm_w),
-        p("OUT", "*bf16", out),         p("PRE_OUT", "*fp32", pre_out),  p("POST", "*fp32", post),         p("COMB", "*fp32", comb),
-        aot.float("eps", eps),          aot.float("hc_eps", hc_eps),
+        p("X", "*bf16", x),       p("FN", "*fp32", fn_w),         p("PART", "*fp32", part),     p("CNT", "*i32", cnt),
+        p("BASE", "*fp32", base), p("SCALE", "*fp32", scale),     p("PRE_IN", "*fp32", pre_in), p("NW", "*bf16", norm_w),
+        p("OUT", "*bf16", out),   p("PRE_OUT", "*fp32", pre_out), p("POST", "*fp32", post),     p("COMB", "*fp32", comb),
+        aot.float("eps", eps),    aot.float("hc_eps", hc_eps),
     }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("NB", hc_blocks), ci("SUB", 128), ci("MB", 8), ci("RB", rb), ci("ITERS", iters), ci("BLOCK", 1024), ci("SST", 1) }, rows);
 }
 
@@ -214,7 +214,26 @@ pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64,
 
 /// hc_pre_pf: hc_pre's outputs for a prompt chunk (the same bits): hcMixPf, then hc_pre's finish of what it returns.
 pub fn hcPrePf(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, posted: ?Posted, rows: usize, d: usize) !u64 {
+    if (t.aux) |x| if (x.hc_mix) |fm| if (x.hc_finish) |ff| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1 and (if (posted) |ps| ps.world <= 2 else true)) {
+        // MALL-hot handoff: aux.hc_mix_pf writes pre-collapsed cc into OUT while xo is in registers (flags bit 1);
+        // aux.hc_finish then reads 21 MB MALL-hot OUT instead of 83.9 MB DRAM X (flags bit 0), 0-ULP exact.
+        var ma: tri_aux.HcMixArgs = .{ .x = h, .xo = h, .g = h, .post = part, .comb = part, .@"fn" = fn_w, .part = part, .rs = 0, .rows = @intCast(rows), .world = 1, .flags = 2, .pre_in = pre_in, .out = out };
+        const src = if (posted) |ps| blk: {
+            std.debug.assert(ps.h_out != h);
+            ma = .{ .x = h, .xo = ps.h_out, .g = ps.gathered, .post = post, .comb = comb, .@"fn" = fn_w, .part = part, .rs = @intCast(rows * d), .rows = @intCast(rows), .world = @intCast(ps.world), .flags = 3, .pre_in = pre_in, .out = out };
+            break :blk ps.h_out;
+        } else h;
+        try t.runHip("aux.hc_mix_pf", fm, tri_aux.hcGrid(rows), ma);
+        const fa: tri_aux.HcFinishArgs = .{ .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters), .flags = 1 };
+        try t.runHip("aux.hc_finish", ff, .{ u(rows), 1, 1 }, fa);
+        return src;
+    };
     const src = try hcMixPf(t, h, fn_w, part, posted, post, comb, rows, d);
+    if (t.aux) |x| if (x.hc_finish) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and iters >= 1) {
+        const a: tri_aux.HcFinishArgs = .{ .x = src, .part = part, .base = base, .scale = scale, .pre_in = pre_in, .nw = norm_w, .out = out, .pre_out = pre_out, .post = post, .comb = comb, .eps = eps, .hc_eps = hc_eps, .rows = @intCast(rows), .iters = @intCast(iters) };
+        try t.runHip("aux.hc_finish", f, .{ u(rows), 1, 1 }, a);
+        return src;
+    };
     try t.run("_hc_finish", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024) });
     return src;
 }
@@ -379,8 +398,8 @@ test "TF_HC_FUSE: hc_dots' finish, mixes and Sinkhorn as one launch on this stre
     try std.testing.expectEqual(tri.cdiv(3, 3), log.items.items[1].grid[0]);
     try std.testing.expectEqual(@as(u32, hc_blocks + 1), log.items.items[1].grid[1]);
     try expectLog(&log, &.{ "_hc_post_only", "_hc_fused" }, &.{
-        .{ 0, "XO", ps.h_out }, .{ 1, "X", ps.h_out }, .{ 1, "FN", stand(5) }, .{ 1, "PART", part }, .{ 1, "CNT", stand(14) },
-        .{ 1, "SCALE", stand(6) }, .{ 1, "BASE", stand(7) }, .{ 1, "PRE_IN", stand(8) }, .{ 1, "NW", stand(9) }, .{ 1, "OUT", stand(10) },
+        .{ 0, "XO", ps.h_out },       .{ 1, "X", ps.h_out },     .{ 1, "FN", stand(5) },     .{ 1, "PART", part },   .{ 1, "CNT", stand(14) },
+        .{ 1, "SCALE", stand(6) },    .{ 1, "BASE", stand(7) },  .{ 1, "PRE_IN", stand(8) }, .{ 1, "NW", stand(9) }, .{ 1, "OUT", stand(10) },
         .{ 1, "PRE_OUT", stand(11) }, .{ 1, "POST", stand(12) }, .{ 1, "COMB", stand(13) },
     });
     // no counters (the drafter's rounds, a test's side): the three launches as before, though the switch is on

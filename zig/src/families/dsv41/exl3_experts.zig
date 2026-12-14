@@ -139,9 +139,12 @@ pub const Pf = struct {
     count: gpu.Function,
     place: gpu.Function,
     rot: gpu.Function,
+    rot_jobs: ?gpu.Function = null,
     combine: gpu.Function,
+    combine_range: ?gpu.Function = null,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
     down: [2][17]?gpu.Function = @splat(@splat(null)),
+    down_atomic: [2][17]?gpu.Function = @splat(@splat(null)),
 };
 
 /// exl3.pf_experts' one by-value argument (abi.h tf_ds_exl3_pf_args).
@@ -226,11 +229,41 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     const can_compact = e <= 512 and maxjobs <= 1000 and (masks[0] & ~compact_mask) == 0 and (masks[1] & ~compact_mask) == 0;
     var plan: PfPlan = .{
         .args = .{
-            .gate_ptr = ex.gate_ptr, .up_ptr = ex.up_ptr, .down_ptr = ex.down_ptr, .gate_k2 = ex.gate_k2, .up_k2 = ex.up_k2, .down_k2 = ex.down_k2,
-            .suh_g = ex.suh_g, .suh_u = ex.suh_u, .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .svh_d = ex.svh_d,
-            .x = x, .ids = pick, .wts = wts, .xg = sc.xg, .xu = sc.xu, .xd = sc.xd, .z = sc.z, .order = sc.order, .jobs = sc.jobs, .meta = sc.meta, .out = out,
-            .r = @intCast(r), .slots = @intCast(slots), .e = @intCast(e), .d = @intCast(d), .i = @intCast(i), .ldx = @intCast(x_stride), .ldo = @intCast(d),
-            .maxjobs = @intCast(maxjobs), .nmax = @intCast(nm), .accumulate = 0, .limit = limit, .x_fmt = 1 | (@as(u32, @intFromBool(ex.strips)) << 1),
+            .gate_ptr = ex.gate_ptr,
+            .up_ptr = ex.up_ptr,
+            .down_ptr = ex.down_ptr,
+            .gate_k2 = ex.gate_k2,
+            .up_k2 = ex.up_k2,
+            .down_k2 = ex.down_k2,
+            .suh_g = ex.suh_g,
+            .suh_u = ex.suh_u,
+            .svh_g = ex.svh_g,
+            .svh_u = ex.svh_u,
+            .suh_d = ex.suh_d,
+            .svh_d = ex.svh_d,
+            .x = x,
+            .ids = pick,
+            .wts = wts,
+            .xg = sc.xg,
+            .xu = sc.xu,
+            .xd = sc.xd,
+            .z = sc.z,
+            .order = sc.order,
+            .jobs = sc.jobs,
+            .meta = sc.meta,
+            .out = out,
+            .r = @intCast(r),
+            .slots = @intCast(slots),
+            .e = @intCast(e),
+            .d = @intCast(d),
+            .i = @intCast(i),
+            .ldx = @intCast(x_stride),
+            .ldo = @intCast(d),
+            .maxjobs = @intCast(maxjobs),
+            .nmax = @intCast(nm),
+            .accumulate = 0,
+            .limit = limit,
+            .x_fmt = 1 | (@as(u32, @intFromBool(ex.strips)) << 1),
         },
         .nm = if (nm == 128) 1 else 0,
         .grids = .{ 1, (e + 7) / 8, p, @min((r * (d / 4) + 255) / 256, 8192) },
@@ -254,16 +287,66 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 
 /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    try promptPfPrefix(pf, s, plan);
+    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+/// Fused atomic down path (default on for TP2 HIP): zeroes `out` once and runs down_atomic directly into
+/// `out[tok, d]`, eliminating the z[pick, d] DRAM round-trip and combine launch.
+pub fn promptPfAtomic(d_drv: *const gpu.Driver, pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    const i: usize = plan.args.i;
+    const d: usize = plan.args.d;
+    for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
+    for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down_atomic[plan.nm][k2] orelse return error.MissingKernel;
+    if (plan.args.accumulate == 0) {
+        try gpu.fill32Async(d_drv, s.handle, plan.args.out, 0, @as(usize, plan.args.r) * d);
+    }
+    try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
+    try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
+    if (pf.rot_jobs) |rj| {
+        const gtiles = (d / 128 + 7) / 8;
+        try pfLaunch(rj, s, @as(usize, plan.args.maxjobs) * gtiles, 256, plan.args);
+    } else {
+        try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    }
+    for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
+    for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down_atomic[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
+}
+
+pub fn promptAtomic(d_drv: *const gpu.Driver, k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !bool {
+    if (r < exact_rows or r > sc.rows) return false;
+    const pf = if (k.pf) |*xpf| xpf else return false;
+    const plan = pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit) orelse return false;
+    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down_atomic[plan.nm][k2] == null) return false;
+    try promptPfAtomic(d_drv, pf, s, plan);
+    return true;
+}
+
+pub fn promptPfPrefix(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
     for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
-    try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    if (pf.rot_jobs) |rj| {
+        const gtiles = (d / 128 + 7) / 8;
+        try pfLaunch(rj, s, @as(usize, plan.args.maxjobs) * gtiles, 256, plan.args);
+    } else {
+        try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    }
     for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
     for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
-    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+pub fn promptPfRange(pf: *const Pf, s: gpu.Stream, plan: PfPlan, first: usize, rows: usize) !void {
+    if (rows == 0 or first > plan.args.r or rows > plan.args.r - first) return error.UnsupportedShape;
+    var a: gpu.Args = .{};
+    a.add(plan.args);
+    a.add(@as(u32, @intCast(first)));
+    a.add(@as(u32, @intCast(rows)));
+    const blocks = @min(@as(usize, 4096), (rows * @as(usize, plan.args.d) / 4 + 255) / 256);
+    try launch(pf.combine_range orelse return error.MissingKernel, s, .{ blocks, 1, 1 }, 256, &a);
 }
 
 fn pfLaunch(f: gpu.Function, s: gpu.Stream, blocks: usize, threads: usize, args: PfArgs) !void {

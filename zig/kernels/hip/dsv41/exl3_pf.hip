@@ -605,14 +605,19 @@ __device__ __forceinline__ void kloop3(const AS1 uint32_t* wbase, size_t kstride
             if (v % KC == 0) A.load(abase, abase1, ald, n, min(c + 1, NCH - 1), tid);
             const f16x16 b0 = load_b(bd, 0, col), b1 = load_b(bd, 1, col);
             const _Float16* arow = as + (c & 1) * BUF + ((size_t) aproj * NMAX + col) * AW + (v % KC) * 16;
-            f16x16 af[RB];
             #pragma unroll
-            for (int rb = 0; rb < RB; ++rb) af[rb] = load_afrag(arow + rb * 16 * AW);
-            #pragma unroll
-            for (int rb = 0; rb < RB; ++rb)
+            for (int rb = 0; rb < RB; rb += 2)
             {
-                acc[0][rb] = wmma(af[rb], b0, acc[0][rb]);
-                acc[1][rb] = wmma(af[rb], b1, acc[1][rb]);
+                const f16x16 af0 = load_afrag(arow + rb * 16 * AW);
+                acc[0][rb] = wmma(af0, b0, acc[0][rb]);
+                acc[1][rb] = wmma(af0, b1, acc[1][rb]);
+                if (rb + 1 < RB)
+                {
+                    const f16x16 af1 = load_afrag(arow + (rb + 1) * 16 * AW);
+                    acc[0][rb + 1] = wmma(af1, b0, acc[0][rb + 1]);
+                    acc[1][rb + 1] = wmma(af1, b1, acc[1][rb + 1]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
             }
             R[(v + 1) & 3].decode_store(lr, bd);   // k tile kt + 1 (LDS is in order per wave: kt's B reads first)
             R[(v + 1) & 3].load(wbase + (size_t) min(kt + 5, KT - 1) * kstride, lr);
@@ -784,7 +789,7 @@ __device__ void gu_body(const MoeView& a)
 // Down: block = (job, pair of 128-column strips of H). Wave w owns column tiles 2w, 2w+1 of the
 // pair (strip pair*2 + w/4). A = act rows of the job (sorted positions). Epilogue: H128 * svh into
 // ypart[assignment] (fp32).
-template <int K, int NM>
+template <int K, int NM, bool ATOMIC = false>
 __device__ void down_body(const MoeView& a)
 {
     constexpr int TW = 8 * K, NMAX = NM, RBM = NM / 16;
@@ -794,6 +799,7 @@ __device__ void down_body(const MoeView& a)
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
     __shared__ __attribute__((aligned(16))) uint32_t sts[8][Raw2<K>::ST_W];
     __shared__ int s_asg[NMAX];
+    __shared__ float s_wt[ATOMIC ? NMAX : 1];
     float (*cz)[2][CZW] = reinterpret_cast<float (*)[2][CZW]>(smem);   // [row][strip][col]
 
     const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
@@ -817,7 +823,22 @@ __device__ void down_body(const MoeView& a)
     if (a.k2d && gp<const int>(a.k2d)[jb.e] != 2 * K) return;   // another launch's bits
     const int n = jb.n, RB = (n + 15) >> 4;
     const Ex ep = expert(a, jb.e);
-    if (tid < NMAX) s_asg[tid] = tid < n ? gp<const int>(a.order)[jb.first + tid] : -1;
+    if (tid < NMAX)
+    {
+        if (tid < n)
+        {
+            const int asg = gp<const int>(a.order)[jb.first + tid];
+            if constexpr (ATOMIC)
+            {
+                s_asg[tid] = asg / (int) a.topk;
+                s_wt[tid] = a.engine ? gp<const float>(a.wts)[asg] : 1.0f;
+            }
+            else
+                s_asg[tid] = asg;
+        }
+        else
+            s_asg[tid] = -1;
+    }
 
     const int NT = (int) (a.H / 16), KT = (int) (a.I / 16);
     const int dstrip = sp * 2 + (wave >> 2);
@@ -869,13 +890,26 @@ __device__ void down_body(const MoeView& a)
                 for (int q = 0; q < 4; ++q) v[q] = cz[i][s2][lane * 4 + q];
                 fwht128(v, lane);
                 const h4 dsv4 = s2 ? dsv1 : dsv0;
-                AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
-                *reinterpret_cast<AS1 f32x4*>(out) = (f32x4) {
+                const f32x4 zv = (f32x4) {
                     v[0] * (HAD_SCALE * (float) dsv4[0]),
                     v[1] * (HAD_SCALE * (float) dsv4[1]),
                     v[2] * (HAD_SCALE * (float) dsv4[2]),
                     v[3] * (HAD_SCALE * (float) dsv4[3]),
                 };
+                if constexpr (ATOMIC)
+                {
+                    const int tok = s_asg[row];
+                    const float w = s_wt[row];
+                    AS1 float* out = gp<float>(a.y) + (size_t) tok * a.ldy + sp * 256 + s2 * 128 + lane * 4;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        __builtin_amdgcn_global_atomic_fadd_f32(out + q, zv[q] * w);
+                }
+                else
+                {
+                    AS1 float* out = gp<float>(a.ypart) + (size_t) s_asg[row] * a.H + sp * 256 + s2 * 128 + lane * 4;
+                    __builtin_nontemporal_store(zv, reinterpret_cast<AS1 f32x4*>(out));
+                }
             }
         }
         lds_barrier();
@@ -1077,18 +1111,74 @@ __device__ void rot_body(const MoeView& a)
     }
 }
 
+// Job-tiled input rotation (grid = maxjobs * ((H/128 + 7) / 8), gtile outer so each sweep touches 1/5th of x in L2):
+// each WG holds suh_g/suh_u in registers across all rows of a job and streams xg/xu non-temporally to avoid MALL eviction.
+__device__ void rot_jobs_body(const MoeView& a)
+{
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int mj = (int) a.maxjobs;
+    const int gtile = (int) blockIdx.x / mj, job = (int) blockIdx.x % mj;
+    const Job jb = load_job(a, job);
+    if (jb.n == 0) return;
+    __shared__ int s_row[128];
+    if (tid < jb.n) s_row[tid] = gp<const int>(a.order)[jb.first + tid] / (int) a.topk;
+    lds_barrier();
+    const int G = (int) (a.H / 128);
+    const int g = gtile * 8 + wave;
+    if (g >= G) return;
+    const Ex ep = expert(a, jb.e);
+    const int k = g * 128 + lane * 4;
+    const h4 gs4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(ep.gs) + k);
+    const h4 us4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(ep.us) + k);
+    const float gsf[4] = {(float) gs4[0], (float) gs4[1], (float) gs4[2], (float) gs4[3]};
+    const float usf[4] = {(float) us4[0], (float) us4[1], (float) us4[2], (float) us4[3]};
+    typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+    for (int i = 0; i < jb.n; ++i)
+    {
+        const size_t xrow = (size_t) s_row[i] * a.ldx;
+        const size_t p = (size_t) (jb.first + i);
+        float vg[4], vu[4], xv4[4];
+        if (a.xbf16)
+        {
+            const u32x2 raw = *reinterpret_cast<const AS1 u32x2*>(gp<const uint16_t>(a.x) + xrow + k);
+            xv4[0] = __builtin_bit_cast(float, raw.x << 16); xv4[1] = __builtin_bit_cast(float, raw.x & 0xffff0000u);   // bitcast-ok: bf16 bits widened to fp32, u32 to float
+            xv4[2] = __builtin_bit_cast(float, raw.y << 16); xv4[3] = __builtin_bit_cast(float, raw.y & 0xffff0000u);   // bitcast-ok: bf16 bits widened to fp32, u32 to float
+        }
+        else
+        {
+            const h4 xh4 = *reinterpret_cast<const AS1 h4*>(gp<const _Float16>(a.x) + xrow + k);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) xv4[q] = (float) xh4[q];
+        }
+        #pragma unroll
+        for (int q = 0; q < 4; ++q)
+        {
+            vg[q] = xv4[q] * gsf[q];
+            vu[q] = xv4[q] * usf[q];
+        }
+        fwht128(vg, lane);
+        fwht128(vu, lane);
+        const h4 out_g = (h4) {sat_f16(vg[0] * HAD_SCALE), sat_f16(vg[1] * HAD_SCALE), sat_f16(vg[2] * HAD_SCALE), sat_f16(vg[3] * HAD_SCALE)};
+        const h4 out_u = (h4) {sat_f16(vu[0] * HAD_SCALE), sat_f16(vu[1] * HAD_SCALE), sat_f16(vu[2] * HAD_SCALE), sat_f16(vu[3] * HAD_SCALE)};
+        AS1 _Float16* og = gp<_Float16>(a.xg) + p * a.xld + k;
+        AS1 _Float16* ou = gp<_Float16>(a.xu) + p * a.xld + k;
+        __builtin_nontemporal_store(out_g, reinterpret_cast<AS1 h4*>(og));
+        __builtin_nontemporal_store(out_u, reinterpret_cast<AS1 h4*>(ou));
+    }
+}
+
 // Combine: y[r] = (y[r] if accumulate else 0) then, over the row's slots in slot order (slots with
 // an expert outside [0, E) skipped): table form y += ypart (weight already applied before w2, as
 // w_moe.hip), engine form y = fma(w, ypart, y). One thread per 4 columns (16-byte accesses).
-__device__ void combine_body(const MoeView& a)
+__device__ void combine_range_body(const MoeView& a, int first, int rows)
 {
     const int H4 = (int) (a.H / 4);
-    const size_t total = (size_t) a.rows * H4;
+    const size_t total = (size_t) rows * H4;
     const AS1 int* sel = gp<const int>(a.sel);
     const AS1 float* wts = gp<const float>(a.wts);
     for (size_t i = (size_t) blockIdx.x * 256 + threadIdx.x; i < total; i += (size_t) gridDim.x * 256)
     {
-        const int r = (int) (i / H4), c = (int) (i % H4) * 4;
+        const int r = first + (int) (i / H4), c = (int) (i % H4) * 4;
         AS1 f32x4* yo = reinterpret_cast<AS1 f32x4*>(gp<float>(a.y) + (size_t) r * a.ldy + c);
         f32x4 s = a.accumulate ? *yo : (f32x4) {0, 0, 0, 0};
         for (int k = 0; k < (int) a.topk; ++k)
@@ -1096,7 +1186,7 @@ __device__ void combine_body(const MoeView& a)
             const int asg = r * (int) a.topk + k;
             const int e = sel[asg];
             if (e < 0 || e >= (int) a.E) continue;
-            const f32x4 y = *reinterpret_cast<const AS1 f32x4*>(gp<const float>(a.ypart) + (size_t) asg * a.H + c);
+            const f32x4 y = __builtin_nontemporal_load(reinterpret_cast<const AS1 f32x4*>(gp<const float>(a.ypart) + (size_t) asg * a.H + c));
             if (a.engine)
             {
                 const float w = wts[asg];
@@ -1109,20 +1199,33 @@ __device__ void combine_body(const MoeView& a)
     }
 }
 
+__device__ void combine_body(const MoeView& a) { combine_range_body(a, 0, (int) a.rows); }
+
 } // namespace pfmoe
 
 // ---- the kit's entries (abi.h tf_ds_exl3_pf_args; registry.json exl3.pf_experts.*: gu / down by {k2, cb, nm}) ----
 extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(tf_ds_exl3_pf_args a) { pfmoe::count_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot_jobs(tf_ds_exl3_pf_args a) { pfmoe::rot_jobs_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine_range(tf_ds_exl3_pf_args a, unsigned first, unsigned rows) { pfmoe::combine_range_body(view_of(a), (int) first, (int) rows); }
+#define PF_EXPERTS_ENTRY_OCC2(KB, K2B) \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, true>(view_of(a)); }
 #define PF_EXPERTS_ENTRY(KB, K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64, true>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 128>(view_of(a)); } \
-    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128>(view_of(a)); }
-PF_EXPERTS_ENTRY(2, 4)
-PF_EXPERTS_ENTRY(3, 6)
-PF_EXPERTS_ENTRY(4, 8)
-PF_EXPERTS_ENTRY(5, 10)
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, false>(view_of(a)); } \
+    extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 128, true>(view_of(a)); }
+PF_EXPERTS_ENTRY_OCC2(2, 4)
+PF_EXPERTS_ENTRY_OCC2(3, 6)
+PF_EXPERTS_ENTRY_OCC2(4, 8)
+PF_EXPERTS_ENTRY_OCC2(5, 10)
 PF_EXPERTS_ENTRY(6, 12)
