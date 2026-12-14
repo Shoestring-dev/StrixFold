@@ -139,6 +139,7 @@ pub const Pf = struct {
     count: gpu.Function,
     place: gpu.Function,
     rot: gpu.Function,
+    rot_jobs: ?gpu.Function = null,
     combine: gpu.Function,
     combine_range: ?gpu.Function = null,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
@@ -296,7 +297,12 @@ pub fn promptPfPrefix(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
     try pfLaunch(pf.place, s, plan.grids[1], 256, plan.args);
-    try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    if (pf.rot_jobs) |rj| {
+        const gtiles = (d / 128 + 7) / 8;
+        try pfLaunch(rj, s, @as(usize, plan.args.maxjobs) * gtiles, 256, plan.args);
+    } else {
+        try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
+    }
     for (plan.k2_gu[0..plan.n_gu], plan.gu_jobs[0..plan.n_gu]) |k2, nj| try pfLaunch(pf.gu[plan.nm][k2].?, s, nj * (i / 128), 256, plan.args);
     for (plan.k2_d[0..plan.n_d], plan.d_jobs[0..plan.n_d]) |k2, nj| try pfLaunch(pf.down[plan.nm][k2].?, s, nj * (d / 256), 256, plan.args);
 }

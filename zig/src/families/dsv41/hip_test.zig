@@ -66,6 +66,7 @@ test {
     _ = @import("draft.zig");
     _ = @import("round.zig");
     _ = @import("prompt.zig");
+    _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");
     _ = @import("stop_marker.zig");
     _ = @import("pair_exit.zig");

@@ -31,6 +31,7 @@
 namespace {
 
 typedef __attribute__((__vector_size__(16 * sizeof(__fp16)))) __fp16 f16x16;
+typedef __attribute__((__vector_size__(8 * sizeof(uint32_t)))) uint32_t u32x8;
 typedef __attribute__((__vector_size__(8 * sizeof(float)))) float f32x8;
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 
@@ -52,12 +53,24 @@ __device__ __forceinline__ uint32_t f_to_bf16_bits(float f) { return __bfloat16_
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(f32_value(x))); }
 __device__ __forceinline__ uint32_t f_to_h_bits(float f) { return __half_as_ushort(f2h(f)); }
 
+// A device address as a global (address space 1) pointer. Pointers made from the ABI's u64 fields or from the experts'
+// pointer tables are generic, and generic loads compile to flat_load, which counts in lgkmcnt as well as vmcnt: every
+// s_waitcnt lgkmcnt(0) before an LDS read would then also wait for the next step's weight prefetch (found by w-pf).
+template <typename T>
+__device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T* p) {
+    return (const __attribute__((address_space(1))) T*)p;
+}
+template <typename T>
+__device__ __forceinline__ __attribute__((address_space(1))) T* glw(T* p) {
+    return (__attribute__((address_space(1))) T*)p;
+}
+
 __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float (&v)[4]) {
     if (dtype == F32) {
-        const float4 u = *reinterpret_cast<const float4*>(static_cast<const float*>(p) + i);
+        const float4 u = *gl(reinterpret_cast<const float4*>(static_cast<const float*>(p) + i));
         v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
     } else {
-        const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(p) + i);
+        const uint2 u = *gl(reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(p) + i));
         if (dtype == BF16) {
             v[0] = bf16_bits_to_f(u.x & 0xffffu); v[1] = bf16_bits_to_f(u.x >> 16);
             v[2] = bf16_bits_to_f(u.y & 0xffffu); v[3] = bf16_bits_to_f(u.y >> 16);
@@ -70,22 +83,14 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float 
 
 __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float (&v)[4]) {
     if (dtype == F32) {
-        *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(v[0], v[1], v[2], v[3]);
+        *glw(reinterpret_cast<float4*>(static_cast<float*>(p) + i)) = make_float4(v[0], v[1], v[2], v[3]);
     } else if (dtype == BF16) {
-        *reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i) =
+        *glw(reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i)) =
             make_uint2(f_to_bf16_bits(v[0]) | f_to_bf16_bits(v[1]) << 16, f_to_bf16_bits(v[2]) | f_to_bf16_bits(v[3]) << 16);
     } else {
-        *reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i) =
+        *glw(reinterpret_cast<uint2*>(static_cast<uint16_t*>(p) + i)) =
             make_uint2(f_to_h_bits(v[0]) | f_to_h_bits(v[1]) << 16, f_to_h_bits(v[2]) | f_to_h_bits(v[3]) << 16);
     }
-}
-
-// A device address as a global (address space 1) pointer. Pointers made from the ABI's u64 fields or from the experts'
-// pointer tables are generic, and generic loads compile to flat_load, which counts in lgkmcnt as well as vmcnt: every
-// s_waitcnt lgkmcnt(0) before an LDS read would then also wait for the next step's weight prefetch (found by w-pf).
-template <typename T>
-__device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T* p) {
-    return (const __attribute__((address_space(1))) T*)p;
 }
 
 // Two 64-bit agent-coherent (L2) loads for a 16-byte aligned float4, plus acquire/release for PDL readiness flags.
@@ -147,10 +152,12 @@ __device__ __forceinline__ void rot128_in(float (&v)[4], const float (&s)[4], in
 // + bias (the last product and the bias as one fma).
 __device__ __forceinline__ void finish(float (&v)[4], int lane, const __half* svh, const __half* bias, int col) {
     fwht128(v, lane);
+    const auto sv_g = gl(svh);
+    const auto bi_g = gl(bias);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float t = v[j] * HAD_SCALE, sv = __half2float(svh[col + j]);
-        v[j] = bias ? fmaf(t, sv, __half2float(bias[col + j])) : t * sv;
+        const float t = v[j] * HAD_SCALE, sv = __half2float(sv_g[col + j]);
+        v[j] = bias ? fmaf(t, sv, __half2float(bi_g[col + j])) : t * sv;
     }
 }
 
@@ -233,16 +240,11 @@ __device__ __forceinline__ f16x16 bfrag_from_own(const uint32_t (&own)[4], int l
         bw[q] = own[q];
         bw[4 + q] = __builtin_amdgcn_permlanex16(own[q], own[q], 0x76543210u, 0xfedcba98u, false, false);
     }
-    f16x16 b;
-    __builtin_memcpy(&b, bw, 32);
-    return b;
+    return __builtin_bit_cast(f16x16, u32x8{bw[0], bw[1], bw[2], bw[3], bw[4], bw[5], bw[6], bw[7]});  // bitcast-ok: whole u32x8 to f16x16, no lane extract
 }
 
 __device__ __forceinline__ f16x16 frag8(const uint4& lo, const uint4& hi) {
-    const uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    f16x16 a;
-    __builtin_memcpy(&a, w, 32);
-    return a;
+    return __builtin_bit_cast(f16x16, u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to f16x16, no lane extract
 }
 
 // 16 contiguous halves (32-byte aligned) as two 16-byte loads; zero for a null row
@@ -751,6 +753,69 @@ TF_DS_EXL3_GLINEAR(16, 4)
 TF_DS_EXL3_GLINEAR(16, 8)
 #undef TF_DS_EXL3_GLINEAR
 
+// Row-tiled batched input rotation (16 rows per WG, up to 4 layers): holds suh in registers across all 16 rows
+// (16x fewer WGs and suh loads than rot_in) and reads shared x once when args.shared_x != 0 (e.g. wq_a + wkv).
+extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_rot_in_batch(tf_ds_exl3_prot_args args) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int bid = (int)blockIdx.x;
+    if (args.shared_x) {
+        const int K = args.l[0].k;
+        const int n_blk_x = ((K >> 7) + 3) >> 2;
+        const int bx = bid % n_blk_x, row0 = (bid / n_blk_x) * 16;
+        const int blk = bx * 4 + wave;
+        if (blk * 128 >= K) return;
+        const int k = blk * 128 + 4 * lane;
+        float s[TF_DS_EXL3_PBATCH_MAX][4];
+#pragma unroll
+        for (int li = 0; li < TF_DS_EXL3_PBATCH_MAX; ++li)
+            if (li < args.n) load4(reinterpret_cast<const void*>(args.l[li].suh), F16, k, s[li]);
+        const void* xp = reinterpret_cast<const void*>(args.l[0].x);
+        const int x_dtype = args.l[0].x_dtype;
+        const size_t ldx = (size_t)args.l[0].ldx;
+        for (int r = 0; r < 16; ++r) {
+            const int row = row0 + r;
+            if (row >= args.m) break;
+            float xv[4];
+            load4(xp, x_dtype, (size_t)row * ldx + k, xv);
+#pragma unroll
+            for (int li = 0; li < TF_DS_EXL3_PBATCH_MAX; ++li) {
+                if (li < args.n) {
+                    float v[4] = {xv[0], xv[1], xv[2], xv[3]};
+                    rot128_in(v, s[li], lane);
+                    store4(reinterpret_cast<void*>(args.l[li].xh), F16, (size_t)row * K + k, v);
+                }
+            }
+        }
+        return;
+    }
+    int li = 0;
+#pragma unroll
+    for (int q = 1; q < TF_DS_EXL3_PBATCH_MAX; ++q)
+        if (q < args.n && bid >= args.l[q].first_blk) li = q;
+    const tf_ds_exl3_prot_item& L = args.l[li];
+    const int local = bid - L.first_blk;
+    if (local >= L.n_blks) return;
+    const int K = L.k;
+    const int n_blk_x = ((K >> 7) + 3) >> 2;
+    const int bx = local % n_blk_x, row0 = (local / n_blk_x) * 16;
+    const int blk = bx * 4 + wave;
+    if (blk * 128 >= K) return;
+    const int k = blk * 128 + 4 * lane;
+    float s[4];
+    load4(reinterpret_cast<const void*>(L.suh), F16, k, s);
+    const void* xp = reinterpret_cast<const void*>(L.x);
+    void* xhp = reinterpret_cast<void*>(L.xh);
+    const size_t ldx = (size_t)L.ldx;
+    for (int r = 0; r < 16; ++r) {
+        const int row = row0 + r;
+        if (row >= args.m) break;
+        float v[4];
+        load4(xp, L.x_dtype, (size_t)row * ldx + k, v);
+        rot128_in(v, s, lane);
+        store4(xhp, F16, (size_t)row * K + k, v);
+    }
+}
+
 // The prompt path's input rotation (linear.cu rot_in_kernel): xh [M, K] fp16 (contiguous) from x's rows (row stride
 // ldx elements): a wave a 128-column block, four blocks a program, a row a grid row.
 extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_rot_in(const void* x, int32_t x_dtype, int64_t ldx,
@@ -875,8 +940,8 @@ struct GemmRaw {
 #pragma unroll
         for (int i = 0; i < NL; ++i) {
             const int idx = i * 32 + lane;
-            // Cacheable global loads: every dense weight strip is reused across all M/BM row tiles (L2 + 32 MiB MALL).
-            w[i] = idx < TW ? *(gl(p) + idx) : 0u;
+            // Cacheable branchless global loads: every dense weight strip is reused across all M/BM row tiles.
+            w[i] = *(gl(p) + (idx < TW ? idx : 0));
         }
     }
     __device__ __forceinline__ void stage(uint32_t* st, int lane) const {   // st[0..TW), st[TW] = st[0]
@@ -914,10 +979,7 @@ struct GemmWords {
 __device__ __forceinline__ f16x16 gemm_load_b(const GemmBTile& bt, int col) {
     const u32x4 lo = *reinterpret_cast<const u32x4*>(&bt[0][col][0]);
     const u32x4 hi = *reinterpret_cast<const u32x4*>(&bt[1][col][0]);
-    const uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    f16x16 b;
-    __builtin_memcpy(&b, w, 32);
-    return b;
+    return __builtin_bit_cast(f16x16, u32x8{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w});  // bitcast-ok: whole u32x8 to f16x16, no lane extract
 }
 
 __device__ __forceinline__ f16x16 gemm_load_a(const _Float16* row16) {
@@ -927,7 +989,8 @@ __device__ __forceinline__ f16x16 gemm_load_a(const _Float16* row16) {
 
 template <int K2, int BM, int BK>
 __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* words, int64_t stride_k, int64_t stride_nb,
-                                          const __half* svh, void* out, int out_f32, int64_t o_stride, int M, int Kd, int N) {
+                                          const __half* svh, void* out, int out_f32, int64_t o_stride, int M, int Kd, int N,
+                                          int bid) {
     static_assert((K2 & 1) == 0, "exl3.gemm: even K2");
     constexpr int K = K2 / 2, TW = 8 * K;
     constexpr int THREADS = 256;
@@ -950,7 +1013,6 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
     const int strips = N / 128;
     const int m_tiles = (M + BM - 1) / BM;
     constexpr int GROUP_N = 8;
-    const int bid = (int)blockIdx.x;
     const int group_size = GROUP_N * m_tiles;
     const int group_id = bid / group_size;
     const int strip0 = group_id * GROUP_N;
@@ -969,8 +1031,8 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
 #define TF_DS_EXL3_A_LOAD(s_)                                                                                           \
     _Pragma("unroll") for (int i = 0; i < SPT; ++i) {                                                                   \
         const int sg_ = tid + i * THREADS, r_ = sg_ / (BK * 2), q_ = sg_ % (BK * 2), row_ = m0 + r_;                     \
-        areg[i] = row_ < M ? *gl(reinterpret_cast<const u32x4*>(xh + (size_t)row_ * Kd + (s_) * BK * 16 + q_ * 8))       \
-                           : (u32x4){0u, 0u, 0u, 0u};                                                                   \
+        const int rr_ = row_ < M ? row_ : (M - 1);                                                                      \
+        areg[i] = *gl(reinterpret_cast<const u32x4*>(xh + (size_t)rr_ * Kd + (s_) * BK * 16 + q_ * 8));                 \
     }
 #define TF_DS_EXL3_A_STORE(buf_)                                                                                        \
     _Pragma("unroll") for (int i = 0; i < SPT; ++i) {                                                                   \
@@ -1009,7 +1071,42 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
     }
     gemm_lds_barrier();
 
-    for (int s0 = 0; s0 < NS; s0 += PFS) {
+    // Steady-state unguarded K-loop: eliminates divergent branches and lets vmcnt keep ring prefetches in flight.
+    int s0 = 0;
+    for (; s0 + 2 * PFS < NS; s0 += PFS) {
+#pragma unroll
+        for (int u = 0; u < PFS; ++u) {
+            const int s = s0 + u;
+            const int buf = s & 1;
+            TF_DS_EXL3_A_LOAD(s + 1)
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                ring[u][kk].stage(st[kk], lane);
+                ring[u][kk].load(tbase + (int64_t)((s + 1 + PFS) * BK + kk) * stride_k, lane);
+            }
+            __builtin_amdgcn_wave_barrier();
+            GemmWords<K> wn[BK];
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) wn[kk].read(st[kk], ld);
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                f16x16 B[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) B[j] = gemm_load_b(Bs[buf][kk][wc * 4 + j], lane & 15);
+#pragma unroll
+                for (int i = 0; i < RBW; ++i) {
+                    const f16x16 A = gemm_load_a(&As[buf][wr * (RBW * 16) + i * 16 + (lane & 15)][kk * 16]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = wmma(A, B[j], acc[i][j]);
+                }
+            }
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) wn[kk].decode_store(ld, Bs[buf ^ 1][kk][wave], lane);
+            TF_DS_EXL3_A_STORE(buf ^ 1)
+            gemm_lds_barrier();
+        }
+    }
+    for (; s0 < NS; s0 += PFS) {
 #pragma unroll
         for (int u = 0; u < PFS; ++u) {
             const int s = s0 + u;
@@ -1087,15 +1184,26 @@ __device__ __forceinline__ void gemm_body(const _Float16* xh, const uint32_t* wo
     extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_k##K2_##_m##BM_(                                  \
         const _Float16* xh, const uint32_t* words, int64_t stride_k, int64_t stride_nb, const __half* svh, void* out,  \
         int64_t o_stride, int32_t m, int32_t k, int32_t n, int32_t out_f32) {                                          \
-        gemm_body<K2_, BM_, BK_>(xh, words, stride_k, stride_nb, svh, out, out_f32, o_stride, m, k, n);                \
+        gemm_body<K2_, BM_, BK_>(xh, words, stride_k, stride_nb, svh, out, out_f32, o_stride, m, k, n, (int)blockIdx.x);\
+    }                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_gemm_batch_k##K2_##_m##BM_(tf_ds_exl3_pgemm_args args) { \
+        const int gbid = (int)blockIdx.x;                                                                               \
+        int li = 0;                                                                                                     \
+        _Pragma("unroll") for (int q = 1; q < TF_DS_EXL3_PBATCH_MAX; ++q)                                               \
+            if (q < args.n && gbid >= args.l[q].first_wg) li = q;                                                       \
+        const tf_ds_exl3_pgemm_item& L = args.l[li];                                                                    \
+        gemm_body<K2_, BM_, BK_>(reinterpret_cast<const _Float16*>(L.xh), reinterpret_cast<const uint32_t*>(L.words),   \
+                                 L.stride_k, L.stride_nb, reinterpret_cast<const __half*>(L.svh),                       \
+                                 reinterpret_cast<void*>(L.out), L.out_f32, L.o_stride, args.m, L.k, L.n,               \
+                                 gbid - L.first_wg);                                                                    \
     }
-TF_DS_EXL3_GEMM(8, 128, 2)
+TF_DS_EXL3_GEMM(8, 128, 1)
 TF_DS_EXL3_GEMM(8, 256, 2)
-TF_DS_EXL3_GEMM(10, 128, 2)
+TF_DS_EXL3_GEMM(10, 128, 1)
 TF_DS_EXL3_GEMM(10, 256, 2)
-TF_DS_EXL3_GEMM(12, 128, 2)
+TF_DS_EXL3_GEMM(12, 128, 1)
 TF_DS_EXL3_GEMM(12, 256, 2)
-TF_DS_EXL3_GEMM(16, 128, 2)
+TF_DS_EXL3_GEMM(16, 128, 1)
 TF_DS_EXL3_GEMM(16, 256, 2)
 #undef TF_DS_EXL3_GEMM
 

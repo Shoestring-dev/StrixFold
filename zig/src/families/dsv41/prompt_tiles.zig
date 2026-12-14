@@ -32,7 +32,7 @@ fn begin(e: *const prompt.Engine, ch: *prompt.Chunk, previous: ?coll.Coll.Pendin
     const rows = rowEnds(ch.n, requested);
     if (rows.count == 1) return null;
     const count = ch.n * e.c.hidden;
-    if (previous) |p| if (!e.comm.canQueue(p, send, recv, count, .f32, e.s)) return null;
+    if (previous) |p| if (!e.comm.canQueue(p, site.phase, send, recv, count, .f32, e.s)) return null;
     var ends: [4]usize = undefined;
     for (rows.ends[0..rows.count], 0..) |end, i| ends[i] = end * e.c.hidden * 4;
     const pending = try e.comm.gatherPrepare(site, send, recv, count * 4, ends[0..rows.count], e.s) orelse return null;
@@ -43,6 +43,20 @@ fn finish(e: *const prompt.Engine, previous: *?coll.Coll.Pending, plan: Plan) !v
     if (previous.*) |p| try e.comm.gatherEnd(p, e.s);
     previous.* = plan.pending;
 }
+fn replacePending(comm: anytype, previous: anytype, site: coll.Site, send: u64, recv: u64, count: usize, stream: anytype) !void {
+    if (previous.*) |old| if (comm.canQueue(old, site.phase, send, recv, count, .f32, stream)) {
+        const next_pending = try comm.gatherBegin(site, send, recv, count, .f32, stream);
+        try comm.gatherEnd(old, stream);
+        previous.* = next_pending;
+        return;
+    };
+    if (previous.*) |old| {
+        try comm.gatherEnd(old, stream);
+        previous.* = null;
+    }
+    previous.* = try comm.gatherBegin(site, send, recv, count, .f32, stream);
+}
+
 pub fn attention(e: *const prompt.Engine, ch: *prompt.Chunk, cs: *const prompt.Caches, sh: *prompt.Shared, li: usize, ring: u64, previous: *?coll.Coll.Pending) !bool {
     if (e.w.layers[li].wo_b_edit != null) return false;
     errdefer e.comm.abort(.device_fault);
@@ -51,7 +65,7 @@ pub fn attention(e: *const prompt.Engine, ch: *prompt.Chunk, cs: *const prompt.C
     const plan = try begin(e, ch, previous.*, .at(.prompt_attn, li), ch.attnOut(e), ch.ga) orelse {
         if (!split_index) return false;
         try prompt.attentionOutputRange(e, ch, li, 0, ch.n);
-        previous.* = try e.comm.gatherBegin(.at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * e.c.hidden, .f32, e.s);
+        try replacePending(e.comm, previous, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * e.c.hidden, e.s);
         return true;
     };
     if (!split_index) try prompt.attentionPrepare(e, ch, cs, sh, li, ring, 0, false);
@@ -78,4 +92,50 @@ pub fn moe(e: *const prompt.Engine, ch: *prompt.Chunk, li: usize, previous: *?co
     }
     try finish(e, previous, plan);
     return true;
+}
+
+test "replacePending drains previous gather in both overlapped and serial fallback paths" {
+    const FakeComm = struct {
+        can_queue: bool,
+        next_ticket: u64 = 2,
+        in_flight: usize = 1,
+        max_in_flight: usize = 1,
+        ended_first: u64 = 0,
+        ended_count: usize = 0,
+
+        pub fn canQueue(self: *const @This(), _: u64, _: coll.Phase, _: u64, _: u64, _: usize, _: coll.DType, _: void) bool {
+            return self.can_queue;
+        }
+        pub fn gatherBegin(self: *@This(), _: coll.Site, _: u64, _: u64, _: usize, _: coll.DType, _: void) !u64 {
+            self.in_flight += 1;
+            self.max_in_flight = @max(self.max_in_flight, self.in_flight);
+            if (self.in_flight > 2) return error.CapacityExceeded;
+            const t = self.next_ticket;
+            self.next_ticket += 1;
+            return t;
+        }
+        pub fn gatherEnd(self: *@This(), ticket: u64, _: void) !void {
+            self.in_flight -= 1;
+            if (self.ended_first == 0) self.ended_first = ticket;
+            self.ended_count += 1;
+        }
+    };
+
+    // Overlapped path (e.g. tail half 256..511 rows after async prompt_index left previous pending):
+    var overlap: FakeComm = .{ .can_queue = true };
+    var prev_o: ?u64 = 1;
+    try replacePending(&overlap, &prev_o, .at(.prompt_attn, 2), 0x1000, 0x2000, 256 * 5120, {});
+    try std.testing.expectEqual(@as(?u64, 2), prev_o);
+    try std.testing.expectEqual(@as(usize, 1), overlap.in_flight);
+    try std.testing.expectEqual(@as(usize, 2), overlap.max_in_flight);
+    try std.testing.expectEqual(@as(u64, 1), overlap.ended_first);
+
+    // Serial path (when previous cannot overlap with next):
+    var serial: FakeComm = .{ .can_queue = false };
+    var prev_s: ?u64 = 1;
+    try replacePending(&serial, &prev_s, .at(.prompt_attn, 2), 0x1000, 0x2000, 256 * 5120, {});
+    try std.testing.expectEqual(@as(?u64, 2), prev_s);
+    try std.testing.expectEqual(@as(usize, 1), serial.in_flight);
+    try std.testing.expectEqual(@as(usize, 1), serial.max_in_flight);
+    try std.testing.expectEqual(@as(u64, 1), serial.ended_first);
 }

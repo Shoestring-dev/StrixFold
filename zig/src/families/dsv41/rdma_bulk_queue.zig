@@ -4,6 +4,7 @@ const nic = @import("rdma_nic.zig");
 const p = @import("rdma_bulk_core.zig");
 const clock = @import("tcp_wire.zig").monotonicNs;
 const abi = nic.vabi;
+const prompt_index_phase: u32 = @backingInt(@import("coll.zig").Phase.prompt_index);
 const control_bit: u64 = 1 << 63;
 const version: [56]u8 = .{2} ++ @as([55]u8, @splat(0));
 
@@ -159,6 +160,24 @@ pub const Queue = struct {
         }
     }
 
+    fn pickSlot(q: *const Queue) ?usize {
+        var selected: ?usize = null;
+        for (0..2) |offset| {
+            const index = (q.cursor + offset) % 2;
+            const s = &q.slots[index];
+            if (!s.active or s.peer == null or s.next == s.ready_chunks) continue;
+            if (selected == null) {
+                selected = index;
+            } else if (q.schedule == .oldest_first) {
+                // Latency-sensitive 4 MiB prompt_index blocks sparseAttn, so it runs ahead of older hidden gathers.
+                const cur_idx = (s.local.site >> 16) == prompt_index_phase;
+                const sel_idx = (q.slots[selected.?].local.site >> 16) == prompt_index_phase;
+                if ((cur_idx and !sel_idx) or (cur_idx == sel_idx and s.local.seq < q.slots[selected.?].local.seq)) selected = index;
+            }
+        }
+        return selected;
+    }
+
     pub fn progress(q: *Queue) !void {
         if (q.health.stop.load(.acquire)) return error.Aborted;
         try q.poll();
@@ -169,14 +188,7 @@ pub const Queue = struct {
         const count = @min(available, q.health.window - q.outstanding);
         var writes: [8]nic.Nic.Write = undefined;
         for (writes[0..count], 0..) |*w, i| {
-            var selected: ?usize = null;
-            for (0..2) |offset| {
-                const index = (q.cursor + offset) % 2;
-                const s = &q.slots[index];
-                if (!s.active or s.peer == null or s.next == s.ready_chunks) continue;
-                if (selected == null or (q.schedule == .oldest_first and s.local.seq < q.slots[selected.?].local.seq)) selected = index;
-            }
-            const index = selected orelse return error.Mismatch;
+            const index = q.pickSlot() orelse return error.Mismatch;
             q.cursor = 1 - index;
             const s = &q.slots[index];
             const peer = s.peer.?;
@@ -258,4 +270,15 @@ test "queue watermark retires only preceding unsignaled writes and preserves per
     q.ledger[2].signaled = true;
     try std.testing.expectError(error.Mismatch, q.retire(2));
     try std.testing.expectEqual(@as(u64, 0), q.retired);
+}
+
+test "oldest_first prioritizes prompt_index ahead of older hidden gather" {
+    const hidden_site: u32 = (@as(u32, @backingInt(@import("coll.zig").Phase.prompt_attn)) << 16) | 7;
+    const index_site: u32 = (prompt_index_phase << 16) | 8;
+    var q: Queue = .{ .health = undefined, .schedule = .oldest_first };
+    q.slots[0] = .{ .active = true, .local = .{ .epoch = @splat(0), .seq = 10, .bytes = 8192, .chunk = 4096, .address = 4096, .site = hidden_site, .rank = 0, .rkey = 1, .chunks = 2, .reserved = version }, .peer = .{ .epoch = @splat(0), .seq = 10, .bytes = 8192, .chunk = 4096, .address = 4096, .site = hidden_site, .rank = 1, .rkey = 2, .chunks = 2, .reserved = version }, .ready_chunks = 2 };
+    q.slots[1] = .{ .active = true, .local = .{ .epoch = @splat(0), .seq = 11, .bytes = 4096, .chunk = 4096, .address = 8192, .site = index_site, .rank = 0, .rkey = 1, .chunks = 1, .reserved = version }, .peer = .{ .epoch = @splat(0), .seq = 11, .bytes = 4096, .chunk = 4096, .address = 8192, .site = index_site, .rank = 1, .rkey = 2, .chunks = 1, .reserved = version }, .ready_chunks = 1 };
+    try std.testing.expectEqual(@as(?usize, 1), q.pickSlot());
+    q.slots[1].local.site = hidden_site;
+    try std.testing.expectEqual(@as(?usize, 0), q.pickSlot());
 }

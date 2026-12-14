@@ -79,6 +79,7 @@ pub const Phase = enum(u16) {
     round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     prompt_idx, // prompt.zig indexer: the prefill indexer's row selections (TF_DS_IDX_SPLIT; not wired yet)
     prompt_index, // opt-in query-row partition: selected int64 indices, always DMA-BUF
+    prompt_router, // opt-in router row partition: packed (pick, wts) exchanged over RDMA slot QP
     test_only = 0xffff,
 };
 
@@ -86,7 +87,7 @@ pub const Phase = enum(u16) {
 /// (host_wait.zig), while a decode round's waits (round_*, draft_*) keep their spins on the round's critical path.
 pub fn promptPhase(p: Phase) bool {
     return switch (p) {
-        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head, .prompt_idx, .prompt_index => true,
+        .prompt_engram, .prompt_attn, .prompt_moe, .prompt_head, .prompt_idx, .prompt_index, .prompt_router => true,
         else => false,
     };
 }
@@ -134,7 +135,7 @@ pub const Coll = struct {
         /// Optional opaque-ticket transport. null return falls back to the single-pending interface.
         gather_submit: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize) Error!?u64 = null,
         gather_finish: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, ticket: u64) Error!void = null,
-        can_queue: ?*const fn (ptr: *anyopaque, previous: Pending, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool = null,
+        can_queue: ?*const fn (ptr: *anyopaque, previous: Pending, phase: Phase, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool = null,
         set_producer_poll: ?*const fn (ptr: *anyopaque, rows: usize, microseconds: ?usize) Error!void = null,
         producer_tiles: ?*const fn (ptr: *anyopaque) usize = null,
         gather_prepare: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, site: Site, send: u64, recv: u64, bytes: usize, ends: []const usize) Error!?u64 = null,
@@ -233,10 +234,10 @@ pub const Coll = struct {
         return p;
     }
 
-    pub fn canQueue(c: Coll, previous: Pending, send: u64, recv: u64, count: usize, dtype: DType, stream: gpu.Stream) bool {
+    pub fn canQueue(c: Coll, previous: Pending, phase: Phase, send: u64, recv: u64, count: usize, dtype: DType, stream: gpu.Stream) bool {
         if (c.timer != null) return false;
         const f = c.vtable.can_queue orelse return false;
-        return f(c.ptr, previous, stream, send, recv, count * dtype.size());
+        return f(c.ptr, previous, phase, stream, send, recv, count * dtype.size());
     }
 
     pub fn gatherEnd(c: Coll, p: Pending, stream: gpu.Stream) Error!void {

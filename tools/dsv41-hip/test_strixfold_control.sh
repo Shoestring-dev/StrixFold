@@ -41,15 +41,16 @@ CONF
   [[ $(sha256sum "$PRODUCTION_CONF") == "$before" ]]
   for mode in on off; do
     (
-      source "$WORKSPACE/config/strixfold-dma-$mode-7c845b73210d.conf"
+      source "$WORKSPACE/config/strixfold-dma-$mode-b3f3441015d5.conf"
       [[ $MODEL_METADATA == preserved && $PROMPT_CACHE_GIB == 1 && $PROMPT_DISK_GIB == 256 ]]
-      [[ $DEPLOY_DIR == \$HOME/tfp/prefill-optimization/deploy/dma-adaptive-cadence-v1 ]]
+      [[ $DEPLOY_DIR == \$HOME/tfp/prefill-optimization/deploy/dma-prefill-opt-r2-b3f3441015d5 ]]
+      [[ $ENGRAM_DIR == *'/mnt/engram/ds1017-1bae0e10'* ]]
       export TF_DS_PREFILL_PRODUCER_TILES_FILE=must-be-removed
       # Execute only the generated env wrapper with a tiny assertion, never an engine.
       if [[ $mode == on ]]; then
-        $WRAP0 bash -c '[[ $TF_COLL_BULK == rdma_dmabuf && $TF_COLL_BULK_PRODUCER_TILES == 2 && -z ${TF_DS_PREFILL_PRODUCER_TILES_FILE+x} ]]'
+        $WRAP0 bash -c '[[ $TF_COLL_BULK == rdma_dmabuf && $TF_COLL_BULK_PRODUCER_TILES == 2 && $TF_DS_PREFILL_INDEX_ROWS == 1 && $TF_DS_PREFILL_ROUTER_SPLIT == 1 && $TF_DS_ENGRAM_PIPE == 1 && $TF_DS_ENGRAM_PREFETCH == 1 && -z ${TF_DS_PREFILL_PRODUCER_TILES_FILE+x} ]]'
       else
-        $WRAP0 bash -c '[[ $TF_COLL_BULK == legacy && $TF_COLL_BULK_PRODUCER_TILES == 1 && $TF_COLL_BULK_INFLIGHT == 1 ]]'
+        $WRAP0 bash -c '[[ $TF_COLL_BULK == legacy && $TF_COLL_BULK_PRODUCER_TILES == 1 && $TF_COLL_BULK_INFLIGHT == 1 && -z ${TF_DS_PREFILL_INDEX_ROWS+x} ]]'
       fi
     )
   done
@@ -74,10 +75,10 @@ expect_calls() {
   }
 }
 dispatch start dma-on
-expect_calls 'prepare:dma-on up:/unused-workspace/config/strixfold-dma-on-7c845b73210d.conf status:/unused-workspace/config/strixfold-dma-on-7c845b73210d.conf'
+expect_calls 'prepare:dma-on up:/unused-workspace/config/strixfold-dma-on-b3f3441015d5.conf status:/unused-workspace/config/strixfold-dma-on-b3f3441015d5.conf'
 calls=()
 dispatch restart dma-off
-expect_calls 'prepare:dma-off down:/previous-mode.conf up:/unused-workspace/config/strixfold-dma-off-7c845b73210d.conf status:/unused-workspace/config/strixfold-dma-off-7c845b73210d.conf'
+expect_calls 'prepare:dma-off down:/previous-mode.conf up:/unused-workspace/config/strixfold-dma-off-b3f3441015d5.conf status:/unused-workspace/config/strixfold-dma-off-b3f3441015d5.conf'
 calls=()
 fail_prepare=1
 if dispatch restart dma-on; then exit 1; fi
@@ -91,7 +92,7 @@ calls=()
 fail_down=0
 fail_up=1
 if dispatch start dma-on; then exit 1; fi
-expect_calls 'prepare:dma-on up:/unused-workspace/config/strixfold-dma-on-7c845b73210d.conf'
+expect_calls 'prepare:dma-on up:/unused-workspace/config/strixfold-dma-on-b3f3441015d5.conf'
 calls=()
 fail_up=0
 dispatch stop

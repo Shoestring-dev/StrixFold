@@ -75,10 +75,12 @@ pub const RdmaProxy = struct {
         return bytes > capacity or (bytes != 0 and direct and phase == .prompt_index);
     }
 
-    fn canQueue(ptr: *anyopaque, previous: coll.Coll.Pending, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool {
+    fn canQueue(ptr: *anyopaque, previous: coll.Coll.Pending, phase: coll.Phase, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         const b = t.bulk orelse return false;
-        return b.settings.inflight == 2 and t.queue_count == 1 and previous.ticket != null and previous.stream != null and previous.stream.?.handle == stream.handle and previous.bytes > nic.capacity(t.slot_bytes) and bytes > nic.capacity(t.slot_bytes) and coll.disjointGathers(previous.send, previous.recv, previous.bytes, send, recv, bytes);
+        const cap = nic.capacity(t.slot_bytes);
+        const direct = b.settings.mode == .rdma_dmabuf;
+        return b.settings.inflight == 2 and t.queue_count == 1 and previous.ticket != null and previous.stream != null and previous.stream.?.handle == stream.handle and bulkFor(previous.site.phase, previous.bytes, cap, direct) and bulkFor(phase, bytes, cap, direct) and coll.disjointGathers(previous.send, previous.recv, previous.bytes, send, recv, bytes);
     }
     fn setProducerPoll(ptr: *anyopaque, rows: usize, microseconds: ?usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
@@ -239,7 +241,9 @@ pub const RdmaProxy = struct {
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
-        if (t.begun != null or t.queue_count != 0) return t.misuse("an all-gather while a begun gather is pending");
+        const is_bulk = bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), directBuffers(t));
+        // Small slot gathers (prompt_router, 56 KiB) use the dedicated proxy QP (t.nic), independent of t.bulk tickets.
+        if (t.begun != null or ((is_bulk or site.phase != .prompt_router) and t.queue_count != 0)) return t.misuse("an all-gather while a begun gather is pending");
         try gatherBegin(ptr, stream, site, send, recv, bytes);
         return gatherEnd(ptr, stream);
     }
@@ -255,7 +259,8 @@ pub const RdmaProxy = struct {
     fn gatherBegin(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
-        if (t.begun != null or t.queue_count != 0) return t.misuse("a gather begun while another is pending");
+        const is_bulk = bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), directBuffers(t));
+        if (t.begun != null or ((is_bulk or site.phase != .prompt_router) and t.queue_count != 0)) return t.misuse("a gather begun while another is pending");
         const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
         var trace_seq: u64 = 0;
         if (t.trace) |tr| {

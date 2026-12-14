@@ -4,6 +4,7 @@
 //! aligned bounce buffer, then the row copied out; the same bytes, the page cache skipped), and engram_aio.zig submits
 //! a decode round's rows as kernel AIO on the same descriptors.
 const std = @import("std");
+const builtin = @import("builtin");
 const dio = @import("core").direct_io;
 const engram = @import("engram.zig");
 
@@ -52,6 +53,8 @@ pub const Tables = struct {
                 if (opened == null) {
                     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
                     if (fd < 0) return error.FileNotFound;
+                    // Disable kernel sequential readahead (e.g. 4 MiB RA=4096) on random 256-byte row preads.
+                    if (builtin.os.tag == .linux) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.RANDOM);
                     try t.fds.append(gpa, fd);
                     opened = fd;
                     // and through O_DIRECT where the file system allows it
