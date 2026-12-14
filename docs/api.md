@@ -150,6 +150,14 @@ a background prompt's ~1 s prefill waited 0.57 s on Qwen3.6, against 0.70 s with
 background prompt's prefill once it has started. Two-rank engines serving one request at a time
 only order the queue.
 
+## Streaming
+
+A `stream: true` reply is server-sent events. While the stream is silent (the prompt is still being read, or the
+first token is slow), the native server writes an SSE comment, `: keepalive`, every `--sse-keepalive` seconds
+(default 25; `TENSORFOLD_SSE_KEEPALIVE` sets it when the flag is absent, and `0` turns it off). The comment carries
+no data, so OpenAI, Messages and Responses clients skip it, and a proxy in front of the server keeps an idle stream
+open through a long prompt's prefill.
+
 ## Messages and tools
 
 Developer messages use system-message semantics. Only leading system and developer messages merge, in order,

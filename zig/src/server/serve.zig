@@ -78,6 +78,18 @@ fn env(s: Setup, name: []const u8) ?[]const u8 {
     return m.get(name);
 }
 
+/// The SSE keepalive's interval when neither --sse-keepalive nor TENSORFOLD_SSE_KEEPALIVE names one: 25 s, so a
+/// stream a proxy holds open hears from the server well inside the ~126 s an idle Cloudflare stream survives.
+pub const default_sse_keepalive_s: u32 = 25;
+
+/// The SSE keepalive's interval in seconds: --sse-keepalive wins, then TENSORFOLD_SSE_KEEPALIVE, then the default;
+/// 0 turns it off, so the stream's bytes stay exactly as they are without it.
+pub fn keepaliveSeconds(flag: ?u32, text: ?[]const u8) !u32 {
+    if (flag) |s| return s;
+    const t = text orelse return default_sse_keepalive_s;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, t, " "), 10);
+}
+
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -101,10 +113,11 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: TENSORFOLD_SEED_SALT={s}: an integer\n", .{t});
         return 1;
     } else 0;
-    const keepalive_s: u32 = if (env(s, "TENSORFOLD_SSE_KEEPALIVE")) |t| std.fmt.parseInt(u32, std.mem.trim(u8, t, " "), 10) catch {
-        std.debug.print("tensorfold: TENSORFOLD_SSE_KEEPALIVE={s}: whole seconds (0: off)\n", .{t});
+    const keepalive_env = env(s, "TENSORFOLD_SSE_KEEPALIVE");
+    const keepalive_s: u32 = keepaliveSeconds(args.sse_keepalive_s, keepalive_env) catch {
+        std.debug.print("tensorfold: TENSORFOLD_SSE_KEEPALIVE={s}: whole seconds (0: off)\n", .{keepalive_env orelse ""});
         return 1;
-    } else 0;
+    };
     const drop_reasoning = if (env(s, "DROP_REASONING_HISTORY")) |v| std.mem.eql(u8, v, "1") else args.drop_reasoning_history;
     const config: server_mod.Config = .{
         .served_name = s.served,
