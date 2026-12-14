@@ -1,0 +1,172 @@
+{
+ "default": {
+  "chunks": [
+   [
+    "No scripted reply for this turn."
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-off-by-one-pages-0": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"pager.py\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-off-by-one-pages-1": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"pager.py\", \"content\": \"\\\"\\\"\\\"Tiny pagination helper: pages are 1-indexed.\\\"\\\"\\\"\\n\\n\\ndef page_count(total, per_page):\\n    \\\"\\\"\\\"How many pages ``total`` items take at ``per_page`` per page.\\\"\\\"\\\"\\n    return (total + per_page - 1) // per_page\\n\\n\\ndef page_items(items, page, per_page):\\n    \\\"\\\"\\\"Return the items on page ``page`` (page 1 is the first page).\\\"\\\"\\\"\\n    start = (page - 1) * per_page\\n    end = start + per_page\\n    return items[start:end]\\n\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-off-by-one-pages-2": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-off-by-one-pages-3": {
+  "chunks": [
+   [
+    "pager.py now starts at (page - 1) * per_page; the tests pass."
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-0": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"report.py\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-1": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"report.py\", \"content\": \"\\\"\\\"\\\"Invoice report: one line per item and a total.\\\"\\\"\\\"\\n\\nfrom money import format_cents\\n\\n\\ndef invoice_lines(items):\\n    \\\"\\\"\\\"One line per (name, quantity, unit_cents) item.\\\"\\\"\\\"\\n    lines = []\\n    for name, quantity, unit_cents in items:\\n        lines.append(f\\\"{name} x {quantity}: {format_cents(quantity * unit_cents)}\\\")\\n    return lines\\n\\n\\ndef invoice_total(items):\\n    \\\"\\\"\\\"The invoice total in cents.\\\"\\\"\\\"\\n    return sum(quantity * unit_cents for _, quantity, unit_cents in items)\\n\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-2": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-3": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"money.py\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-4": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"money.py\", \"content\": \"\\\"\\\"\\\"Money helpers for the invoice report.\\\"\\\"\\\"\\n\\n\\ndef format_cents(cents):\\n    \\\"\\\"\\\"Format a non-negative whole number of cents as a dollar string.\\\"\\\"\\\"\\n    dollars = cents // 100\\n    remainder = cents % 100\\n    return f\\\"${dollars}.{remainder:02d}\\\"\\n\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-5": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-invoice-two-files-6": {
+  "chunks": [
+   [
+    "Fixed the dropped last line and the two-decimal amounts; the tests pass."
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-cached-settings-0": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-cached-settings-1": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"loader.py\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-cached-settings-2": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"loader.py\", \"content\": \"\\\"\\\"\\\"Load simple key=value settings files, with a per-path cache.\\n\\nEach value is a list of comma-separated strings, e.g. ``features=fast, small``\\nloads as ``{\\\"features\\\": [\\\"fast\\\", \\\"small\\\"]}``.\\n\\\"\\\"\\\"\\n\\n_CACHE = {}\\n\\n\\ndef _parse(path):\\n    settings = {}\\n    with open(path, encoding=\\\"utf-8\\\") as handle:\\n        for line in handle:\\n            line = line.strip()\\n            if not line or line.startswith(\\\"#\\\"):\\n                continue\\n            key, _, value = line.partition(\\\"=\\\")\\n            settings[key.strip()] = [part.strip() for part in value.split(\\\",\\\") if part.strip()]\\n    return settings\\n\\n\\ndef load_settings(path):\\n    \\\"\\\"\\\"Return the settings loaded from path; a cache avoids reparsing.\\\"\\\"\\\"\\n    if path not in _CACHE:\\n        _CACHE[path] = _parse(path)\\n    return {key: list(values) for key, values in _CACHE[path].items()}\\n\\n\\ndef reset_cache():\\n    \\\"\\\"\\\"Drop every cached file.\\\"\\\"\\\"\\n    _CACHE.clear()\\n\"}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-cached-settings-3": {
+  "chunks": [
+   [
+    "<tool_call>\n{\"name\": \"run_tests\", \"arguments\": {}}\n</tool_call>"
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ },
+ "fake-cached-settings-4": {
+  "chunks": [
+   [
+    "load_settings now copies each value list; the tests pass."
+   ],
+   [
+    "<|im_end|>"
+   ]
+  ]
+ }
+}
