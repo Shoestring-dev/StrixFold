@@ -9,7 +9,9 @@ pub const Verbs = verbs.Verbs;
 
 pub const Error = error{ VerbsFailed, PostFailed, BadMtu, BadInfo, BadSetting, NoRdmaDevice, NoControlLink } || verbs.Error;
 
-const recv_depth = 256; // receive requests kept posted: a write with immediate consumes one, one is re-posted per completion
+pub const recv_depth = 256; // receive requests kept posted: a write with immediate consumes one, reposted in batches
+pub const recv_batch_max: usize = 32; // max RecvWr structs chained in one post_recv doorbell
+pub const requested_max_inline: u32 = 256; // requested IBV_SEND_INLINE size for small writes and control sends
 const send_depth = 64; // one write in flight per gather; room for the flushes of a close
 const cq_depth = 512;
 const recv_sge_bytes = 64; // mlx5: a small SGE keeps a posted receive to one ring slot
@@ -118,6 +120,7 @@ pub const Nic = struct {
     rx_base: u64,
     rx_len: u64,
     recv_stride: u32 = 0,
+    max_inline_data: u32 = 0,
     qp_alive: bool = true,
     name: [64]u8 = @splat(0),
 
@@ -130,6 +133,34 @@ pub const Nic = struct {
     pub fn openBulk(v: *const Verbs, name: []const u8, gid_index: u8, tx: []u8, rx: []u8, stride: u32) Error!Nic {
         if (stride < 128 or rx.len < recv_depth * stride) return error.BadSetting;
         return openImpl(v, name, gid_index, tx, rx, stride);
+    }
+
+    fn qpInitAttr(cq_send: *vabi.Cq, cq_recv: *vabi.Cq, max_inline_data: u32) vabi.QpInitAttr {
+        return .{
+            .send_cq = cq_send,
+            .recv_cq = cq_recv,
+            .cap = .{
+                .max_send_wr = send_depth,
+                .max_recv_wr = recv_depth,
+                .max_send_sge = 1,
+                .max_recv_sge = 1,
+                .max_inline_data = max_inline_data,
+            },
+            .qp_type = vabi.qpt_rc,
+        };
+    }
+
+    /// Create an RC QP requesting `requested_max_inline` inline bytes, falling back to 0 if the provider rejects it.
+    pub fn createQp(api: verbs.Api, pd: *vabi.Pd, cq_send: *vabi.Cq, cq_recv: *vabi.Cq, out_max_inline: *u32) Error!*vabi.Qp {
+        var init = qpInitAttr(cq_send, cq_recv, requested_max_inline);
+        if (api.ibv_create_qp(pd, &init)) |qp| {
+            out_max_inline.* = init.cap.max_inline_data;
+            return qp;
+        }
+        init = qpInitAttr(cq_send, cq_recv, 0);
+        const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+        out_max_inline.* = 0;
+        return qp;
     }
 
     fn openImpl(v: *const Verbs, name: []const u8, gid_index: u8, tx: []u8, rx: []u8, stride: u32) Error!Nic {
@@ -159,16 +190,36 @@ pub const Nic = struct {
         };
         errdefer _ = api.ibv_dereg_mr(mr_rx);
         const gid = try v.gid(ctx, 1, gid_index);
-        var init: vabi.QpInitAttr = .{ .send_cq = cq_send, .recv_cq = cq_recv, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = recv_depth, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 0 }, .qp_type = vabi.qpt_rc };
-        const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+        var max_inline_data: u32 = 0;
+        const qp = try createQp(api, pd, cq_send, cq_recv, &max_inline_data);
         errdefer _ = api.ibv_destroy_qp(qp);
         var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_local_write | vabi.access_remote_write };
         const m = vabi.mask;
         if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
-        var n: Nic = .{ .api = api, .ctx = ctx, .pd = pd, .cq_send = cq_send, .cq_recv = cq_recv, .mr_tx = mr_tx, .mr_rx = mr_rx, .qp = qp, .gid = gid.raw, .gid_index = gid_index, .active_mtu = active_mtu, .psn = (qp.qp_num *% 2654435761) & 0xFF_FFFF, .rx_base = @intFromPtr(rx.ptr), .rx_len = rx.len };
-        n.recv_stride = stride;
+        var n: Nic = .{
+            .api = api,
+            .ctx = ctx,
+            .pd = pd,
+            .cq_send = cq_send,
+            .cq_recv = cq_recv,
+            .mr_tx = mr_tx,
+            .mr_rx = mr_rx,
+            .qp = qp,
+            .gid = gid.raw,
+            .gid_index = gid_index,
+            .active_mtu = active_mtu,
+            .psn = (qp.qp_num *% 2654435761) & 0xFF_FFFF,
+            .rx_base = @intFromPtr(rx.ptr),
+            .rx_len = rx.len,
+            .recv_stride = stride,
+            .max_inline_data = max_inline_data,
+        };
         @memcpy(n.name[0..@min(name.len, 63)], name[0..@min(name.len, 63)]);
-        for (0..recv_depth) |i| try n.postRecvId(if (stride == 0) 0 else i);
+        if (stride == 0) {
+            try n.postRecvs(recv_depth);
+        } else {
+            for (0..recv_depth) |i| try n.postRecvId(i);
+        }
         return n;
     }
 
@@ -229,6 +280,35 @@ pub const Nic = struct {
         if (n.ctx.ops.post_recv(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
 
+    /// Replenish `count` receive WQEs on the slot QP (`recv_stride == 0`), chaining up to `recv_batch_max` (32)
+    /// `RecvWr` structs per `post_recv` doorbell.
+    pub fn postRecvs(n: *Nic, count: usize) Error!void {
+        if (n.recv_stride != 0 or count > recv_depth) return error.BadSetting;
+        if (count == 0) return;
+        var sge: vabi.Sge = .{ .addr = n.rx_base, .length = recv_sge_bytes, .lkey = n.mr_rx.lkey };
+        var wrs: [recv_batch_max]vabi.RecvWr = undefined;
+        var left = count;
+        while (left > 0) {
+            const batch = @min(left, recv_batch_max);
+            for (0..batch) |i| {
+                wrs[i] = .{
+                    .wr_id = 0,
+                    .next = if (i + 1 < batch) &wrs[i + 1] else null,
+                    .sg_list = @ptrCast(&sge),
+                    .num_sge = 1,
+                };
+            }
+            var bad: ?*vabi.RecvWr = null;
+            if (n.ctx.ops.post_recv(n.qp, &wrs[0], &bad) != 0) return error.PostFailed;
+            left -= batch;
+        }
+    }
+
+    /// Return `IBV_SEND_INLINE` for non-empty host-memory sends that fit within the QP's negotiated inline cap.
+    pub fn inlineFlag(n: *const Nic, len: usize) c_uint {
+        return if (len > 0 and len <= n.max_inline_data) vabi.send_inline else 0;
+    }
+
     /// One signaled write with immediate of `local` (in the TX MR) to `remote` under `rkey`; wr_id and imm carry q.
     pub fn postWrite(n: *Nic, local: []const u8, remote: u64, rkey: u32, q: u64) Error!void {
         return n.postWriteKeys(@intFromPtr(local.ptr), local.len, n.mr_tx.lkey, remote, rkey, q, immediate(q));
@@ -236,7 +316,9 @@ pub const Nic = struct {
 
     pub fn postWriteKeys(n: *Nic, address: u64, len: usize, lkey: u32, remote: u64, rkey: u32, id: u64, imm: u32) Error!void {
         var sge: vabi.Sge = .{ .addr = address, .length = @intCast(len), .lkey = lkey };
-        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = imm, .remote_addr = remote, .rkey = rkey };
+        // Only inline from this Nic's host TX MR; foreign lkeys may refer to device/DMA-BUF memory.
+        const inline_flag: c_uint = if (lkey == n.mr_tx.lkey) n.inlineFlag(len) else 0;
+        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled | inline_flag, .imm_data = imm, .remote_addr = remote, .rkey = rkey };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
@@ -263,7 +345,7 @@ pub const Nic = struct {
     pub fn postControlAt(n: *Nic, offset: usize, len: usize, id: u64) Error!void {
         if (offset > n.mr_tx.length or len > n.mr_tx.length - offset) return error.BadSetting;
         var sge: vabi.Sge = .{ .addr = @intFromPtr(n.mr_tx.addr.?) + offset, .length = @intCast(len), .lkey = n.mr_tx.lkey };
-        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_send, .send_flags = vabi.send_signaled };
+        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_send, .send_flags = vabi.send_signaled | n.inlineFlag(len) };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
