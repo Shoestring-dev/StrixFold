@@ -23,81 +23,103 @@ tensors that matter here one by one.
 | Extra tensors | nixlab's pack has four `layers.{2,8,14,20}.attn.compressor.ape` (exllamav3 1.7.4). All four are zero and DeepSeek's reference has no such weight, so nothing reads them |
 
 The tensor count is 192,499 (1017: 192,495, the four `ape`), with 47,900 EXL3 tensors. Every K2 has its kernels
-already: the drafter's 4 bpw projections run on the same `glinear` K2 8 kernels as the 4 bpw experts.
+already: the kit's K2 8 kernels, which the 4 bpw experts use, cover the drafter's 4 bpw dense projections too.
 
 ## Setting it up
 
-The steps are [GETTING-STARTED.md](GETTING-STARTED.md)'s. Only the files, the lock and the vision assets change.
+The steps are [GETTING-STARTED.md](GETTING-STARTED.md)'s, with 1214's files, its lock and its vision assets. The
+commands below make the 1M-token inputs (`R=1048576`, as in GETTING-STARTED's
+[Longer context](GETTING-STARTED.md#longer-context)); leave `R` out of `prepare_inputs.sh`, and the last argument out
+of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout:
 
-1. Download, on node1:
+1. Download, and copy to node0 (it checks its own copy of the inputs against them):
 
-   ```
+   ```bash
    ~/venvs/tfp-inputs/bin/hf download nixlab/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw \
        --revision 307f7d7c14d2973adad44f476dbf84d3acca9b91 --local-dir ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c
    ~/venvs/tfp-inputs/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
-       model-00047-of-00048.safetensors model-00048-of-00048.safetensors config.json model.safetensors.index.json \
+       model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
        --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 --local-dir ~/models/tf-port/ds1214-1589ebaa
+   rsync -a ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa node0:models/tf-port/
    ```
 
    That is 211 GB and 203 GB. The 1017 Engram shards do not work with 1214's weights: use 1214's.
 
-2. Prepare the inputs with the 1214 lock. `TFP_INPUT_LOCK` names it; it must lie inside the tools directory, so the
-   tools' own pinning covers it. Without it the tools check against the 1017 pack, as before.
+2. Prepare the inputs with the 1214 lock and check node1's copy. `TFP_INPUT_LOCK` names the lock; it must lie inside
+   the input tools' directory. Without it the tools check against the 1017 pack, as before.
 
-   ```
+   ```bash
    export TFP_INPUT_LOCK=$PWD/tools/dsv41-hip/locks/nixlab-1214-307f7d7c.json
-   tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa \
-       ~/models/tf-port/inputs-tp2-nixlab1214-307f7d7c
+   R=1048576
+   B=~/models/tf-port/inputs-tp2-nixlab1214-307f7d7c
+   tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa $B $R
+   H=$(sha256sum $B/inputs_manifest.json | cut -d' ' -f1); echo $H
+   rsync -a --exclude rank1/ $B node0:models/tf-port/
+   tools/dsv41-hip/verify_inputs.sh $B 1 ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa \
+       $H $((R - 49))
    ```
 
-   Every file is authenticated against the lock's manifests (the Hub's SHA-256 of each), and the tensor count and K2
-   histogram must match the pack's. A 1017 file, or a 1214 file of another pack, stops it there.
+   Each required file is authenticated against the lock's manifests (an LFS file by its SHA-256, a git file by its
+   blob id, both as the Hub lists them), and the tensor count and K2 histogram must be the pack's. A 1017 file, or a
+   1214 file from another pack, stops it there. The verify report records which lock it used.
 
-3. Check each rank's copy as in GETTING-STARTED, with `TFP_INPUT_LOCK` set the same way (on node0, the deployed copy:
-   `~/tfp/deploy/current/tools/dsv41-hip/locks/nixlab-1214-307f7d7c.json`). The report records which lock it used.
+3. Vision assets, if you serve images. DeepSeek retrained the tower, so the 1017 sidecar must not be reused. Make the
+   sidecar from the 1214 pack and copy it to node0, which runs the tower. `--expect` is the identity of DeepSeek's own
+   1214 tower (I hashed it from DeepSeek's shards), so anything else is refused:
 
-4. Make the vision sidecar from the 1214 pack, on the box that runs rank 0. `--expect` is the identity of DeepSeek's
-   own 1214 tower (I hashed it from DeepSeek's shards), so the sidecar is refused unless it is exactly that tower:
-
-   ```
-   tools/dsv41-zig/kit/make_vision_sidecar.py ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c \
+   ```bash
+   python3 tools/dsv41-zig/kit/make_vision_sidecar.py ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c \
        ~/models/tf-port/vision-nixlab1214-307f7d7c --expect 83509aecc36dc4adf053ca2721b3a687059f578536885e08f668a7ff6bbef238
+   rsync -a ~/models/tf-port/vision-nixlab1214-307f7d7c node0:models/tf-port/
+   python3 tools/dsv41-zig/kit/make_bias_vl.py ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c $B/kit/vision/gate_bias_vl.safetensors
    ```
 
-   Don't reuse the 1017 sidecar: the 1214 tower is a different network.
+   The image routing biases did not change: `make_bias_vl.py` prints `4745da4b...`, the same file as 1017's, so
+   `VISION_BIAS_SHA256` stays. It goes into the kit before the deploy, so both boxes get it.
 
-   The image routing biases did not change. If your deploy's `ds-kit/vision/gate_bias_vl.safetensors` is 1017's,
-   keep it; `make_bias_vl.py` on the 1214 pack writes the same bytes.
+4. Deploy with the new kit, then check node0's copy with the same lock (the deployed copy of it, set inside the remote
+   command):
 
-5. In `serve.conf`, on both boxes:
+   ```bash
+   C=$(git rev-parse HEAD)
+   tools/dsv41-hip/deploy_rank0.sh --native zig-out/native-hip --bin-commit $C --ds-kit $B/kit
+   tools/dsv41-hip/deploy_rank0.sh --host local --native zig-out/native-hip --bin-commit $C --ds-kit $B/kit
+   ssh node0 "TFP_BIN=\$HOME/tfp/bin TFP_INPUT_LOCK=\$HOME/tfp/deploy/current/tools/dsv41-hip/locks/nixlab-1214-307f7d7c.json \
+       ~/tfp/deploy/current/tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-nixlab1214-307f7d7c 0 \
+       ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa $H $((R - 49))"
+   ```
+
+5. In your configuration, on both boxes:
 
    ```
    BUNDLE='$HOME/models/tf-port/inputs-tp2-nixlab1214-307f7d7c'
-   BUNDLE_SHA256=<your bundle's manifest hash>
+   BUNDLE_SHA256=<$H>
    ENGRAM_DIR='$HOME/models/tf-port/ds1214-1589ebaa'
    VISION_DIR='$HOME/models/tf-port/vision-nixlab1214-307f7d7c'
    ```
 
-   `VISION_BIAS_SHA256` stays. sf-disk keeps each bundle's prompt states apart (its namespace holds the bundle's and
-   the Engram's identities), so `PROMPT_DISK_DIR` can stay too; a new folder only makes the old states easy to delete.
+   and `CONTEXT` at most `R - 49`. sf-disk keeps each bundle's prompt states apart (its namespace holds the bundle's
+   and the Engram's identities), so `PROMPT_DISK_DIR` can stay; a new folder only makes the old states easy to delete.
    The chat template stays the pinned one. 1214 ships a `chat_template.jinja` of its own, but DeepSeek's 1214
-   `encoding.py` renders the same prompt text as 1017's for every request shape the server accepts (21,360
-   comparisons: tools, thinking, efforts, multi-turn, images), so nothing in the bundle's template has to change.
+   `encoding.py` renders the same prompt text as 1017's in all 21,360 cases I compared (tools, thinking, efforts,
+   multi-turn, images), so the bundle's template needs no change.
 
-Going back to 1017 is the same four lines with the old values.
+Going back to 1017 is the old values of those lines and a deploy with the old kit.
 
 ## Results
 
-My pair (two Minisforum MS-S1 MAX, two USB4 cables, ROCm 10.0), on my deploy line (main plus my open pull requests;
-this change touches only the input tools, so main serves 1214 the same way), one `serve.conf` apart from the four
-lines (1M context, four streams, drafts on, images on), the same suite against each model:
+My pair: two Minisforum MS-S1 MAX, two USB4 cables, ROCm 10.0. The engine was main `89dd6b715` with my pull requests
+#67, #75, #76, #80, #81 and #91 merged, the same engine code for both models (I haven't measured 1214 on plain main).
+Both runs used one `serve.conf` (1M context, four streams, drafts on, images on, `L2_PREFETCH=1`,
+`ENGRAM_ROW_CACHE_MIB=512`) apart from the model lines above, the deployment directory, and an empty `PROMPT_DISK_DIR`
+of each run's own. The same suite ran against each model:
 
 | | 1017 | 1214 |
 | --- | --- | --- |
 | 54K OpenCode turn, cold: prompt / decode | 1,355 / 65.9 tok/s | 1,391 / 70.5 tok/s |
 | 76K turn, cold: prompt / decode | 1,386 / 82.2 tok/s | 1,385 / 81.6 tok/s |
 | 278K turn, cold: prompt / decode | 1,306 / 46.8 tok/s | 1,350 / 51.1 tok/s |
-| Resumed first token, 54K / 76K / 278K | 0.91 / 0.67 / 1.62 s | 0.97 / 0.68 / 1.67 s |
+| Resumed, first token at the server, 54K / 76K / 278K | 0.91 / 0.67 / 1.62 s | 0.97 / 0.68 / 1.67 s |
 | Four streams at once, delivered | 76.1 tok/s | 75.6 tok/s |
 | Draft acceptance on the real turns | 76.2% | 76.5% |
 | Short code prompt, temperature 1 | 69.5 tok/s, 70.2% accepted | 55.0 tok/s, 57.2% accepted |
@@ -113,9 +135,10 @@ tell whether that is the 4 bpw drafter or how 1214 samples that prompt; on real 
 
 ## Known limits
 
-- DeepSeek's 1214 `encoding.py` tokenizes text that happens to spell a special token (in user and tool messages) as
-  plain text. StrixFold's tokenizer, like 1017's reference, still reads it as the special token. This matters only
-  when a prompt contains those spellings literally.
+- DeepSeek's 1214 `encoding.py` tokenizes text that happens to spell a special token as plain text, wherever it sits
+  (messages, tool calls and results, schemas), except eight grounding markers it keeps special in the assistant's own
+  text. StrixFold's tokenizer, like 1017's reference, still reads such text as the special token (and the image
+  placeholder stays refused in text, as before). This matters only when a prompt contains those spellings literally.
 - `tools/strixfold/doctor.py` checks the downloads against the 1017 pack's file list. Before your 1214 inputs are
   made, it reports the 1214 files as missing; once the bundle's check has passed, its report is right.
 - A discussion on DeepSeek's 1214 repository reports a regression with several borderless single-colour pictures in
