@@ -696,7 +696,7 @@ fn denseRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x:
         .bf16 => {
             if (ldo != l.n or m * l.n * 4 > ch.dense_y_bytes) return error.UnsupportedShape;
             try dense.gemv(dk, e.s, l, x, ldx, ch.dense_y, l.n, m, false);
-            try e.ops.toBf16(e.s, ch.dense_y, out, m * l.n);
+            try e.exact.bf16Scale(e.s, ch.dense_y, out, m * l.n, 1.0); // x 1.0: one rounding (ops.toBf16 is CUDA's only)
         },
         .f16 => return error.UnsupportedDType,
     }
@@ -857,7 +857,7 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
             .bf16 => {
                 if (os != l.n or m * l.n * 4 > ch.dense_y_bytes) return error.UnsupportedShape;
                 try dense.gemm(e.blas, l, x, ldx, ch.dense_y, l.n, m, false);
-                return e.ops.toBf16(e.s, ch.dense_y, out, m * l.n);
+                return e.exact.bf16Scale(e.s, ch.dense_y, out, m * l.n, 1.0);
             },
         }
     }
