@@ -480,6 +480,7 @@ pub const Round = struct {
         rd.sh_u = 0;
         rd.sh_h = 0;
         rd.sh_y = 0;
+        rd.sh_out = 0;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
             rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
@@ -552,6 +553,9 @@ pub const Round = struct {
         rd.cside = null;
         rd.cfork = null;
         rd.cjoin = null;
+        rd.sside = null;
+        rd.sfork = null;
+        rd.sjoin = null;
         rd.timer = null;
         if (shared_overlap) try rd.useSharedSide(e);
         return rd;
