@@ -23,7 +23,8 @@ tensors that matter here one by one.
 | Extra tensors | nixlab's pack has four `layers.{2,8,14,20}.attn.compressor.ape` (exllamav3 1.7.4). All four are zero and DeepSeek's reference has no such weight, so nothing reads them |
 
 The tensor count is 192,499 (1017: 192,495, the four `ape`), with 47,900 EXL3 tensors. Every K2 has its kernels
-already: the kit's K2 8 kernels, which the 4 bpw experts use, cover the drafter's 4 bpw dense projections too.
+already: the kit has K2 8 kernels both for dense projections and for the routed experts, so the drafter's 4 bpw
+projections need nothing new.
 
 ## Setting it up
 
