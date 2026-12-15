@@ -135,6 +135,10 @@ pub const Info = struct {
     fill_slice_ns: u64 = 0,
     /// A prompt with at most this many tokens to read, no images, reads whole between a paused pass's slices (0: none).
     fill_cut_in: u32 = 0,
+    /// Decode rounds the other streams run between two slices of a paused pass (1: a round a slice, as before).
+    fill_rounds: u32 = 1,
+    fill_rounds_stream: u32 = 2, // fill_rounds_auto's rounds a decoding stream (1..8)
+    fill_rounds_auto: bool = false, // rounds a decoding stream between two slices (fill_rounds_stream, to 8)
     /// While streams decode, an off-thread tower (Encode.hold/slice/release) runs this long between rounds (0: free).
     tower_slice_ns: u64 = 0,
     /// A line the server prints once at startup (the engine's memory plan); empty: none.

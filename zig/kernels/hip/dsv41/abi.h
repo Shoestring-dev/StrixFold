@@ -164,7 +164,10 @@ TF_DS_ASSERT(sizeof(tf_ds_exl3_rargs) == 392, "tf_ds_exl3_rargs size");
 TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, n) == 384, "n");
 TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, M) == 388, "M");
 
-/* exl3.experts.grouped_cp's epilogue (experts_grouped.cuh DecodeEpi, its defaults: act_mode 1, store_y 1) */
+/* exl3.experts.grouped_cp's epilogue (experts_grouped.cuh DecodeEpi, its defaults: act_mode 1, store_y 1). discard bit 0:
+ * CUDA's L2 discard (no AMD counterpart); bit 1: the trellises in strips [nt / 8, kt, 8] (weights.zig Experts.strips),
+ * else the checkpoint layout [kt, nt]. grouped_cp_fused takes it with ready, ready_cnt and epoch set (its down tasks
+ * wait on their place's gate / up). */
 typedef struct {
     uint64_t pick;
     int32_t E;
@@ -216,7 +219,8 @@ TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pad2) == 140, "pad2");
 /* exl3.pf_experts.* (w-pf's prompt experts, exl3_pf.hip; exl3_experts.zig PfArgs and pfPlan; w-pf's TfDsExl3PfMoeArgs):
  * the experts of one prompt chunk, the shared expert the table's last. Tables as weights.zig Experts: pointer tables
  * int64 [E] to checkpoint-layout trellises, K2 tables int32 [E] (gate's equal up's), suh_g, suh_u [E, d], svh_g,
- * svh_u, suh_d [E, i], svh_d [E, d] fp16 stacked; x [r, ldx] (x_fmt 0 fp16, 1 bf16); ids int32, wts fp32 [r, slots];
+ * svh_u, suh_d [E, i], svh_d [E, d] fp16 stacked; x [r, ldx] (x_fmt bit 0: 0 fp16, 1 bf16; bit 1: the trellises in
+ * strips [nt / 8, kt, 8], weights.zig Experts.strips, else [kt, nt]); ids int32, wts fp32 [r, slots];
  * scratch xg, xu fp16 [r * slots, d], xd fp16 [r * slots, i], z fp32 [r * slots, d], order int32 [r * slots], jobs
  * int32 [3 * maxjobs], meta int32 [2 * 1025]; out fp32 [r, ldo] = (out if accumulate, else 0) then the fma chain over
  * each row's slots in slot order of wts * the slot's output. A gu / down kernel (_k<K2>) runs the jobs of the experts
@@ -305,25 +309,22 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, flags) == 68, "flags");
 /* w-tri: the mHC posted streams and mixes of a prompt chunk (aux_hc.hip, tf_ds_aux_hc_mix_pf_d5120). Device addresses:
  * x bf16 [rows, 4, 5120]; xo bf16 [rows, 4, 5120] (flags bit 0, posted); g fp32 [world, rows, 5120], rank q at
  * g + q rs elements; post fp32 [rows, 4]; comb fp32 [rows, 4, 4]; fn fp32 [24, 20480]; part fp32 [rows, 40, 32]
- * (slots 0..24 written). world 1 or 2. Grid (10 ceil(rows / 32), 1, 1), block 256. */
+ * (slots 0..24 written); pre_in fp32 [rows, 4] and out bf16 [rows, 5120] (flags bit 1, MALL-hot pre-collapse cc).
+ * world 1 or 2. Grid (10 ceil(rows / 32), 1, 1), block 256. */
 typedef struct {
     uint64_t x, xo, g, post, comb, fn, part;
     int64_t rs;
     int32_t rows, world, flags, pad0;
+    uint64_t pre_in, out;
 } tf_ds_aux_hc_mix_args;
-TF_DS_ASSERT(sizeof(tf_ds_aux_hc_mix_args) == 80, "tf_ds_aux_hc_mix_args size");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, x) == 0, "x");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, xo) == 8, "xo");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, g) == 16, "g");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, post) == 24, "post");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, comb) == 32, "comb");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, fn) == 40, "fn");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, part) == 48, "part");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, rs) == 56, "rs");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, rows) == 64, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, world) == 68, "world");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, flags) == 72, "flags");
-TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, pad0) == 76, "pad0");
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_mix_args) == 96, "tf_ds_aux_hc_mix_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, x) == 0 && offsetof(tf_ds_aux_hc_mix_args, xo) == 8, "hcm0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, g) == 16 && offsetof(tf_ds_aux_hc_mix_args, post) == 24, "hcm1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, comb) == 32 && offsetof(tf_ds_aux_hc_mix_args, fn) == 40, "hcm2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, part) == 48 && offsetof(tf_ds_aux_hc_mix_args, rs) == 56, "hcm3");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, rows) == 64 && offsetof(tf_ds_aux_hc_mix_args, world) == 68, "hcm4");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, flags) == 72 && offsetof(tf_ds_aux_hc_mix_args, pad0) == 76, "hcm5");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, pre_in) == 80 && offsetof(tf_ds_aux_hc_mix_args, out) == 88, "hcm6");
 
 /* w-link: tcp_proxy's mapped coherent slab header (coll.hip; tcp_proxy.zig Shared/Slot). One slot per gather in flight:
  * ready/done/consumed are generations (the gather's sequence number), bytes and site describe the gather for the host
@@ -395,18 +396,19 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, flags) == 48, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, pad0) == 52, "pad0");
 
 /* exl3.l2_prefetch's first parameter (ops.zig Prefetch, the CUDA kernel's TfDsPrefetch): up to 16 device ranges, each
- * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. */
+ * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. mode (padding to CUDA) is
+ * the HIP touch flavour: exl3.hip's, ops.zig Prefetch.mode, round.zig TF_DS_L2_PREFETCH_MODE. */
 typedef struct {
     uint64_t ptr[16];
     uint64_t bytes[16];
     int32_t n;
-    int32_t pad0;
+    int32_t mode;
 } tf_ds_prefetch;
 TF_DS_ASSERT(sizeof(tf_ds_prefetch) == 264, "tf_ds_prefetch size");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, ptr) == 0, "ptr");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, bytes) == 128, "bytes");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, n) == 256, "n");
-TF_DS_ASSERT(offsetof(tf_ds_prefetch, pad0) == 260, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_prefetch, mode) == 260, "mode");
 
 // tf_ds_markov_key (aux_markov.hip): a row's sampling seed, its first draft's position and 1 / its draft temperature
 typedef struct {
@@ -442,5 +444,114 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_rows) == 88, "n_rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_cols) == 92, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, id0) == 96, "id0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, step) == 100, "step");
+
+/* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
+#define TF_DS_EXL3_PBATCH_MAX 4
+
+typedef struct {
+    uint64_t x;
+    uint64_t suh;
+    uint64_t xh;
+    int64_t ldx;
+    int32_t x_dtype;
+    int32_t k;
+    int32_t first_blk;
+    int32_t n_blks;
+} tf_ds_exl3_prot_item;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_prot_item) == 48, "tf_ds_exl3_prot_item size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, x) == 0, "prot x");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, suh) == 8, "prot suh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, xh) == 16, "prot xh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, ldx) == 24, "prot ldx");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, x_dtype) == 32, "prot x_dtype");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, k) == 36, "prot k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, first_blk) == 40, "prot first_blk");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_item, n_blks) == 44, "prot n_blks");
+
+typedef struct {
+    int32_t n;
+    int32_t m;
+    int32_t shared_x;
+    int32_t pad0;
+    tf_ds_exl3_prot_item l[TF_DS_EXL3_PBATCH_MAX];
+} tf_ds_exl3_prot_args;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_prot_args) == 208, "tf_ds_exl3_prot_args size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, n) == 0, "prot_args n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, m) == 4, "prot_args m");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, shared_x) == 8, "prot_args shared_x");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_prot_args, l) == 16, "prot_args l");
+
+typedef struct {
+    uint64_t xh;
+    uint64_t words;
+    int64_t stride_k;
+    int64_t stride_nb;
+    uint64_t svh;
+    uint64_t out;
+    int64_t o_stride;
+    int32_t k;
+    int32_t n;
+    int32_t out_f32;
+    int32_t first_wg;
+} tf_ds_exl3_pgemm_item;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_pgemm_item) == 72, "tf_ds_exl3_pgemm_item size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, xh) == 0, "pgemm xh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, words) == 8, "pgemm words");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, stride_k) == 16, "pgemm stride_k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, stride_nb) == 24, "pgemm stride_nb");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, svh) == 32, "pgemm svh");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, out) == 40, "pgemm out");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, o_stride) == 48, "pgemm o_stride");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, k) == 56, "pgemm k");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, n) == 60, "pgemm n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, out_f32) == 64, "pgemm out_f32");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_item, first_wg) == 68, "pgemm first_wg");
+
+typedef struct {
+    int32_t n;
+    int32_t m;
+    tf_ds_exl3_pgemm_item l[TF_DS_EXL3_PBATCH_MAX];
+} tf_ds_exl3_pgemm_args;
+TF_DS_ASSERT(sizeof(tf_ds_exl3_pgemm_args) == 296, "tf_ds_exl3_pgemm_args size");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, n) == 0, "pgemm_args n");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, m) == 4, "pgemm_args m");
+TF_DS_ASSERT(offsetof(tf_ds_exl3_pgemm_args, l) == 8, "pgemm_args l");
+
+// Native 0-ULP HIP _hc_finish (aux_hc.hip, tf_ds_aux_hc_finish_d5120): grid (rows, 1, 1), block 256; flags bit 0: cc in out.
+typedef struct {
+    uint64_t x, part, base, scale, pre_in, nw, out, pre_out, post, comb;
+    float eps, hc_eps;
+    int32_t rows, iters, flags, pad0;
+} tf_ds_aux_hc_finish_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_finish_args) == 104, "tf_ds_aux_hc_finish_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, x) == 0 && offsetof(tf_ds_aux_hc_finish_args, part) == 8, "hcf0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, base) == 16 && offsetof(tf_ds_aux_hc_finish_args, scale) == 24, "hcf1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pre_in) == 32 && offsetof(tf_ds_aux_hc_finish_args, nw) == 40, "hcf2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, out) == 48 && offsetof(tf_ds_aux_hc_finish_args, pre_out) == 56, "hcf3");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, post) == 64 && offsetof(tf_ds_aux_hc_finish_args, comb) == 72, "hcf4");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, eps) == 80 && offsetof(tf_ds_aux_hc_finish_args, hc_eps) == 84, "hcf5");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, rows) == 88 && offsetof(tf_ds_aux_hc_finish_args, iters) == 92, "hcf6");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, flags) == 96 && offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "hcf7");
+
+// Native 0-ULP row-tiled HIP _hc_partial (aux_hc.hip, tf_ds_aux_hc_partial_d5120): grid (40*ceil(rows/32),1,1), 256.
+typedef struct {
+    uint64_t x, fn, part;
+    int32_t rows, pad0;
+} tf_ds_aux_hc_partial_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_partial_args) == 32, "tf_ds_aux_hc_partial_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_partial_args, x) == 0 && offsetof(tf_ds_aux_hc_partial_args, fn) == 8, "hcp0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_partial_args, part) == 16 && offsetof(tf_ds_aux_hc_partial_args, rows) == 24, "hcp1");
+
+// Fused tile-gather + topk_i64 + finish (aux.hip, tf_ds_aux_topk_i64_tiles): grid (rows, 1, 1), block 1024.
+typedef struct {
+    uint64_t keys, tpos, vis, out;
+    int64_t ks;
+    int32_t rows, n, k, pad0;
+} tf_ds_aux_topk_tiles_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_topk_tiles_args) == 56, "tf_ds_aux_topk_tiles_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, keys) == 0 && offsetof(tf_ds_aux_topk_tiles_args, tpos) == 8, "tkt0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, vis) == 16 && offsetof(tf_ds_aux_topk_tiles_args, out) == 24, "tkt1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, ks) == 32 && offsetof(tf_ds_aux_topk_tiles_args, rows) == 40, "tkt2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, n) == 44 && offsetof(tf_ds_aux_topk_tiles_args, k) == 48, "tkt3");
 
 #endif

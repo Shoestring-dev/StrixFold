@@ -1,0 +1,10 @@
+{
+ "id": "off-by-one-pages",
+ "prompt": "pager.py is a small pagination helper and its tests fail. Pages are 1-indexed: page 1 is the first per_page items, the last page may be short, and a page past the end is an empty list. page_count() is already correct. Fix pager.py, run the tests, and stop when they pass.",
+ "tools": ["read_file", "write_file", "run_tests"],
+ "max_steps": 10,
+ "timeout_s": 180,
+ "test_timeout_s": 30,
+ "test": ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+ "grade": ["python3", "{task}/hidden/test_pager_hidden.py", "{workspace}"]
+}

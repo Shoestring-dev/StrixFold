@@ -23,6 +23,18 @@ extern "C" __global__ void tf_smoke_wait_write(uint32_t* out, uint32_t value, ui
     }
 }
 
+// The same delay, then a system-scope release store of `value` to a 64-bit host-mapped word: the device write to
+// coherent host memory that coll.stage's slot publish is (tf-dsv41-hip-smoke's mwaitx_gpu_write_wake waits on it with
+// MONITORX/MWAITX and times how long after the launch that store wakes the host).
+extern "C" __global__ void tf_smoke_store_word(uint64_t* out, uint64_t value, uint64_t ticks) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint64_t t0 = wall_clock64();
+        while (wall_clock64() - t0 < ticks) __builtin_amdgcn_s_sleep(1);
+        __threadfence_system();
+        __hip_atomic_store(out, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 // The wavefront width the code object runs at.
 extern "C" __global__ void tf_smoke_wave(int32_t* out) {
     if (threadIdx.x == 0) out[0] = warpSize;
@@ -55,4 +67,14 @@ extern "C" __global__ void tf_smoke_f16x2_lanes(const uint16_t* in, uint32_t* ou
     __builtin_memcpy(lanes, &v, sizeof(lanes));
     out[2] = lanes[1];
     out[3] = lanes[0];
+}
+
+// Isolated RDMA validation only: GPU-produced byte patterns and GPU-side consumers, including partial words.
+extern "C" __global__ void __launch_bounds__(256) tf_smoke_bulk_pattern(uint8_t* out, uint64_t n, uint32_t seed) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (uint8_t)(i * 37 + (uint64_t)seed * 17);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_smoke_bulk_verify(const uint8_t* in, uint64_t n, uint32_t seed, uint32_t* bad) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && in[i] != (uint8_t)(i * 37 + (uint64_t)seed * 17)) atomicAdd(bad, 1u);
 }

@@ -1,0 +1,365 @@
+{
+  "records": [
+    {
+      "profile": "production-compare-20261206T163204Z-32768-ABC-andromeda.jsonl.gz",
+      "samples": 377,
+      "min_MemAvailable_gib": 13.386947631835938,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163827712
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 515,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 511
+      },
+      "swapin_pages": 119,
+      "swapout_pages": 2719
+    },
+    {
+      "profile": "production-compare-20261206T163204Z-32768-ABC-vivian.jsonl.gz",
+      "samples": 378,
+      "min_MemAvailable_gib": 12.501567840576172,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 178634752
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 707,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 2,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T164018Z-32768-CBA-andromeda.jsonl.gz",
+      "samples": 369,
+      "min_MemAvailable_gib": 13.407264709472656,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163639296
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 643,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 639
+      },
+      "swapin_pages": 40,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T164018Z-32768-CBA-vivian.jsonl.gz",
+      "samples": 370,
+      "min_MemAvailable_gib": 12.480060577392578,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 178249728
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 643,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 639
+      },
+      "swapin_pages": 1,
+      "swapout_pages": 11
+    },
+    {
+      "profile": "production-compare-20261206T164822Z-65536-ABC-andromeda.jsonl.gz",
+      "samples": 600,
+      "min_MemAvailable_gib": 13.07461166381836,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163254272
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 707,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 86,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T164822Z-65536-ABC-vivian.jsonl.gz",
+      "samples": 601,
+      "min_MemAvailable_gib": 12.382156372070312,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 179032064
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 707,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 0,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T170021Z-65536-CBA-andromeda.jsonl.gz",
+      "samples": 598,
+      "min_MemAvailable_gib": 13.395782470703125,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163631104
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 515,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 511
+      },
+      "swapin_pages": 111,
+      "swapout_pages": 1819
+    },
+    {
+      "profile": "production-compare-20261206T170021Z-65536-CBA-vivian.jsonl.gz",
+      "samples": 599,
+      "min_MemAvailable_gib": 12.483474731445312,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 178683904
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 643,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 639
+      },
+      "swapin_pages": 2,
+      "swapout_pages": 19
+    },
+    {
+      "profile": "production-compare-20261206T171219Z-16384-ABC-andromeda.jsonl.gz",
+      "samples": 379,
+      "min_MemAvailable_gib": 13.41561508178711,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163303424
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 579,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 24,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T171219Z-16384-ABC-vivian.jsonl.gz",
+      "samples": 380,
+      "min_MemAvailable_gib": 12.491966247558594,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 179929088
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 835,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 831
+      },
+      "swapin_pages": 0,
+      "swapout_pages": 1
+    },
+    {
+      "profile": "production-compare-20261206T172033Z-16384-CBA-andromeda.jsonl.gz",
+      "samples": 413,
+      "min_MemAvailable_gib": 13.428081512451172,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163532800
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 707,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 674,
+      "swapout_pages": 8
+    },
+    {
+      "profile": "production-compare-20261206T172033Z-16384-CBA-vivian.jsonl.gz",
+      "samples": 414,
+      "min_MemAvailable_gib": 12.511009216308594,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 178728960
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 579,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 0,
+      "swapout_pages": 31
+    },
+    {
+      "profile": "production-compare-20261206T172922Z-32768-ABC-andromeda.jsonl.gz",
+      "samples": 371,
+      "min_MemAvailable_gib": 13.420280456542969,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163778560
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 515,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 511
+      },
+      "swapin_pages": 321,
+      "swapout_pages": 1716
+    },
+    {
+      "profile": "production-compare-20261206T172922Z-32768-ABC-vivian.jsonl.gz",
+      "samples": 372,
+      "min_MemAvailable_gib": 12.427661895751953,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 179322880
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 579,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 10,
+      "swapout_pages": 1
+    },
+    {
+      "profile": "production-compare-20261206T173727Z-32768-CBA-andromeda.jsonl.gz",
+      "samples": 369,
+      "min_MemAvailable_gib": 13.431236267089844,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725251584,
+        "card0/mem_info_vram_used": 163704832
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 835,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 831
+      },
+      "swapin_pages": 115,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T173727Z-32768-CBA-vivian.jsonl.gz",
+      "samples": 370,
+      "min_MemAvailable_gib": 12.521183013916016,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115054931968,
+        "card0/mem_info_vram_used": 178814976
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 706,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 702
+      },
+      "swapin_pages": 0,
+      "swapout_pages": 258
+    },
+    {
+      "profile": "production-compare-20261206T174530Z-65536-ABC-andromeda.jsonl.gz",
+      "samples": 601,
+      "min_MemAvailable_gib": 13.388622283935547,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 162889728
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 707,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 116,
+      "swapout_pages": 58
+    },
+    {
+      "profile": "production-compare-20261206T174530Z-65536-ABC-vivian.jsonl.gz",
+      "samples": 602,
+      "min_MemAvailable_gib": 12.505786895751953,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 180506624
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 515,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 511
+      },
+      "swapin_pages": 4,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T175729Z-65536-CBA-andromeda.jsonl.gz",
+      "samples": 601,
+      "min_MemAvailable_gib": 13.404865264892578,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 162967552
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 579,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 92,
+      "swapout_pages": 1305
+    },
+    {
+      "profile": "production-compare-20261206T175729Z-65536-CBA-vivian.jsonl.gz",
+      "samples": 602,
+      "min_MemAvailable_gib": 12.498355865478516,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 181207040
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 643,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 639
+      },
+      "swapin_pages": 0,
+      "swapout_pages": 66
+    },
+    {
+      "profile": "production-compare-20261206T180930Z-16384-ABC-andromeda.jsonl.gz",
+      "samples": 376,
+      "min_MemAvailable_gib": 13.408153533935547,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163250176
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 707,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 703
+      },
+      "swapin_pages": 64,
+      "swapout_pages": 0
+    },
+    {
+      "profile": "production-compare-20261206T180930Z-16384-ABC-vivian.jsonl.gz",
+      "samples": 377,
+      "min_MemAvailable_gib": 12.508052825927734,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 180932608
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 643,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 639
+      },
+      "swapin_pages": 112,
+      "swapout_pages": 120
+    },
+    {
+      "profile": "production-compare-20261206T181742Z-16384-CBA-andromeda.jsonl.gz",
+      "samples": 409,
+      "min_MemAvailable_gib": 13.41672134399414,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 113725509632,
+        "card0/mem_info_vram_used": 163778560
+      },
+      "rdma_error_counter_deltas": {
+        "rocep195s0/hw_counters/resp_cqe_error": 579,
+        "rocep195s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 57,
+      "swapout_pages": 12
+    },
+    {
+      "profile": "production-compare-20261206T181742Z-16384-CBA-vivian.jsonl.gz",
+      "samples": 410,
+      "min_MemAvailable_gib": 12.570667266845703,
+      "gpu_memory_peak_bytes": {
+        "card0/mem_info_gtt_used": 115055190016,
+        "card0/mem_info_vram_used": 180035584
+      },
+      "rdma_error_counter_deltas": {
+        "rocep197s0/hw_counters/resp_cqe_error": 579,
+        "rocep197s0/hw_counters/resp_cqe_flush_error": 575
+      },
+      "swapin_pages": 6,
+      "swapout_pages": 69
+    }
+  ],
+  "limits": "Full sampled-window counters include warmups, startup and recovery. OS-global swap/pressure is not attributed exclusively to inference. GPU GTT/VRAM counters are not added together or equated with free system memory. Original versus larger-batch net memory reduction is not claimed."
+}

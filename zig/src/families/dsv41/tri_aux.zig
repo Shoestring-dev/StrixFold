@@ -47,8 +47,19 @@ pub const AttnArgs = extern struct {
 /// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax.
 pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64, out: u64, tmax: u64, rows: i32, n: i32, nt: i32, flags: i32 };
 
-/// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
-pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
+/// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written), 2 write MALL-hot pre-collapse cc to out using pre_in.
+pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0, pre_in: u64 = 0, out: u64 = 0 };
+
+/// tf_ds_aux_hc_finish_args: 0-ULP HIP replacement for Triton _hc_finish (flags bit 0: read MALL-hot cc from out).
+pub const HcFinishArgs = extern struct { x: u64, part: u64, base: u64, scale: u64, pre_in: u64, nw: u64, out: u64, pre_out: u64, post: u64, comb: u64, eps: f32, hc_eps: f32, rows: i32, iters: i32, flags: i32 = 0, pad0: i32 = 0 };
+
+/// tf_ds_aux_hc_partial_args: 0-ULP row-tiled HIP replacement for Triton _hc_partial (32 rows/WG).
+pub const HcPartialArgs = extern struct { x: u64, @"fn": u64, part: u64, rows: i32, pad0: i32 = 0 };
+
+/// tf_ds_aux_topk_tiles_args: fused tile-gather + topk_i64 + finish for topkSelectPruned (k <= 512).
+pub const TopkTilesArgs = extern struct { keys: u64, tpos: u64, vis: u64, out: u64, ks: i64, rows: i32, n: i32, k: i32, pad0: i32 = 0 };
+pub const topk_tiles_block = 1024;
+pub const topk_tiles_max_k = 512;
 
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
 pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i32, flags: i32 = 0, pad0: i32 = 0 };
@@ -64,6 +75,63 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
+
+/// Multi-CTA Markov race params (aux.markov_race_part / aux.markov_race_finish): 1024 vocab cols per WG across all CUs.
+pub const MarkovRacePartArgs = extern struct {
+    lg: u64,
+    tok: u64,
+    slot: u64,
+    cache: u64,
+    stage: u64,
+    keys: u64,
+    pv: u64,
+    pi: u64,
+    l_row: i64,
+    t_stride: i64,
+    c_row: i64,
+    s_row: i64,
+    n_rows: i32,
+    n_cols: i32,
+    id0: i32,
+    step: i32,
+    n_part: i32,
+};
+pub const MarkovRaceFinishArgs = extern struct { pv: u64, pi: u64, send: u64, n_rows: i32, n_part: i32, id0: i32 };
+pub const markov_race_part_block = 256;
+pub const markov_race_finish_block = 64;
+
+/// Fused drafter confidence head (aux.draft_conf): 1 WG per (stream, step) row.
+pub const DraftConfArgs = extern struct {
+    xc: u64,
+    emb: u64,
+    tok: u64,
+    confw: u64,
+    out: u64,
+    d: i32,
+    rank: i32,
+    block: i32,
+    steps: i32,
+    ts: i32,
+    n_streams: i32,
+    vocab: i32,
+};
+pub const draft_conf_block = 256;
+
+/// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
+pub const RoutePartsArgs = extern struct {
+    s: u64,
+    bias: u64,
+    pick: u64,
+    wts: u64,
+    scale: f32,
+    shared_id: i32,
+    ne: i32,
+    topk: i32,
+    slots: i32,
+    kc: i32,
+};
+pub const route_parts_block = 256;
+pub const route_parts_max_ne = 512;
 
 /// The kernels' compiled shapes (registry.json's specs) and limits.
 pub const attn_heads = 32;
@@ -148,10 +216,18 @@ pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
+    hc_finish: ?gpu.Function = null, // 0-ULP HIP _hc_finish (single X pass, 10-VGPR cc cache)
+    hc_partial: ?gpu.Function = null, // 0-ULP row-tiled HIP _hc_partial (32 rows/WG)
+    topk_i64_tiles: ?gpu.Function = null, // fused tile-gather + topk_i64 + finish (k <= 512)
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
+    route_parts: ?gpu.Function = null, // fast HIP MoE router (kc > 0 or kc == 0, ne <= 512)
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
+    markov_race_part: ?gpu.Function = null, // multi-CTA Markov pass 1 (sampled or greedy when draft_hip)
+    markov_race_finish: ?gpu.Function = null, // multi-CTA Markov pass 2 (reduces pv/pi into send)
+    draft_conf: ?gpu.Function = null, // fused drafter confidence head (replaces 5 + 2*N launches + hipBLAS xv)
+    draft_hip: bool = false, // true when TF_DS_AUX != triton (enables greedy multi-CTA Markov and fused draft_conf)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.
@@ -164,6 +240,11 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
 /// aux.hc_mix_pf's grid: 10 column blocks a group of 32 rows.
 pub fn hcGrid(rows: usize) [3]u32 {
     return .{ @intCast(hc_cols * ((rows + hc_rows_wg - 1) / hc_rows_wg)), 1, 1 };
+}
+
+/// aux.hc_partial's grid: 40 blocks a group of 32 rows.
+pub fn hcPartialGrid(rows: usize) [3]u32 {
+    return .{ @intCast(hc_nb * ((rows + hc_rows_wg - 1) / hc_rows_wg)), 1, 1 };
 }
 
 /// aux.gate_logits' grid: the router build's 128 rows by 64 experts a workgroup, or the indexer build's 32 rows.

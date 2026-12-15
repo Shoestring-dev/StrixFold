@@ -54,8 +54,10 @@ pub const flags = [_]Flag{
     .{ .name = "--reasoning-effort", .choices = &.{ "low", "medium", "high", "xhigh" }, .native = true },
     .{ .name = "--thinking-budget", .native = true },
     .{ .name = "--loop-guard", .kind = .store_true, .native = true },
+    .{ .name = "--drop-reasoning-history", .kind = .store_true, .native = true },
     .{ .name = "--no-drafts", .kind = .store_true, .native = true },
     .{ .name = "--keep-warm", .native = true },
+    .{ .name = "--sse-keepalive", .native = true },
     .{ .name = "--compact-at", .native = true },
     .{ .name = "--compact-keep", .native = true },
     .{ .name = "--compact-memory", .native = true },
@@ -99,7 +101,7 @@ pub const flags = [_]Flag{
 };
 
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
+pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_SSE_KEEPALIVE", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
 
 pub const Args = struct {
@@ -131,8 +133,10 @@ pub const Args = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
     loop_guard: bool = false,
+    drop_reasoning_history: bool = false,
     no_drafts: bool = false,
     keep_warm: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
+    sse_keepalive_s: ?u32 = null, // --sse-keepalive: seconds a silent stream waits before an SSE comment (null: the env, else 25; 0: off)
     compact_auto: bool = false,
     compact_fraction: ?f64 = null,
     compact_keep: ?u32 = null,
@@ -244,7 +248,11 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         const n = try int(u, a, name, v);
         if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --vision-image-memo: expected a picture count from 0 (0: off): '{s}'", .{v});
         out.vision_image_memo = @intCast(n);
-    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--compact-at")) {
+    } else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--draft-temperature")) out.draft_temperature = try draftTemperature(u, a, name, v) else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--drop-reasoning-history")) out.drop_reasoning_history = true else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--sse-keepalive")) {
+        const n = try int(u, a, name, v);
+        if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --sse-keepalive: a whole number of seconds from 0 (0: off): '{s}'", .{v});
+        out.sse_keepalive_s = @intCast(n);
+    } else if (is(name, "--compact-at")) {
         if (std.mem.eql(u8, v, "auto")) out.compact_auto = true else {
             const f = try float(u, a, name, v);
             if (!(f > 0 and f <= 1)) return fail(u, a, "argument --compact-at: expected auto or a fraction in (0, 1]: '{s}'", .{v});
@@ -352,6 +360,11 @@ test "parse and capabilities share the table" {
     try std.testing.expect(on.compact_auto);
     try std.testing.expectEqual(@as(?u32, 100), on.compact_keep);
     try std.testing.expectEqualStrings("notes", on.compact_memory.?);
+    try std.testing.expect((try parse(a, &.{"m"}, &u)).sse_keepalive_s == null);
+    try std.testing.expectEqual(@as(?u32, 25), (try parse(a, &.{ "m", "--sse-keepalive", "25" }, &u)).sse_keepalive_s);
+    try std.testing.expectEqual(@as(?u32, 0), (try parse(a, &.{ "m", "--sse-keepalive=0" }, &u)).sse_keepalive_s);
+    for ([_][]const u8{ "-1", "x", "4294967296" }) |bad| try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--sse-keepalive", bad }, &u));
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\"--sse-keepalive\": {}") != null);
     try std.testing.expectEqual(@as(?f64, 0.5), (try parse(a, &.{ "m", "--compact-at", "0.5" }, &u)).compact_fraction);
     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--compact-at", "0" }, &u));
     try std.testing.expectError(error.Usage, parse(a, &.{ "m", "--compact-at", "2" }, &u));

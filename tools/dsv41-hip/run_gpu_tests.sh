@@ -13,6 +13,7 @@ bin=$root/zig-out/native-hip/test
 programs=(tf-dsv41-hip-smoke)
 [ -x "$bin/tf-dsv41-hip-abi-test" ] && programs+=(tf-dsv41-hip-abi-test)
 [ -x "$bin/tf-dsv41-hip-glue-test" ] && programs+=(tf-dsv41-hip-glue-test)
+[ -x "$bin/tf-dsv41-hip-route-test" ] && programs+=(tf-dsv41-hip-route-test)
 
 {
   echo "{"
@@ -38,12 +39,18 @@ for p in "${programs[@]}"; do
   [ "$p" = tf-dsv41-hip-abi-test ] && extra=(--kit "$bin/kit" --scratch "$scratch")
   [ "$p" = tf-dsv41-hip-abi-test ] && [ -n "${EXTRA_KIT:-}" ] && extra+=(--extra-kit "$EXTRA_KIT")
   [ "$p" = tf-dsv41-hip-glue-test ] && extra=(--kit "$bin/dsv41-kit")
+  [ "$p" = tf-dsv41-hip-route-test ] && extra=(--kit "$bin/route-kit")
   if [ "$p" = tf-dsv41-hip-glue-test ] && [ -n "${CROSS:-}" ]; then for c in $CROSS; do extra+=(--cross "$c"); done; fi
   start=$(date +%s.%N)
   timeout 600 "$bin/$p" "${extra[@]}" --receipt "$out/$p.json" > "$out/$p.log" 2>&1
   rc=$?
   end=$(date +%s.%N)
   [ $rc -ne 0 ] && status=1
+  if [ $rc -ne 0 ]; then
+    echo "---- $p failed (exit $rc); failing checks:" >&2
+    grep -v '^PASS ' "$out/$p.log" | tail -45 >&2
+    echo "---- full log: $out/$p.log" >&2
+  fi
   [ $first -eq 1 ] || echo "," >> "$out/run.json"
   first=0
   printf '    {"program": "%s", "exit": %d, "seconds": %.1f, "receipt": "%s.json"}' "$p" $rc "$(echo "$end - $start" | bc)" "$p" >> "$out/run.json"

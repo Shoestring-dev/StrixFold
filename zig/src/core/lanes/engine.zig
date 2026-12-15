@@ -95,6 +95,29 @@ pub const Engine = struct {
         return true;
     }
 
+    /// Prefill two equal-length prompts in one shared pass when the backend has one (else one after the other), then
+    /// enter both: their first tokens are drawn by the pass and read by `enter`.
+    pub fn fillPair(e: *Engine, a: *Stream, b: *Stream, budget_ns: u64) !bool {
+        _ = e.arena.reset(.retain_capacity);
+        try trail.event(e, &.{ f("ev", str("add")), f("stream", str(a.id)) });
+        try trail.event(e, &.{ f("ev", str("add")), f("stream", str(b.id)) });
+        const done = (try e.backend.prefillPair(a, b, budget_ns)) orelse blk: {
+            const da = e.fillStream(a, budget_ns, false) catch |err| {
+                e.backend.release(a);
+                return err;
+            };
+            const db = e.fillStream(b, budget_ns, false) catch |err| {
+                e.backend.release(b);
+                return err;
+            };
+            break :blk da and db;
+        };
+        if (!done) return false;
+        try e.enter(a);
+        try e.enter(b);
+        return true;
+    }
+
     /// A stream whose prompt is in takes its first token and joins the rounds.
     fn enter(e: *Engine, s: *Stream) !void {
         if (s.isCancelled()) { // cancelled in its last chunk: no first token

@@ -1,5 +1,13 @@
 # Results
 
+The upstream figures below describe orenaksakal’s USB4 pair. This branch’s Mellanox comparisons are recorded in [ORIGINAL-TO-CURRENT.md](../tools/dsv41-hip/ORIGINAL-TO-CURRENT.md). The December source merge has not been benchmarked on that pair.
+
+> **This fork (2026-12-12, served build):** one chat **68.0 tok/s** (`hb.py`'s six fixed 400-token prompts; code 85.0
+> / prose 48.4 / JSON 83.2), prompt reading **1,721 tok/s** at 8K and **1,815** at 32K, several chats
+> **68.0 / 136.4 / 138.7 / 137.4 / 137.7 / 136.2 / 139.4 / 139.1** for 1–8 (six fixed prompts, 400 tokens,
+> STREAMS=8). The October eight-category tables below are the original StrixFold main benchmarks and are kept for
+> comparison; the prompt sets differ.
+
 Measured on the two boxes described in the README, 18–22 October 2026. Nothing here is projected.
 
 ## How we measure
@@ -136,3 +144,35 @@ reads decoded at about 3 tok/s. How a harness keeps its prompts cached: [api.md]
 sharing an M5 pair decoded at a median of 27.3 and 27.6 tok/s each, against 21.2 and 23.5 before.
 
 The older, more detailed engineering results (19 Oct, per-category tables) are in `tools/dsv41-hip/RESULTS.md`.
+
+## December 2026: host-side changes
+
+The tables above come from the 18–22 October run and are unchanged. This tree adds protocol and host-memory work
+whose numbers are below; none of it is a decode-speed claim, and the engine switches keep the same bytes, so the pair
+still has to be re-run before comparing throughput.
+
+| Change | Before | After | Measured with |
+|---|---|---|---|
+| A replayed assistant turn's thinking sent as `reasoning` (vLLM, LiteLLM's `hosted_vllm`) | read as nothing: 26 prompt tokens | read as `reasoning_content`: 94 | `fake_serve`, the same history with and without the field |
+| `--drop-reasoning-history` (`DROP_REASONING_HISTORY=1`) | — | 26 prompt tokens, the reply's own reasoning still streams | the same request, flag on |
+| A stream silent before its first token | nothing for 126 s, which a proxy cuts | `: keepalive` at 25 s, on by default | `curl -N` with timestamps, a scripted 26 s wait |
+| Six pictures, each preparing 4 MiB of scratch | 25.2 MB retained for the request | 6.9 MB peak, 0.6 MB retained | accounting allocator in `image_scratch_test.zig` |
+| The rounds' graph cache | unbounded for the process's life | 128 stretches, the least recently replayed evicted | host test in `round.zig` |
+| A multi-turn tool loop | — | 3/3 dry run | `tools/dsv41-hip/agentic_eval.py --dry-run` |
+
+The 4 MiB per picture is the test's synthetic preparation; a full-size screenshot prepares more, so the saving on the
+pair is larger. The three tasks are a smoke test of the harness, not a model score. What each change does, and the
+loop and indexer-split work still to be wired, are in [CHANGES.md](../CHANGES.md) and
+[LOOP-PORT.md](LOOP-PORT.md).
+
+**After the December merge (`fb1be5c`).** The pair was deployed and run on 2026-12-14, same `hb.py` suite and server
+settings, run `20261214T051156Z`:
+
+| | One chat | code | prose | JSON | pp8k | pp32k |
+|---|---:|---:|---:|---:|---:|---:|
+| First run (cold graph cache) | 68.59 | 85.64 | 48.98 | 83.55 | 1,710.5 | 1,809.6 |
+| Second run (same server, warm) | 158.55 | 155.23 | 167.88 | 154.50 | 1,721.6 | 1,816.5 |
+
+Cold is within 1% of the 2026-12-12 row, so the merge's engine switches changed no steady-state score. The warm run
+is 2.3x cold because the round graph cache is populated; the old build's warm run was not taken, so the warm figure is
+not a merge gain. Eight chats were not re-run. Raw run: `~/tfp/run/serve/20261214T051156Z/first_light.json` on node1.

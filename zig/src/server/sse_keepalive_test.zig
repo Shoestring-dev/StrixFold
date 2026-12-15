@@ -173,6 +173,16 @@ test "a stream silent past the keepalive sends comments after its role chunk unt
     try std.testing.expect(off.n >= 3); // the role, the text, the last chunk
 }
 
+test "the keepalive defaults to 25 s; the flag wins over the environment; 0 turns it off" {
+    try std.testing.expectEqual(@as(u32, 25), try server.serve.keepaliveSeconds(null, null));
+    try std.testing.expectEqual(@as(u32, 25), server.serve.default_sse_keepalive_s);
+    try std.testing.expectEqual(@as(u32, 7), try server.serve.keepaliveSeconds(null, " 7 "));
+    try std.testing.expectEqual(@as(u32, 0), try server.serve.keepaliveSeconds(null, "0"));
+    try std.testing.expectEqual(@as(u32, 3), try server.serve.keepaliveSeconds(3, "7"));
+    try std.testing.expectEqual(@as(u32, 0), try server.serve.keepaliveSeconds(0, "7"));
+    try std.testing.expectError(error.InvalidCharacter, server.serve.keepaliveSeconds(null, "x"));
+}
+
 /// A streamed POST through the server's own routes over a socket pair: the body as the client reads it.
 fn wire(srv: *server.Server, backend: anytype, path: []const u8, body: []const u8) ![]u8 {
     var pair: [2]std.c.fd_t = undefined;
@@ -288,6 +298,48 @@ test "on the wire the comments sit between whole SSE frames on chat, completions
         };
         try std.testing.expectEqualStrings(without, plain[0..k]);
     }
+}
+
+/// A streamed chat through the server's own routes, its reply `delay_ms` after the submit and no `prefilled` event
+/// before it: the engine is reading the prompt, so the wait is the cold prefill's.
+fn coldPrefill(keepalive_ms: u32, delay_ms: i64, body: []const u8) ![]u8 {
+    var text: TestText = .{};
+    var backend: SlowEngine = .{ .delay_ms = delay_ms };
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
+        .served_name = "test-model",
+        .model_ids = &.{"test-model"},
+        .enable_thinking = false,
+        .use_drafts = false,
+        .sse_keepalive_ms = keepalive_ms,
+    }, null);
+    defer srv.deinit();
+    return wire(srv, &backend, "/v1/chat/completions", body);
+}
+
+/// A tool-using chat whose stream opens with no role chunk, so its first bytes are the keepalives.
+const prefill_body = "{\"model\":\"test-model\",\"max_tokens\":2,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
+    "\"tools\":[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}]}";
+
+test "a cold prefill sends keepalives before the first token, once the stream opens" {
+    // a tool-using chat sends no role chunk when it opens: the first bytes after the head are the keepalives
+    const body = try coldPrefill(100, 450, prefill_body);
+    defer std.testing.allocator.free(body);
+    errdefer std.debug.print("{s}\n", .{body});
+    var order: [64]u8 = undefined;
+    const seq = try frames(body, &order);
+    const comments = std.mem.count(u8, seq, "c");
+    try std.testing.expect(comments >= 2);
+    // the silence before the first token is exactly this run of comments: nothing was written before them, and the
+    // reply's own events (its role chunk, then the text) all come after them
+    try std.testing.expectEqual(@as(u8, 'c'), seq[0]);
+    try std.testing.expectEqual(@as(?usize, comments - 1), std.mem.lastIndexOfScalar(u8, seq, 'c'));
+    try std.testing.expect(std.mem.indexOfScalar(u8, seq, 'e').? > std.mem.lastIndexOfScalar(u8, seq, 'c').?);
+    try std.testing.expect(std.mem.indexOf(u8, body, "hi") != null);
+    // off: no comment before that first token, and the wire is as a server without the keepalive
+    const plain = try coldPrefill(0, 450, prefill_body);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, plain, ": keepalive"));
+    try std.testing.expectEqual(@as(u8, 'e'), (try frames(plain, &order))[0]);
 }
 
 /// An engine that sends `head` at once, then `steps` tokens 'a' (one every step_ms, or all at once), then `tail`.

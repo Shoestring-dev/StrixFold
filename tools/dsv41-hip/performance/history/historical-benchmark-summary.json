@@ -1,0 +1,434 @@
+[
+  {
+    "label": "chunk4096",
+    "tokens": 4096,
+    "n": 3,
+    "median_tps": 1725.018709461955,
+    "min_tps": 1693.9633531541383,
+    "max_tps": 1735.828586927041,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "19802344dc3df72a4f6572f04cb0ebd13fb2dd0cacf512221eb98c39f6b10424"
+    ]
+  },
+  {
+    "label": "chunk4096",
+    "tokens": 8192,
+    "n": 3,
+    "median_tps": 1814.3972599766385,
+    "min_tps": 1806.6361238127959,
+    "max_tps": 1815.038855391122,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "0c9d7fe2ac2eb07839357bfa1795e82e26779ad733174c9125e40a879bb9c5e9"
+    ]
+  },
+  {
+    "label": "chunk4096",
+    "tokens": 16384,
+    "n": 3,
+    "median_tps": 1834.2707698921643,
+    "min_tps": 1801.3893479221242,
+    "max_tps": 1835.2035592912787,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "chunk4096",
+    "tokens": 32768,
+    "n": 3,
+    "median_tps": 1832.3310815590305,
+    "min_tps": 1806.9949808023332,
+    "max_tps": 1832.3754481821027,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 4096,
+    "n": 3,
+    "median_tps": 1725.515042649205,
+    "min_tps": 1656.991444001699,
+    "max_tps": 1731.723991268661,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "19802344dc3df72a4f6572f04cb0ebd13fb2dd0cacf512221eb98c39f6b10424"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 8192,
+    "n": 3,
+    "median_tps": 1811.15803348741,
+    "min_tps": 1774.289266329656,
+    "max_tps": 1812.385771798242,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "0c9d7fe2ac2eb07839357bfa1795e82e26779ad733174c9125e40a879bb9c5e9"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 16384,
+    "n": 3,
+    "median_tps": 1834.0824779636407,
+    "min_tps": 1734.099580118015,
+    "max_tps": 1837.9562877366327,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 32768,
+    "n": 3,
+    "median_tps": 1815.5978069652965,
+    "min_tps": 1498.6512230462993,
+    "max_tps": 1833.818482638325,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 65536,
+    "n": 4,
+    "median_tps": 1800.0779084187275,
+    "min_tps": 999.6671945365845,
+    "max_tps": 1810.8842832895468,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a9e7eefaa257466d17b8868700f6e23011c1f7a0539f6a58728518d4bb2e2ce9"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 131072,
+    "n": 4,
+    "median_tps": 1740.277618940332,
+    "min_tps": 1292.6628826782694,
+    "max_tps": 1745.8862276040925,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "d4f0407c2d02061d24afc89f7c801122cb8e4953a26b964a55d7fe3e90f71fca"
+    ]
+  },
+  {
+    "label": "chunk4096-final",
+    "tokens": 262144,
+    "n": 1,
+    "median_tps": 1283.8982926122555,
+    "min_tps": 1283.8982926122555,
+    "max_tps": 1283.8982926122555,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "289f7da1d000338d838d130739f7474919d3636f50612ccd33ec30f523c23d52"
+    ]
+  },
+  {
+    "label": "chunk4096-ordered",
+    "tokens": 16384,
+    "n": 2,
+    "median_tps": 1814.6511097508092,
+    "min_tps": 1786.182487365953,
+    "max_tps": 1843.1197321356653,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "chunk4096-ordered",
+    "tokens": 32768,
+    "n": 2,
+    "median_tps": 1812.825171696924,
+    "min_tps": 1791.2894178790452,
+    "max_tps": 1834.3609255148028,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "chunk4096-ordered",
+    "tokens": 65536,
+    "n": 2,
+    "median_tps": 1801.6137189308406,
+    "min_tps": 1799.5264490792722,
+    "max_tps": 1803.7009887824088,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a9e7eefaa257466d17b8868700f6e23011c1f7a0539f6a58728518d4bb2e2ce9"
+    ]
+  },
+  {
+    "label": "chunk4096-ordered",
+    "tokens": 131072,
+    "n": 2,
+    "median_tps": 1743.9377639018908,
+    "min_tps": 1743.3832717831463,
+    "max_tps": 1744.4922560206355,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "d4f0407c2d02061d24afc89f7c801122cb8e4953a26b964a55d7fe3e90f71fca"
+    ]
+  },
+  {
+    "label": "chunk4096-ordered",
+    "tokens": 262144,
+    "n": 1,
+    "median_tps": 1665.6024526972053,
+    "min_tps": 1665.6024526972053,
+    "max_tps": 1665.6024526972053,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "289f7da1d000338d838d130739f7474919d3636f50612ccd33ec30f523c23d52"
+    ]
+  },
+  {
+    "label": "chunk4096-shared",
+    "tokens": 4096,
+    "n": 3,
+    "median_tps": 1732.2952531472918,
+    "min_tps": 1698.8780188162355,
+    "max_tps": 1734.7486329748779,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "19802344dc3df72a4f6572f04cb0ebd13fb2dd0cacf512221eb98c39f6b10424"
+    ]
+  },
+  {
+    "label": "chunk4096-shared",
+    "tokens": 8192,
+    "n": 3,
+    "median_tps": 1810.0655287028624,
+    "min_tps": 1805.8798230184868,
+    "max_tps": 1810.1027242134383,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "0c9d7fe2ac2eb07839357bfa1795e82e26779ad733174c9125e40a879bb9c5e9"
+    ]
+  },
+  {
+    "label": "chunk4096-shared",
+    "tokens": 16384,
+    "n": 3,
+    "median_tps": 1833.7874897280367,
+    "min_tps": 1833.0616111877623,
+    "max_tps": 1834.2621449895557,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "chunk4096-shared",
+    "tokens": 32768,
+    "n": 3,
+    "median_tps": 1833.2329758376115,
+    "min_tps": 1829.910571832534,
+    "max_tps": 1833.2385141883806,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 4096,
+    "n": 1,
+    "median_tps": 1681.7066366236784,
+    "min_tps": 1681.7066366236784,
+    "max_tps": 1681.7066366236784,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "19802344dc3df72a4f6572f04cb0ebd13fb2dd0cacf512221eb98c39f6b10424"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 8192,
+    "n": 1,
+    "median_tps": 1767.0729510786973,
+    "min_tps": 1767.0729510786973,
+    "max_tps": 1767.0729510786973,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "0c9d7fe2ac2eb07839357bfa1795e82e26779ad733174c9125e40a879bb9c5e9"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 16384,
+    "n": 1,
+    "median_tps": 1818.4915865351238,
+    "min_tps": 1818.4915865351238,
+    "max_tps": 1818.4915865351238,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 32768,
+    "n": 1,
+    "median_tps": 1821.8244764853844,
+    "min_tps": 1821.8244764853844,
+    "max_tps": 1821.8244764853844,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 65536,
+    "n": 1,
+    "median_tps": 1795.433703837874,
+    "min_tps": 1795.433703837874,
+    "max_tps": 1795.433703837874,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a9e7eefaa257466d17b8868700f6e23011c1f7a0539f6a58728518d4bb2e2ce9"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 131072,
+    "n": 1,
+    "median_tps": 1743.2821750488215,
+    "min_tps": 1743.2821750488215,
+    "max_tps": 1743.2821750488215,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "d4f0407c2d02061d24afc89f7c801122cb8e4953a26b964a55d7fe3e90f71fca"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 262144,
+    "n": 1,
+    "median_tps": 1446.7069285525706,
+    "min_tps": 1446.7069285525706,
+    "max_tps": 1446.7069285525706,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "289f7da1d000338d838d130739f7474919d3636f50612ccd33ec30f523c23d52"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 524288,
+    "n": 1,
+    "median_tps": 1378.806767356386,
+    "min_tps": 1378.806767356386,
+    "max_tps": 1378.806767356386,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "f1399d0f7ee283cd76784c8374fdadb123331d986107a14473ca03f1eab23956"
+    ]
+  },
+  {
+    "label": "prefill-final",
+    "tokens": 786432,
+    "n": 1,
+    "median_tps": 1425.1024363048436,
+    "min_tps": 1425.1024363048436,
+    "max_tps": 1425.1024363048436,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "98f95c266a53c9a1d2a878fad6ba3d7a9d8d901e736d107bb0d44a63edc37698"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 4096,
+    "n": 3,
+    "median_tps": 1650.8547082610046,
+    "min_tps": 1545.4329362848487,
+    "max_tps": 1653.4123225235846,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "19802344dc3df72a4f6572f04cb0ebd13fb2dd0cacf512221eb98c39f6b10424"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 8192,
+    "n": 3,
+    "median_tps": 1720.6559580758149,
+    "min_tps": 1685.072116437825,
+    "max_tps": 1723.7479313236267,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "0c9d7fe2ac2eb07839357bfa1795e82e26779ad733174c9125e40a879bb9c5e9"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 16384,
+    "n": 3,
+    "median_tps": 1736.3295049797075,
+    "min_tps": 1715.8130224595145,
+    "max_tps": 1736.7427085214865,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a8444b85f39e7bdd4b3a8474a899b337735cb9f484ff02e0e67392d25b3a6253"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 32768,
+    "n": 3,
+    "median_tps": 1728.3571893181963,
+    "min_tps": 1707.9557284615173,
+    "max_tps": 1732.9768658588741,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "56ac2abdb2b76e8a3d0c1100a014db8f2d20002a88fdf09dde0177d2ed06c54c"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 65536,
+    "n": 1,
+    "median_tps": 1705.021897756286,
+    "min_tps": 1705.021897756286,
+    "max_tps": 1705.021897756286,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "a9e7eefaa257466d17b8868700f6e23011c1f7a0539f6a58728518d4bb2e2ce9"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 131072,
+    "n": 1,
+    "median_tps": 1337.972082980565,
+    "min_tps": 1337.972082980565,
+    "max_tps": 1337.972082980565,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "d4f0407c2d02061d24afc89f7c801122cb8e4953a26b964a55d7fe3e90f71fca"
+    ]
+  },
+  {
+    "label": "traffic-baseline",
+    "tokens": 262144,
+    "n": 1,
+    "median_tps": 1556.02597836371,
+    "min_tps": 1556.02597836371,
+    "max_tps": 1556.02597836371,
+    "all_cached_zero": true,
+    "token_hashes": [
+      "289f7da1d000338d838d130739f7474919d3636f50612ccd33ec30f523c23d52"
+    ]
+  }
+]

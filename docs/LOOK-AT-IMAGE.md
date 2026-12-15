@@ -106,4 +106,6 @@ installed it turns photos upright and shrinks large images before sending them.
 
 - Counting many similar things is the weak spot.
 - Text smaller than the vision model can resolve at 1,600 pixels can't be read; crop first.
+- A single large glyph reads: a 96 by 96 seven-segment "7" answers `7` in one try. Whole pages still need a crop or
+  OCR.
 - For long documents, add OCR next to the description: the description keeps the layout, and OCR gets every word.

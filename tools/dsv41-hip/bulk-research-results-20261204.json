@@ -1,0 +1,303 @@
+{
+  "schema": "strixfold-bulk-rdma-results/1",
+  "date": "2026-12-04",
+  "status": "implementation_and_validation_complete;performance_selection_failed",
+  "runtime_commit": "2c39acbb1189cbf009be54587493f69484dbf782",
+  "kernel_manifest_sha256": "f26f9a71af0cadf6881fc7c1e1a02440acbd3e4b0ada9bd9a5086391b4e75b09",
+  "default": "legacy",
+  "production": "original19e0e7d66b38 restored;no promotion",
+  "primary_target_2000_tps_met": false,
+  "selection_5_percent_met": false,
+  "final_measurement_run": "bulk-cache-20261204T202656Z",
+  "runs_per_mode_and_size": 3,
+  "summaries": [
+    {
+      "mode": "legacy",
+      "tokens": 32768,
+      "runs": 3,
+      "engine_tps": {
+        "median": 1802.86123894002,
+        "min": 1796.7722692590016,
+        "max": 1806.5305461777834
+      },
+      "engine_s": {
+        "median": 18.175553,
+        "min": 18.138635999999998,
+        "max": 18.237147000000004
+      },
+      "ttft_s": {
+        "median": 18.179225400002906,
+        "min": 18.143050865997793,
+        "max": 18.240738079010043
+      },
+      "decode_tps": {
+        "median": 51.63807311917056,
+        "min": 49.96923402192895,
+        "max": 54.522853949182824
+      },
+      "engine_gain_percent": 0.0,
+      "decode_gain_percent": 0.0
+    },
+    {
+      "mode": "legacy",
+      "tokens": 65536,
+      "runs": 3,
+      "engine_tps": {
+        "median": 1791.5449825655403,
+        "min": 1786.6213206821708,
+        "max": 1791.676931254595
+      },
+      "engine_s": {
+        "median": 36.58071700000002,
+        "min": 36.578023,
+        "max": 36.681527999999986
+      },
+      "ttft_s": {
+        "median": 36.587800499022705,
+        "min": 36.58736829800182,
+        "max": 36.68830048298696
+      },
+      "decode_tps": {
+        "median": 38.21977799583314,
+        "min": 37.067426552048964,
+        "max": 38.24326625679727
+      },
+      "engine_gain_percent": 0.0,
+      "decode_gain_percent": 0.0
+    },
+    {
+      "mode": "rdma_dmabuf",
+      "tokens": 32768,
+      "runs": 3,
+      "engine_tps": {
+        "median": 1870.6304455038164,
+        "min": 1867.597334433404,
+        "max": 1877.1311995440071
+      },
+      "engine_s": {
+        "median": 17.517089,
+        "min": 17.456425000000003,
+        "max": 17.545538
+      },
+      "ttft_s": {
+        "median": 17.521139603020856,
+        "min": 17.460358957003336,
+        "max": 17.549196676001884
+      },
+      "decode_tps": {
+        "median": 54.47875698154999,
+        "min": 50.77565842821265,
+        "max": 54.55339317412219
+      },
+      "engine_gain_percent": 3.758980730188677,
+      "decode_gain_percent": 5.501142259556602
+    },
+    {
+      "mode": "rdma_dmabuf",
+      "tokens": 65536,
+      "runs": 3,
+      "engine_tps": {
+        "median": 1841.9721356182333,
+        "min": 1825.436506223269,
+        "max": 1846.1642821410935
+      },
+      "engine_s": {
+        "median": 35.57925700000001,
+        "min": 35.49846599999999,
+        "max": 35.90155
+      },
+      "ttft_s": {
+        "median": 35.58683929601102,
+        "min": 35.50948534399504,
+        "max": 35.908270213985816
+      },
+      "decode_tps": {
+        "median": 38.149815850415,
+        "min": 37.498353063405276,
+        "max": 38.18355729243278
+      },
+      "engine_gain_percent": 2.8147299422245142,
+      "decode_gain_percent": -0.18305220251610965
+    }
+  ],
+  "final_timed_generated_array_checks": 12,
+  "final_full_vocabulary_hash_checks": 23,
+  "native_gate": {
+    "steps": 147,
+    "tests": 532,
+    "passed": true,
+    "real_hca": true
+  },
+  "gpu_visibility": {
+    "cases_per_rank": 56,
+    "ranks": 2,
+    "measured_iterations_per_case": 10,
+    "warmups": 2,
+    "gpu_errors": 0,
+    "max_bytes": 83886080
+  },
+  "isolated_sweep": {
+    "settings": 19,
+    "validation_calls_per_rank": 342,
+    "timed_and_warm_calls_per_rank": 3933,
+    "data_errors": 0
+  },
+  "functional": {
+    "api_passed": 60,
+    "api_skipped": 0,
+    "v3_peer_fault_cases": 15,
+    "v4_peer_fault_cases": 10,
+    "all_mixed_c8_vision_boundaries_passed": true
+  },
+  "long_numeric": {
+    "131072": {
+      "engine_tps": 1756.86,
+      "ttft_seconds": 74.618,
+      "full_vocabulary_hash_equal": true
+    },
+    "262144": {
+      "engine_tps": 1393.01,
+      "ttft_seconds": 188.21,
+      "full_vocabulary_hash_equal": true
+    },
+    "matched_speedup_comparison": false
+  },
+  "cache": {
+    "passed": true,
+    "cold_cached_tokens": [
+      0,
+      0,
+      0
+    ],
+    "prefix_cached_tokens": [
+      0,
+      4096,
+      8192
+    ],
+    "fresh_direct_resume_cached_tokens": 12288,
+    "fresh_direct_resume_uncached_tokens": 4096,
+    "cross_mode_same_build": true,
+    "production_cache_touched": false
+  },
+  "kernel_cpu_refinement_rank0": {
+    "staged_system_seconds": [
+      3.48,
+      0.44
+    ],
+    "direct_system_seconds": [
+      3.59,
+      0.14
+    ],
+    "direct_total_cpu_seconds": [
+      4.41,
+      4.29
+    ],
+    "direct_40MiB_median_us": [
+      16802.8,
+      16250.1
+    ],
+    "total_cpu_is_still_busy_polling": true
+  },
+  "whole_final_window_min_available_gib": {
+    "andromeda": 13.38210678100586,
+    "vivian": 12.467784881591797
+  },
+  "recovery": {
+    "windows": [
+      {
+        "receipt": "bulk-20261204T190501Z-memory-window.json",
+        "seconds": 55.68062399298651,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T190706Z-engine-window.json",
+        "seconds": 286.15655870799674,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T192320Z-collective-window.json",
+        "seconds": 164.61458956002025,
+        "restored": true,
+        "work_error": "Command '['/usr/bin/python3', '/home/andromeda/tfp/prefill-optimization/worktree/tools/dsv41-hip/bulk_research.py', 'collective-pair', '--bundle', 'bulk-rdma-v2', '--modes', 'legacy', '--chunk-mib', '4', '--window', '4', '--reps', '20', '--prefix', '/home/andromeda/tfp/prefill-optimization/results/bulk-20261204T192320Z-collective-legacy-c4-w4']' returned non-zero exit status 1."
+      },
+      {
+        "receipt": "bulk-20261204T192720Z-collective-window.json",
+        "seconds": 169.1886730020051,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T193132Z-engine-window.json",
+        "seconds": 182.83574642802705,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T193622Z-engine-window.json",
+        "seconds": 692.2505383790121,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T195504Z-qual-window.json",
+        "seconds": 714.9575604730053,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-20261204T200813Z-qual-window.json",
+        "seconds": 645.6226540170028,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "bulk-cache-20261204T202656Z-window.json",
+        "seconds": 606.3806359939917,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "research-20261204T185641Z-build-window.json",
+        "seconds": 265.70756141399033,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "research-20261204T191313Z-build-window.json",
+        "seconds": 124.74678304500412,
+        "restored": true,
+        "work_error": "Command '['bash', '-c', 'source \"$HOME/tfp/env.sh\"; exec tools/dsv41-hip/zig_build.sh test test-dsv41-hip-host native-hip dsv41-hip-coll-build -Dhip-arch=gfx1151 -Drocm=\"$ROCM_PATH\" -Dhipcc=\"$ROCM_PATH/bin/hipcc\" -Dhip-include=\"$ROCM_PATH/include\" -Dhip-device-lib=\"$ROCM_PATH/lib/llvm/amdgcn/bitcode\" -Dhip-triton-kit=\"$HOME/tfp/tri/kit/gfx1151\" --summary all']' returned non-zero exit status 1."
+      },
+      {
+        "receipt": "research-20261204T191631Z-build-window.json",
+        "seconds": 72.5749363140203,
+        "restored": true,
+        "work_error": "Command '['bash', '-c', 'source \"$HOME/tfp/env.sh\"; exec tools/dsv41-hip/zig_build.sh test test-dsv41-hip-host native-hip dsv41-hip-coll-build -Dhip-arch=gfx1151 -Drocm=\"$ROCM_PATH\" -Dhipcc=\"$ROCM_PATH/bin/hipcc\" -Dhip-include=\"$ROCM_PATH/include\" -Dhip-device-lib=\"$ROCM_PATH/lib/llvm/amdgcn/bitcode\" -Dhip-triton-kit=\"$HOME/tfp/tri/kit/gfx1151\" --summary all']' returned non-zero exit status 1."
+      },
+      {
+        "receipt": "research-20261204T191851Z-build-window.json",
+        "seconds": 186.94918402700569,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "research-20261204T194939Z-build-window.json",
+        "seconds": 212.56958215500345,
+        "restored": true,
+        "work_error": null
+      },
+      {
+        "receipt": "research-20261204T202144Z-build-window.json",
+        "seconds": 215.71198925201315,
+        "restored": true,
+        "work_error": null
+      }
+    ],
+    "final_audit": "final-state-20261204T203733Z.json",
+    "kernel_audit": "kernel-journal-check-20261204T203708Z.json",
+    "all_passed": true
+  },
+  "limits": "Numeric corpus, engine cached_tokens=0, OS filesystem warming allowed. Fixed-order three-run comparisons are not universal context/input guarantees. V2 full three-mode and v4 refined legacy/direct comparisons are separate builds. Kernel CPU reduction is not total CPU reduction. No near-million performance repetition after failed short performance gate. Full API/long feature suite is v3; changed v4 health path has native, terminal-failure, exact model and cache gates."
+}

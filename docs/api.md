@@ -150,6 +150,14 @@ a background prompt's ~1 s prefill waited 0.57 s on Qwen3.6, against 0.70 s with
 background prompt's prefill once it has started. Two-rank engines serving one request at a time
 only order the queue.
 
+## Streaming
+
+A `stream: true` reply is server-sent events. While the stream is silent (the prompt is still being read, or the
+first token is slow), the native server writes an SSE comment, `: keepalive`, every `--sse-keepalive` seconds
+(default 25; `TENSORFOLD_SSE_KEEPALIVE` sets it when the flag is absent, and `0` turns it off). The comment carries
+no data, so OpenAI, Messages and Responses clients skip it, and a proxy in front of the server keeps an idle stream
+open through a long prompt's prefill.
+
 ## Messages and tools
 
 Developer messages use system-message semantics. Only leading system and developer messages merge, in order,
@@ -243,6 +251,13 @@ after 256 predecessor matches, when the detected region starts at least 64 reply
 the forced close, and reports `runtime.loop: {"period": N}` plus `loop=period:N` in the server log. Thinking that
 repeats one short line exactly for that long, such as identical table rows, trips it too; the reply still goes on. The
 native engine refuses the flag on backends that do not enforce it, and prints that refusal as a startup error.
+
+An assistant turn's thinking may come back in `reasoning` (vLLM's and LiteLLM's `hosted_vllm` spelling) or
+`reasoning_content`; both reach the template's `reasoning_content`, so a long tool session keeps thinking past its
+first turns. `--drop-reasoning-history` (`DROP_REASONING_HISTORY=1`) hides replayed thinking from the template
+altogether, the reply's own reasoning unchanged: replaying every turn's reasoning made long agent runs drift into
+exactly repeating reasoning on a sibling fork (3 of 6 replies looping to `max_tokens` against 0 of 6 with it
+dropped). Off by default; a request with neither field renders as before.
 
 ## Context and errors
 
@@ -369,8 +384,12 @@ not refused, and a cut under 512 tokens adds nothing. `/v1/messages` and `/v1/re
 
 What a miss costs, from real agent work ([RESULTS.md](RESULTS.md#real-agent-work)): an uncached prompt reads at about
 1,100–1,250 tokens a second. On the Ryzen AI Halo pair, a 131K-token conversation read from the start took 108 s. On a
-Bosgame M5 pair, a 24K-token re-read took about 25 s. A prompt is read whole before the pair's next decode step, so the
-other requests on the pair wait for it: an agent's steps that landed in such re-reads decoded at about 3 tok/s.
+Bosgame M5 pair, a 24K-token re-read took about 25 s. Such a prompt is read in slices of about a second, with a round
+of the other requests between two slices, so they keep decoding while it reads instead of waiting for it: before they
+did, an agent's steps that landed in a re-read decoded at about 3 tok/s. `FILL_SLICE_MS` in
+`tools/dsv41-hip/serve.conf` sets a slice's length and `FILL_ROUNDS` how many rounds the others run between slices (one
+by default; more keeps their speed and delays the read's first token). A waiting short request can also go first
+between two slices (`FILL_CUT_IN`). The reading order is the only thing these change: every reply's text is the same.
 
 ## Metrics
 

@@ -51,6 +51,8 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// prefill in slices (the first call places it): chunks for up to budget_ns, true once the prompt is in.
         prefill_slice: ?*const fn (ptr: *anyopaque, s: *Stream, budget_ns: u64) anyerror!bool = null,
+        /// Prefill two equal-length prompts in one shared pass (a family's exact fast path); null when unsupported.
+        prefill_pair: ?*const fn (ptr: *anyopaque, a: *Stream, b: *Stream, budget_ns: u64) anyerror!bool = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.
@@ -85,6 +87,11 @@ pub const Backend = struct {
             return true;
         };
         return f(b.ptr, s, budget_ns);
+    }
+    /// The two prompts' shared pass, or null when the backend has no pair path.
+    pub fn prefillPair(b: Backend, a: *Stream, b2: *Stream, budget_ns: u64) !?bool {
+        const f = b.vtable.prefill_pair orelse return null;
+        return @as(?bool, try f(b.ptr, a, b2, budget_ns));
     }
     pub fn first(b: Backend, s: *Stream, position: u64) !u64 {
         return b.vtable.first(b.ptr, s, position);

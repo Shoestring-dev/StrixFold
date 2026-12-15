@@ -22,6 +22,8 @@ pub const LaneHost = struct {
     core: *lanes.Engine,
     info_: Info,
     min_match: i64 = 4,
+    /// Earlier requests' outputs the copy drafter may continue from (lanes.Corpus; engine thread only); null: none.
+    corpus: ?*lanes.Corpus = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     queued: std.ArrayList(*Job) = .empty,
@@ -355,6 +357,8 @@ pub const LaneHost = struct {
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
+            // its output for later requests' copies (a failed add costs them a fallback, nothing else)
+            if (h.corpus) |cp| if (reason != .failed) cp.add(s.emitted()) catch {};
             s.deinit(h.gpa);
             job.proposer.deinit();
         }
@@ -430,6 +434,38 @@ pub const LaneHost = struct {
             }
             h.finish_until = null;
         }
+        if (pairOn() and h.core.backend.vtable.prefill_pair != null and h.queued.items.len >= 2 and h.admitted.items.len + 1 < h.info_.lanes) {
+            const cap = pairCap();
+            var pair: ?[2]usize = null;
+            for (h.queued.items, 0..) |a, i| {
+                if (!pairable(a, cap) or a.waits_pass == h.passes) continue;
+                for (h.queued.items[i + 1 ..], i + 1..) |b, j| {
+                    if (b.waits_pass == h.passes or b.request.prompt.len != a.request.prompt.len or !pairable(b, cap)) continue;
+                    pair = .{ i, j };
+                    break;
+                }
+                if (pair != null) break;
+            }
+            if (pair) |ij| {
+                const j1 = h.queued.items[ij[0]];
+                const j2 = h.queued.items[ij[1]];
+                _ = h.queued.orderedRemove(ij[1]);
+                _ = h.queued.orderedRemove(ij[0]);
+                h.admitted.append(h.gpa, j1) catch {
+                    h.unlock();
+                    h.finish(j1, .failed, "out of memory");
+                    return true;
+                };
+                h.admitted.append(h.gpa, j2) catch {
+                    h.unlock();
+                    h.finish(j2, .failed, "out of memory");
+                    return true;
+                };
+                h.unlock();
+                _ = h.admitPair(j1, j2);
+                return true;
+            }
+        }
         const job = h.queued.orderedRemove(h.firstReady() orelse {
             h.unlock();
             return false;
@@ -452,10 +488,86 @@ pub const LaneHost = struct {
         return false;
     }
 
+    /// The merged fast path's gate: TF_DS_PROMPT_BATCH on, the backend has a pair prefill, and both prompts are fresh
+    /// text of the same length within TF_DS_PROMPT_BATCH_MAX (8).
+    const pair_max = 8;
+    fn pairCap() usize {
+        const v = std.c.getenv("TF_DS_PROMPT_BATCH_MAX") orelse return pair_max;
+        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch pair_max;
+    }
+    fn pairOn() bool {
+        const v = std.c.getenv("TF_DS_PROMPT_BATCH") orelse return false;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
+    fn pairable(job: *const Job, cap: usize) bool {
+        const r = job.request;
+        return r.images.len == 0 and r.prompt.len >= 1 and r.prompt.len <= cap;
+    }
+    /// The first two queued cut-ins that may share a pass (their indices), the lock held.
+    fn pairAt(h: *LaneHost, at: usize, cap: usize) ?[2]usize {
+        const a = h.queued.items[at];
+        if (!pairable(a, cap)) return null;
+        for (h.queued.items[at + 1 ..], at + 1..) |b, i| {
+            if (b.waits_pass == h.passes) continue;
+            if (b.request.prompt.len != a.request.prompt.len) continue;
+            if (!pairable(b, cap)) continue;
+            return .{ at, i };
+        }
+        return null;
+    }
+    /// Two short cut-ins in one merged pass: both streams started, one fillPair, both first tokens delivered.
+    fn admitPair(h: *LaneHost, a: *Job, b: *Job) bool {
+        const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
+        for ([_]*Job{ a, b }) |job| {
+            const r = job.request;
+            job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus }) catch return h.drop(job, "the drafter could not start");
+            job.stream = lanes.Stream.init(h.gpa, .{
+                .id = "request",
+                .prompt = r.prompt,
+                .max_new = r.max_tokens,
+                .eos = r.eos,
+                .sampling = r.sampling,
+                .drafts = r.drafts,
+                .proposer = job.proposer.proposer(),
+                .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+                .cancel_check = .{ .ptr = job, .check = cancelled },
+                .think_budget = r.think_budget,
+                .think_close = r.think_close,
+                .think_end = if (r.think_end) |t| t else -1,
+                .loop_guard = r.loop_guard,
+                .chunks = r.chunks,
+                .reuse = .{},
+                .images = r.images,
+                .cache_key = job.key orelse &.{},
+                .cache_spans = job.spans,
+                .structure = r.structure,
+            }) catch {
+                job.proposer.deinit();
+                return h.drop(job, "out of memory");
+            };
+            job.started = true;
+            job.began = began;
+        }
+        const done = h.core.fillPair(&a.stream, &b.stream, std.math.maxInt(u64)) catch |e| {
+            _ = h.failedPass(a, e);
+            _ = h.failedPass(b, e);
+            return true;
+        };
+        if (!done) return true;
+        _ = h.entered(a, false);
+        _ = h.entered(b, false);
+        return true;
+    }
+
     /// Between two slices of the paused pass, the first queued prompt with at most fill_cut_in tokens to read, whole.
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
         if (most == 0) return;
+        const max = blk: {
+            const v = std.c.getenv("TF_CUTIN_GROUP_MAX") orelse break :blk 1;
+            break :blk std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+        };
+        var admitted: usize = 0;
         while (true) {
             h.lock();
             const at = for (h.queued.items, 0..) |job, i| {
@@ -463,6 +575,28 @@ pub const LaneHost = struct {
                 if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
+            const cap = pairCap();
+            if (pairOn() and h.core.backend.vtable.prefill_pair != null and at + 1 < h.queued.items.len and h.admitted.items.len + 1 < h.info_.lanes) {
+                if (pairAt(h, at, cap)) |ij| {
+                    const j1 = h.queued.items[ij[0]];
+                    const j2 = h.queued.items[ij[1]];
+                    _ = h.queued.orderedRemove(ij[1]);
+                    _ = h.queued.orderedRemove(ij[0]);
+                    h.admitted.append(h.gpa, j1) catch {
+                        h.unlock();
+                        return h.finish(j1, .failed, "out of memory");
+                    };
+                    h.admitted.append(h.gpa, j2) catch {
+                        h.unlock();
+                        return h.finish(j2, .failed, "out of memory");
+                    };
+                    h.unlock();
+                    _ = h.admitPair(j1, j2);
+                    admitted += 2;
+                    if (admitted >= max) return;
+                    continue;
+                }
+            }
             const job = h.queued.items[at];
             h.unlock();
             h.filling.?.reported(); // the paused pass restored at its start: this lookup or its keeps may evict that entry
@@ -485,7 +619,8 @@ pub const LaneHost = struct {
             };
             h.unlock();
             _ = h.admit(job, std.math.maxInt(u64));
-            return;
+            admitted += 1;
+            if (admitted >= max) return;
         }
     }
 
@@ -523,7 +658,7 @@ pub const LaneHost = struct {
             job.marks = l.marks;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
         } else |_| {};
-        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
+        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .corpus = h.corpus }) catch return h.drop(job, "the drafter could not start");
         job.stream = lanes.Stream.init(h.gpa, .{
             .id = "request",
             .prompt = r.prompt,
@@ -765,6 +900,9 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        nameThread();
+        // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
+        var rounds: u32 = 0;
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
@@ -788,12 +926,14 @@ pub const LaneHost = struct {
                 continue;
             }
             h.unlock();
+            var stepped = false;
             if (h.core.activeCount() > 0) {
                 h.holdTower();
                 h.core.step() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };
+                stepped = true;
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
@@ -805,7 +945,21 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does.
+            // fill_rounds_auto gives every decoding stream its round first (up to 8), so a slice beside several
+            // chats does not starve them
+            const job = h.filling orelse {
+                rounds = 0;
+                continue;
+            };
+            if (stepped) rounds += 1;
+            const target: u32 = if (h.info_.fill_rounds_auto)
+                @max(h.info_.fill_rounds, @min(8, h.info_.fill_rounds_stream * @as(u32, @intCast(h.core.activeCount()))))
+            else
+                h.info_.fill_rounds;
+            if (stepped and rounds < target) continue;
+            rounds = 0;
+            h.fillMore(job);
         }
     }
 
@@ -842,6 +996,16 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+/// Names the engine thread "tf-lanes": /proc/<pid>/task/<tid>/comm and top's thread list tell it apart from the
+/// process's own thread and the HTTP threads (PR_SET_NAME, what pthread_setname_np does on Linux; 15 bytes).
+fn nameThread() void {
+    const PR_SET_NAME = 15;
+    var buf: [16]u8 = @splat(0);
+    const name = "tf-lanes";
+    @memcpy(buf[0..name.len], name);
+    _ = std.os.linux.syscall5(.prctl, PR_SET_NAME, @intFromPtr(&buf), 0, 0, 0);
+}
 
 test "a lane host serves the core's own tokens, in order, and cancels between rounds" {
     const gpa = std.testing.allocator;
@@ -947,9 +1111,24 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
 }
 
-test { _ = @import("lane_host_test.zig"); }
-test { _ = @import("lane_host_end_test.zig"); }
-test { _ = @import("lane_host_hint_test.zig"); }
-test { _ = @import("lane_host_cut_test.zig"); }
-test { _ = @import("lane_host_gate_test.zig"); }
-test { _ = @import("lane_host_failed_test.zig"); }
+test {
+    _ = @import("lane_host_test.zig");
+}
+test {
+    _ = @import("lane_host_end_test.zig");
+}
+test {
+    _ = @import("lane_host_hint_test.zig");
+}
+test {
+    _ = @import("lane_host_cut_test.zig");
+}
+test {
+    _ = @import("lane_host_rounds_test.zig");
+}
+test {
+    _ = @import("lane_host_gate_test.zig");
+}
+test {
+    _ = @import("lane_host_failed_test.zig");
+}

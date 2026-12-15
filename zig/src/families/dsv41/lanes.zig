@@ -26,7 +26,8 @@ const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
-const Span = @import("prompt.zig").Span;
+const prompt = @import("prompt.zig");
+const Span = prompt.Span;
 const gpu = @import("gpu");
 /// The vision tower's type (vision.zig: CUDA's vit.zig, HIP's vit_hip.zig); an empty type in a build without one.
 pub const VisionTower = if (gpu.features.vision) @import("vision.zig").Vision else opaque {};
@@ -38,8 +39,32 @@ const Model = model.Model;
 const max_streams = model.max_streams;
 const max_rows = round.max_rows;
 
-/// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
+/// A window of the pending row and the drafter's block: the default exact width checked row for row.
 pub const window_rows = 6;
+/// Widest single-stream copy window the window and drafter rings can hold without overwriting live keys (ring_extra = 16).
+pub const max_copy_width = @import("prompt.zig").ring_extra;
+
+/// Resolves TF_DS_COPY_WIDTH (unset/empty/invalid: default window_rows), clamped to [window_rows, min(round_rows, max_copy_width)].
+pub fn resolveCopyWidth(round_rows: usize, raw: ?[]const u8) usize {
+    const cap = @max(@as(usize, 1), @min(round_rows, max_copy_width));
+    const lo = @min(window_rows, cap);
+    const s = raw orelse return lo;
+    if (s.len == 0) return lo;
+    const v = std.fmt.parseInt(usize, s, 10) catch return lo;
+    return @max(lo, @min(v, cap));
+}
+
+test "resolveCopyWidth defaults to window_rows and clamps to min(round_rows, ring_extra)" {
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, null));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, ""));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, "bogus"));
+    try std.testing.expectEqual(@as(usize, 6), resolveCopyWidth(16, "4"));
+    try std.testing.expectEqual(@as(usize, 12), resolveCopyWidth(16, "12"));
+    try std.testing.expectEqual(@as(usize, 16), resolveCopyWidth(16, "16"));
+    try std.testing.expectEqual(@as(usize, 16), resolveCopyWidth(32, "24"));
+    try std.testing.expectEqual(@as(usize, 8), resolveCopyWidth(8, "12"));
+    try std.testing.expectEqual(@as(usize, 4), resolveCopyWidth(4, null));
+}
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
@@ -91,16 +116,17 @@ pub var logits_sha = false;
 /// The most prompt plus max_tokens tokens a request may hold in a pool of `pool` positions: a stream's extent is the
 /// request's tokens, a round's rows and two more, rounded up to whole prompt chunks, and must fit the pool.
 pub fn usableContext(pool: usize, round_rows: usize) usize {
-    return (pool / model.chunk_rows * model.chunk_rows) -| (round_rows + 2);
+    return (pool / model.extent_rows * model.extent_rows) -| (round_rows + 2);
 }
 
 test "the usable context is the largest request whose extent fits the pool" {
+    try std.testing.expectEqual(@as(usize, 1046510), usableContext(1048527, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(8192, 16));
     try std.testing.expectEqual(@as(usize, 8174), usableContext(10000, 16));
     for ([_]usize{ 8192, 10000, 16384, 65487 }) |pool| {
         const u = usableContext(pool, 16);
-        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.chunk_rows) <= pool);
-        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.chunk_rows) > pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 16 + 2, model.extent_rows) <= pool);
+        try std.testing.expect(std.mem.alignForward(usize, u + 1 + 16 + 2, model.extent_rows) > pool);
     }
 }
 
@@ -122,7 +148,7 @@ fn tracedSource(greedy: bool) Traced {
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + max_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -155,7 +181,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, fill_merged = 19 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -297,7 +323,40 @@ fn markEnds(marks: []const u32, at: usize) bool {
 }
 
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
-pub const growth_rows = 16 * model.chunk_rows;
+pub const growth_rows = 16 * model.extent_rows;
+
+/// Keep the original HIP service quantum while other streams are live, and finish a cache block before enlarging.
+fn prefillChunkRows(start: usize, end: usize, other_streams: bool) usize {
+    return prefillChunkRowsFor(start, end, other_streams, model.chunk_rows);
+}
+
+fn prefillChunkRowsFor(start: usize, end: usize, other_streams: bool, requested: usize) usize {
+    const cap: usize = if (gpu.backend == .hip and other_streams) @min(requested, model.extent_rows) else requested;
+    const boundary = model.chunk_rows - start % model.chunk_rows;
+    return @min(end - start, cap, boundary);
+}
+
+test "prefill chunks retain decode service and cache boundaries as streams arrive and retire" {
+    if (gpu.backend == .hip) {
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+        // The decoder retires halfway through a cache block: finish it, then return to larger batches.
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(2048, 16384, false));
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRows(4096, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(4096, 16384, true));
+    } else {
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, false));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRows(0, 16384, true));
+    }
+    try std.testing.expectEqual(@as(usize, 1), prefillChunkRows(8192, 8193, true));
+    try std.testing.expectEqual(@as(usize, 0), prefillChunkRows(8192, 8192, false));
+    try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, false, 2048));
+    try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, true, 2048));
+    if (gpu.backend == .hip) {
+        try std.testing.expectEqual(@as(usize, 4096), prefillChunkRowsFor(0, 16384, false, 4096));
+        try std.testing.expectEqual(@as(usize, 2048), prefillChunkRowsFor(0, 16384, true, 4096));
+    }
+}
 
 /// The first fit of `size` clear of `live` and of kept extents ([base, at, end] each) plus growth_rows, else of their
 /// extents, else of their rows.
@@ -365,7 +424,7 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
             if (base < u[1] and u[0] < base + size) clash = @max(clash orelse 0, u[1]);
         }
         const past = clash orelse return base;
-        base = std.mem.alignForward(usize, past, model.chunk_rows);
+        base = std.mem.alignForward(usize, past, model.extent_rows);
     }
     return null;
 }
@@ -387,6 +446,62 @@ pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
     if (sm.temperature <= 0) return @intCast(sampling.argmax(row));
     const t = try sampling.sampleRow(row, position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p });
     return @intCast(t);
+}
+
+/// The token a sampled round's merged candidate row draws: the candidates are already in sampling.before order, so
+/// this is sampleRow's draw over exactly the values and global ids it would have read (a greedy row takes the first).
+fn drawCandidate(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, position: u64, s: ?lanes.Sampling) !u32 {
+    var values: [sampling.max_candidates]f32 = undefined;
+    var ids: [sampling.max_candidates]i64 = undefined;
+    const n = round.mergeCandidates(recv, rows, r, world, half, want, &values, &ids);
+    if (n == 0) return error.EmptyCandidates;
+    const sm = s orelse return @intCast(ids[0]);
+    if (sm.temperature <= 0) return @intCast(ids[0]);
+    return @intCast(sampling.chooseCandidates(values[0..n], ids[0..n], position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
+}
+
+/// TF_DS_HEAD_ARGMAX=check: one sampled row's candidate draw and candidate set against sampleRow over the full row
+/// (the check's reference). A greedy row's first candidate against sampling.argmax. Returns the full path's token.
+fn checkCandidateRow(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, full_row: []const f32, position: u64, s: ?lanes.Sampling) !i64 {
+    var values: [sampling.max_candidates]f32 = undefined;
+    var ids: [sampling.max_candidates]i64 = undefined;
+    const n = round.mergeCandidates(recv, rows, r, world, half, want, &values, &ids);
+    if (n == 0) return error.EmptyCandidates;
+    const sm = s orelse {
+        const w = sampling.argmax(full_row);
+        if (ids[0] != @as(i64, @intCast(w))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidate top is {d}, argmax on the full logits {d}", .{ r, ids[0], w });
+            return error.CandidateMismatch;
+        }
+        return ids[0];
+    };
+    if (sm.temperature <= 0) {
+        const w = sampling.argmax(full_row);
+        if (ids[0] != @as(i64, @intCast(w))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidate top is {d}, argmax on the full logits {d}", .{ r, ids[0], w });
+            return error.CandidateMismatch;
+        }
+        return ids[0];
+    }
+    const ss: sampling.Sampling = .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p };
+    const count = @min(full_row.len, sm.top_k + sampling.margin);
+    var ev: [sampling.max_candidates]f32 = undefined;
+    var ei: [sampling.max_candidates]i64 = undefined;
+    const ew = sampling.topCandidates(full_row, count, &ev, &ei);
+    const k = @max(1, @min(sm.top_k, ew));
+    for (0..k) |j| {
+        if (j >= n or ids[j] != ei[j] or @as(u32, @bitCast(values[j])) != @as(u32, @bitCast(ev[j]))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: candidate {d} (id {d}) is not the full row's (id {d})", .{ r, j, if (j < n) ids[j] else -1, ei[j] });
+            return error.CandidateMismatch;
+        }
+    }
+    const tc = sampling.chooseCandidates(values[0..n], ids[0..n], position, ss);
+    const tf = try sampling.sampleRow(full_row, position, ss);
+    if (tc != tf) {
+        std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidates draw {d}, the full row {d}", .{ r, tc, tf });
+        return error.CandidateMismatch;
+    }
+    return tf;
 }
 
 /// --logits-dump: a prompt's logits row in DIR/<name>.f32 and its JSON in DIR/<name>.json (the top two among the
@@ -556,7 +671,7 @@ const Lane = struct {
 /// per verify width its rounds' count, ms sum and sum of squares; the drafter passes' the same; the drafts each round
 /// verified, the accepted prefix, the committed tokens (the prefix and the drawn token after it); rounds whose first
 /// draft was rejected, whose every draft was accepted, whose drafts held an end-of-sequence token, whose window
-/// reached the reply's token budget; and the graphs' stretches captured, replayed and run eagerly meanwhile.
+/// reached the reply's token budget; and the graphs' stretches captured, replayed, run eagerly and evicted meanwhile.
 const Telemetry = struct {
     const Moments = struct {
         n: u64 = 0,
@@ -577,7 +692,7 @@ const Telemetry = struct {
     full_accepted: u64 = 0,
     eos_drafted: u64 = 0,
     budget_reached: u64 = 0,
-    graphs0: [3]u64 = .{ 0, 0, 0 }, // the graphs' counters at the request's prefill
+    graphs0: [4]u64 = .{ 0, 0, 0, 0 }, // the graphs' counters at the request's prefill
 
     /// One verify window of a stream (its end-of-sequence tokens, the reply tokens it had, its budget).
     fn verified(t: *Telemetry, eos: []const u32, emitted: usize, max_new: usize, ids: []const i32, drawn: []const u32, ms: f64) void {
@@ -612,7 +727,7 @@ const Telemetry = struct {
             first = false;
         };
         try w.print("}}, \"draft_ms\": [{d}, {d:.3}, {d:.3}], \"drafted\": {d}, \"accepted\": {d}, \"committed\": {d}, \"first_rejected\": {d}, \"full_accepted\": {d}, \"eos_drafted\": {d}, \"budget_reached\": {d}", .{ t.draft.n, t.draft.sum, t.draft.sq, t.drafted, t.accepted, t.committed, t.first_rejected, t.full_accepted, t.eos_drafted, t.budget_reached });
-        if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2] });
+        if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}, \"evicted\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2], g.evicted - t.graphs0[3] });
         try w.writeAll("}");
     }
 };
@@ -751,8 +866,9 @@ pub const Lanes = struct {
     step: u64 = 0,
     wire: Wire = .{},
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
-    wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
+    wc: [max_copy_width]lanes.config.Cost = undefined, // the window costs (init)
     sc: [max_rows]lanes.config.Cost = undefined, // the shared forwards' costs (init)
+    copy_width: usize = window_rows, // single-stream SuffixLookup copy window cap (TF_DS_COPY_WIDTH)
     used: [max_streams]bool = @splat(false),
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
     built: Built = .{},
@@ -770,9 +886,18 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    fill_rows: usize = 0, // TF_DS_FILL_ROWS (rank 0): while another stream decodes, read a chunk of at most this many rows (0: model.chunk_rows)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        ln.copy_width = resolveCopyWidth(m.eng.round_rows, if (std.c.getenv("TF_DS_COPY_WIDTH")) |v| std.mem.span(v) else null);
+        // TF_DS_FILL_ROWS: a prompt beside decoding streams reads at most this many rows a chunk, so a round runs far
+        // more often (the read and the chats interleave); 0 keeps model.chunk_rows. Rounded down to the 128-row window.
+        if (std.c.getenv("TF_DS_FILL_ROWS")) |v| {
+            const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
+            const aligned = n / 128 * 128;
+            ln.fill_rows = @min(aligned, model.chunk_rows);
+        }
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -800,6 +925,7 @@ pub const Lanes = struct {
         return .{ .ptr = self, .vtable = &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .prefill_pair = prefillPairFn,
             .first = firstFn,
             .queue = queueFn,
             .read = readFn,
@@ -816,13 +942,14 @@ pub const Lanes = struct {
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
         return .{
-            .exact_width = window_rows,
+            .exact_width = @intCast(self.copy_width),
+            .first_copy_rows = @intCast(@min(window_rows, self.copy_width)),
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
-            .window_costs = self.wc[0..],
+            .window_costs = self.wc[0..self.copy_width],
             .mtp_step_ms = self.m.draft_ms,
             .streams_exact = true,
             .hidden_rows = true,
@@ -887,7 +1014,104 @@ pub const Lanes = struct {
         };
     }
 
+    /// Two equal-length short prompts in one merged pass (TF_DS_PROMPT_BATCH=1, both <= prompt.batch_max_rows):
+    /// placement for both, one fillMerged, each prompt's first token. Whole (a cut-in included): no slices.
+    fn prefillPairFn(ptr: *anyopaque, a: *lanes.Stream, b: *lanes.Stream, budget_ns: u64) anyerror!bool {
+        _ = budget_ns;
+        return prefillPair(of(ptr), a, b) catch |err| {
+            ended(err);
+            return err;
+        };
+    }
+
+    fn prefillPair(self: *Lanes, a: *lanes.Stream, b: *lanes.Stream) !bool {
+        const m = self.m;
+        const gpa = self.gpa;
+        const on = if (std.c.getenv("TF_DS_PROMPT_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+        if (!on) return error.NeedsPromptBatch;
+        const n = a.prompt().len;
+        if (n == 0 or b.prompt().len != n or n > prompt.batch_max_rows) return error.MergeTooLong;
+        if (a.images.len > 0 or b.images.len > 0) return error.MergeNeedsText;
+        // a paused pass: this pair cuts in on it, as a short prompt's fill would (the next chunk resumes it)
+        if (self.fill != null) {
+            try self.setAside(a);
+            if (self.held) |*h| h.away = true;
+        }
+        const size = std.mem.alignForward(usize, n + @max(a.max_new, b.max_new) + m.eng.round_rows + 2, model.chunk_rows);
+        const slot_a = std.mem.indexOfScalar(bool, self.used[0..m.streams], false) orelse return error.NoFreeSlot;
+        self.used[slot_a] = true;
+        errdefer self.used[slot_a] = false;
+        const slot_b = std.mem.indexOfScalar(bool, self.used[0..m.streams], false) orelse return error.NoFreeSlot;
+        self.used[slot_b] = true;
+        errdefer self.used[slot_b] = false;
+        var taken: [max_streams][2]usize = undefined;
+        var nt: usize = 0;
+        var it = self.streams.valueIterator();
+        while (it.next()) |l| {
+            taken[nt] = .{ l.base, l.end };
+            nt += 1;
+        }
+        const base_a = try self.placeKept(taken[0..nt], size, null);
+        taken[nt] = .{ base_a, base_a + size };
+        nt += 1;
+        const base_b = try self.placeKept(taken[0..nt], size, null);
+        try self.streams.put(gpa, a, .{ .slot = slot_a, .base = base_a, .end = base_a + size });
+        errdefer _ = self.streams.remove(a);
+        try self.streams.put(gpa, b, .{ .slot = slot_b, .base = base_b, .end = base_b + size });
+        errdefer _ = self.streams.remove(b);
+        for ([_]struct { s: *lanes.Stream, slot: usize }{ .{ .s = a, .slot = slot_a }, .{ .s = b, .slot = slot_b } }) |x| {
+            const seq = &self.seqs[x.slot];
+            try seq.resize(gpa, n);
+            for (seq.items, x.s.prompt()) |*q, id| q.* = @intCast(id);
+        }
+        if (try self.begin(.fill_merged)) {
+            try self.wire.int(gpa, u32, @intCast(n));
+            try self.wire.int(gpa, u32, @intCast(slot_a));
+            try self.wire.int(gpa, u64, base_a);
+            try self.wire.ids(gpa, self.seqs[slot_a].items);
+            try self.wire.int(gpa, u32, @intCast(slot_b));
+            try self.wire.int(gpa, u64, base_b);
+            try self.wire.ids(gpa, self.seqs[slot_b].items);
+            try self.flush();
+        }
+        std.log.info("lanes: rank 0 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, slot_a, slot_b, base_a, base_b });
+        const saved = prompt.force_batch;
+        prompt.force_batch = true;
+        defer prompt.force_batch = saved;
+        try m.fillMerged(self.seqs[slot_a].items, self.seqs[slot_b].items, slot_a, base_a, slot_b, base_b);
+        m.fill_seq = &.{};
+        // both host reads return slices of the one m.logits buffer: draw A's token before B's read overwrites it
+        const la = try m.promptLogitsHostAt(m.ch.head_b);
+        const ta = try self.firstToken(a, la);
+        const lb = try m.promptLogitsHost();
+        const tb = try self.firstToken(b, lb);
+        self.streams.getPtr(a).?.first = ta;
+        self.streams.getPtr(b).?.first = tb;
+        self.closeFill(); // (restores a pass the pair cut in on)
+        return true;
+    }
+
+    /// The first token of a prefilled stream from its logits (its grammar when it has one), its `first` handle set.
+    fn firstToken(self: *Lanes, s: *lanes.Stream, logits: []const f32) !u64 {
+        const l = self.streams.getPtr(s).?;
+        const len = s.prompt().len;
+        const token = if (l.grammar) |c| blk: {
+            const g0 = self.m.now();
+            defer {
+                l.grammar_rows += 1;
+                l.grammar_ns += self.m.now() - g0;
+            }
+            c.reset(s.emitted());
+            break :blk try drawAllowed(c, logits, len, s.sampling);
+        } else try draw(logits, len, s.sampling);
+        l.seq = self.next_seq;
+        self.next_seq += 1;
+        l.round = 0;
+        return self.take(token);
+    }
+
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
+        prompt.force_batch = false; // single prompts keep the served (unbatched) path; only a pair takes the merged one
         const t0 = self.m.now();
         if (self.m.coll.timer) |t| t.in_pass = true; // TF_DS_COLL_TIME: this slice's collectives are the pass's
         defer if (self.m.coll.timer) |t| {
@@ -939,7 +1163,7 @@ pub const Lanes = struct {
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
         if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
-        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.extent_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
             if (old.value.grammar) |c| c.deinit();
@@ -1017,15 +1241,14 @@ pub const Lanes = struct {
             const detail: []const u8 = (if (kept) |sn| (if (moved)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d}, moved from {d}; {d} other stream(s) live", .{ size, sn.id, sn.at, sn.base, nt })
             else
-                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt }))
-            else if (disk_k > 0)
+                std.fmt.bufPrint(&rb, ", {d} rows; resumes state {d} at {d} in place; {d} other stream(s) live", .{ size, sn.id, sn.at, nt })) else if (disk_k > 0)
                 std.fmt.bufPrint(&rb, ", {d} rows; resumes disk state at {d}; {d} other stream(s) live", .{ size, disk_k * model.chunk_rows, nt })
             else
                 std.fmt.bufPrint(&rb, ", {d} rows; from 0: {s}; {d} other stream(s) live", .{ size, why, nt })) catch "";
             notePass(m, self.step, 0, len, slot, base, detail);
         }
         var tel: Telemetry = .{};
-        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager };
+        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.evicted };
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
         self.used[slot] = true;
         errdefer {
@@ -1164,6 +1387,15 @@ pub const Lanes = struct {
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            // TF_DS_FILL_ROWS: beside decoding streams, pause after every (small) chunk so the host runs its rounds:
+            // the granularity is the chunk, not the 1 s slice budget
+            if (self.fill_rows > 0 and self.streams.count() > 1 and f.start < len) {
+                m.joinAhead();
+                try m.stream.synchronize();
+                try self.send(.fill_pause);
+                f.paused = true;
+                return false;
+            }
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
@@ -1203,7 +1435,24 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const other_streams = self.streams.count() > 1;
+        var n = prefillChunkRowsFor(f.start, f.len, other_streams, self.m.prefill_chunk);
+        // TF_DS_FILL_ROWS: beside decoding streams, read at most fill_rows rows a chunk
+        if (other_streams and self.fill_rows > 0) n = @min(n, self.fill_rows);
+        // Above the reservation extent width, stop on disk / prefix-reuse checkpoints (multiples of
+        // model.chunk_rows) and ensure any tail crossing replay fits within the split halves.
+        if (n > model.extent_rows) {
+            if (f.last_end > f.start and f.last_end < f.start + n) n = f.last_end - f.start;
+            if (f.keyed) {
+                for (f.s.reuse.marks) |w| {
+                    const at = w / model.chunk_rows * model.chunk_rows;
+                    if (at > f.start and at < f.start + n) n = at - f.start;
+                }
+            }
+            if (self.m.ch2) |ch2| {
+                if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.extent_rows);
+            }
+        }
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -1289,7 +1538,7 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > self.copy_width) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1299,8 +1548,30 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         const t0 = m.now();
+        // every row greedy: the device's argmax (R tokens back); else the candidates or the logits for the host's draws
+        var greedy = true;
+        var want: usize = 1;
+        var full = trace_rounds >= 2 or round_sha; // the diagnostics read the full logits whatever the round
+        for (windows) |w| {
+            const l = self.streams.getPtr(w.stream) orelse continue;
+            if (l.grammar != null) full = true; // a grammar row reads its row
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
+                    full = true; // sampleRow's nucleus error / TooManyCandidates: the full path keeps them
+                } else {
+                    want = @max(want, sm.top_k + sampling.margin);
+                }
+            };
+        }
+        // TF_DS_HEAD_ARGMAX: the halves' argmax when every row is greedy, the halves' top candidates when some row
+        // samples; anything that reads the full logits keeps the full gather. Rank 1 takes the same mode and `want`
+        // from the frame.
+        const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
+            try self.wire.int(gpa, u8, @backingInt(head));
+            try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1312,21 +1583,30 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        if (head == .candidates) rows.want = @intCast(want);
+        const read: Model.VerifyRead = switch (head) {
+            .argmax => .argmax,
+            .candidates => if (m.head_argmax == .check) .logits else .candidates,
+            else => if (greedy) .argmax else .logits,
+        };
+        try m.verify(rows, self.built.absorb[0..windows.len], read, head);
         const t2 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        // the round's effective mode (HEAD_ARGMAX=off forces full, =check runs both paths)
+        const actual = m.headMode();
+        const cand_head = actual == .candidates or actual == .check_candidates;
+        const check_cand = actual == .check_candidates;
+        const use_cand = cand_head and !m.headFellBack();
+        const need_full = !cand_head or m.headFellBack() or check_cand;
+        const R = rows.ids.len;
+        const world = m.eng.world;
+        const half = m.vocab / world;
+        const tokens: []const u32 = if (!cand_head and greedy) try m.roundArgmax(R) else &.{};
+        const logits: []const f32 = if (need_full and !greedy) try m.roundLogits(R) else &.{};
+        const cand: []const u8 = if (use_cand) try m.roundCandidates(R) else &.{};
         const traced: []const f32 = switch (tracedSource(greedy)) {
             .none => &.{},
-            .fetch => try m.roundLogits(rows.ids.len),
+            .fetch => try m.roundLogits(R),
             .sampled => logits,
         };
         const t3 = m.now();
@@ -1350,7 +1630,18 @@ pub const Lanes = struct {
                 try self.drawWindow(c, w, ids[k][0..w.rows()], tokens, logits, row0, o.sampled);
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
-            } else for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+            } else for (0..w.rows()) |r| {
+                if (use_cand) {
+                    o.sampled[r] = if (check_cand)
+                        @intCast(try checkCandidateRow(cand, R, row0 + r, world, half, want, logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling))
+                    else
+                        try drawCandidate(cand, R, row0 + r, world, half, want, w.positions[r], w.stream.sampling);
+                } else if (greedy) {
+                    o.sampled[r] = tokens[row0 + r];
+                } else {
+                    o.sampled[r] = try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+                }
+            }
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
@@ -1812,11 +2103,11 @@ pub const Lanes = struct {
         var rb: [16]u8 = undefined;
         const got = try self.peer.?.recv(&rb);
         if (got.len != 1 or got[0] > 2) return error.BadFrame;
-        const theirs: pd.Load = @enumFromInt(got[0]);
+        const theirs: pd.Load = @fromBackingInt(@intCast(got[0]));
         const out = pd.Outcome.of(mine, theirs);
         if (try self.begin(.disk_outcome)) {
             try self.wire.key(self.gpa, key);
-            try self.wire.int(self.gpa, u8, @intFromEnum(out));
+            try self.wire.int(self.gpa, u8, @backingInt(out));
             try self.flush();
         }
         d.finish(key, out);
@@ -1974,7 +2265,7 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .fill_merged, .verify, .pass, .done, .disk_sync, .fill_end => false,
     };
 }
 
@@ -1991,10 +2282,10 @@ const Passes = struct {
 
     /// What `kind` ends before it runs: the pass in progress, and sf-disk's pass (a pass set aside keeps its own).
     fn ends(p: *Passes, kind: Kind) struct { pass: bool, disk: bool } {
-        if (kind == .fill_begin and p.paused) p.aside = true;
+        if ((kind == .fill_begin or kind == .fill_merged) and p.paused) p.aside = true;
         if (!endsPass(kind, p.paused)) return .{ .pass = false, .disk = false };
         p.paused = false;
-        const stays = p.aside and (kind == .fill_begin or kind == .verify or kind == .pass);
+        const stays = p.aside and (kind == .fill_begin or kind == .fill_merged or kind == .verify or kind == .pass);
         p.aside = stays;
         return .{ .pass = true, .disk = !stays };
     }
@@ -2415,10 +2706,13 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
     var sync_keys: std.ArrayList(pd.Key) = .empty;
     defer sync_keys.deinit(gpa);
     var passes: Passes = .{}; // the prompt pass paused (fill_pause) for the other streams' rounds, or for a cut-in
+    var prompt_gap = false; // the last frame was a prompt pass's: the next arrives a chunk of GPU work later
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
-        // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
-        var r: Reader = .{ .b = try peer.recvSpin(buf, 20 * std.time.ns_per_ms) };
+        // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame).
+        // A prompt pass's frames come a whole chunk apart (~26 ms at a prefill), so those wait blocked: this rank's
+        // thread leaves the CPU between chunks instead of spinning on it (host_wait.zig; the decode poll is unchanged)
+        var r: Reader = .{ .b = try peer.recvSpin(buf, if (prompt_gap) 0 else 20 * std.time.ns_per_ms) };
         const kind: Kind = switch (try r.int(u8)) {
             1 => .fill_begin,
             2 => .fill_chunk,
@@ -2436,12 +2730,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             14 => .disk_outcome,
             15 => .disk_rows,
             16 => .fill_pause,
+            19 => .fill_merged,
             17 => .fill_end,
             18 => .fill_resume,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
+        prompt_gap = kind == .fill_chunk or kind == .fill_pause;
         // a chunk's read-ahead of the next is done before anything that ends the prompt pass (its ids may change)
         const was_aside = passes.aside;
         followPassEnd(m, held.disk, &passes, kind);
@@ -2454,6 +2750,26 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
             },
+            .fill_merged => {
+                const n: usize = @intCast(try r.int(u32));
+                const sa: usize = @intCast(try r.int(u32));
+                const ba: usize = @intCast(try r.int(u64));
+                if (sa >= max_streams) return error.BadSlot;
+                try r.ids(gpa, &seqs[sa]);
+                const sb: usize = @intCast(try r.int(u32));
+                const bb: usize = @intCast(try r.int(u64));
+                if (sb >= max_streams) return error.BadSlot;
+                try r.ids(gpa, &seqs[sb]);
+                try r.end();
+                if (seqs[sa].items.len != n or seqs[sb].items.len != n) return error.BadFrame;
+                passes.paused = false;
+                slot = sa;
+                std.log.info("lanes: rank 1 merged prompt pass: {d}+{d} tokens, slots {d}/{d}, extents {d}/{d}", .{ n, n, sa, sb, ba, bb });
+                const saved = prompt.force_batch;
+                prompt.force_batch = true;
+                defer prompt.force_batch = saved;
+                m.fillMerged(seqs[sa].items, seqs[sb].items, sa, ba, sb, bb) catch |err| try refused(m, err);
+            },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);
                 try r.end();
@@ -2463,11 +2779,17 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     plan_diffs += 1;
                     if (oftenEnough(plan_diffs)) std.log.warn("lanes: step {d} rank 1: its Engram read-ahead plan for the chunk at {d} differs from rank 0's ({}); rank 0's orders the gathers ({d} such chunks so far)", .{ step - 1, f.start, f.pre_read, plan_diffs });
                 }
+                prompt.force_batch = false;
                 _ = m.fillChunk(seqs[slot].items[0 .. f.start + f.n], f.start, f.n, f.replay, f.pre_read) catch |err| try refused(m, err);
             },
             .verify => {
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
+                const hv = try r.int(u8);
+                if (hv > @backingInt(round.HeadMode.check_candidates)) return error.BadFrame;
+                const head: round.HeadMode = @fromBackingInt(@intCast(hv));
+                const want = try r.int(u32);
+                if (want > sampling.max_candidates) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2479,8 +2801,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
+                var rows = try built.build(gpa, &seqs, wins[0..nw]);
+                rows.want = want;
+                m.verify(rows, built.absorb[0..nw], .none, head) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -2606,14 +2929,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const st: pd.Load = if (held.disk) |d| d.load(s, base, key, k, &bytes) else .bad;
                 if (held.disk) |d| d.line("event=load result={s} tokens={d} bytes={d} ms={d} key={s}", .{ @tagName(st), k * model.chunk_rows, bytes, (m.now() - t0) / std.time.ns_per_ms, &pd.short(key) });
                 try held.healthy(m);
-                try peer.send(&.{@intFromEnum(st)}); // rank 0 waits for it, whatever happened here
+                try peer.send(&.{@backingInt(st)}); // rank 0 waits for it, whatever happened here
             },
             .disk_outcome => {
                 const key = try r.key();
                 const v = try r.int(u8);
                 try r.end();
                 if (v > 2) return error.BadFrame;
-                if (held.disk) |d| d.finish(key, @enumFromInt(v));
+                if (held.disk) |d| d.finish(key, @fromBackingInt(@intCast(v)));
             },
             .fill_pause => {
                 try r.end();
@@ -3202,8 +3525,11 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.fill_slot = 0;
     m.ahead = null;
     m.ahead_planned = false;
+    m.eprefetch = null;
     m.eh = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
+    m.prefill_chunk = model.chunk_rows; // (chunkBegin's chunk; Model.open sets it from TF_DS_PREFILL_CHUNK_ROWS)
+    m.ch2 = null;
     m.gpa = std.testing.allocator; // (setSpans; a test with pictures frees m.spans)
     m.cfg.hidden = 8; // (a picture row: 16 bytes)
     m.image_rows = 1 << 16;
@@ -3251,7 +3577,7 @@ const Rank1 = struct {
     fn take(f: *Rank1) !Kind {
         const gpa = std.testing.allocator;
         var r: Reader = .{ .b = try f.peer.recvSpin(f.buf, 0) };
-        const kind: Kind = @enumFromInt(try r.int(u8));
+        const kind: Kind = @fromBackingInt(@intCast(try r.int(u8)));
         try std.testing.expectEqual(f.step, try r.int(u64));
         f.step += 1;
         const was_aside = f.passes.aside;
@@ -3390,6 +3716,7 @@ test "after a cut-in both ranks stand on the paused pass's slot, extent and ids 
     var short: lanes.Stream = undefined;
     for ([_]*lanes.Stream{ &long, &short }, [_]usize{ 1, 0 }, [_]usize{ 3 * c, 2 * c + c / 2 }) |s, slot, len| {
         s.images = &.{};
+        s.reuse = .{};
         s.prompt_len = @intCast(len);
         try ln.seqs[slot].resize(gpa, len);
         for (ln.seqs[slot].items, 0..) |*q, i| q.* = @intCast((i * 31 + slot) % 1000);
@@ -3469,14 +3796,15 @@ fn chunkPictures(m: *const Model, start: usize, n: usize) ![2]usize {
     return got;
 }
 
-/// The rig with an image pass of 8,704 tokens on slot 1: pauses 2,048-6,144 inside a picture, 8,192 before one.
+/// An image pass spanning four chunks and a tail: the first three pauses fall inside pictures, the last before one.
 const ImageRig = struct {
     const c = model.chunk_rows;
-    const len = 4 * c + 512;
-    const spans = [_]Span{ .{ .at = 1000, .len = 1500, .row = 0 }, .{ .at = 3500, .len = 1000, .row = 1500 }, .{ .at = 5000, .len = 1500, .row = 2500 }, .{ .at = 8300, .len = 300, .row = 4000 } };
-    const rows = 4300; // (three fill_images frames of 16-byte rows)
+    const scale = c / 2048;
+    const len = 4 * c + 512 * scale;
+    const spans = [_]Span{ .{ .at = 1000 * scale, .len = 1500 * scale, .row = 0 }, .{ .at = 3500 * scale, .len = 1000 * scale, .row = 1500 * scale }, .{ .at = 5000 * scale, .len = 1500 * scale, .row = 2500 * scale }, .{ .at = 8300 * scale, .len = 300 * scale, .row = 4000 * scale } };
+    const rows = 4300 * scale;
     /// What the cut-in's line says at each pause: picture tokens ahead, and inside a picture.
-    const ahead = [4][2]usize{ .{ 3252, 1 }, .{ 2204, 1 }, .{ 656, 1 }, .{ 300, 0 } };
+    const ahead = [4][2]usize{ .{ 3252 * scale, 1 }, .{ 2204 * scale, 1 }, .{ 656 * scale, 1 }, .{ 300 * scale, 0 } };
 
     sv: [2]std.c.fd_t,
     m0: Model,
@@ -3503,7 +3831,7 @@ const ImageRig = struct {
         t.m0.fan = .{};
         t.m0.fan.links[0] = .{ .fd = t.sv[0] };
         t.ln = .{ .gpa = gpa, .m = &t.m0, .peer = t.m0.fan.links[0] };
-        t.buf = try gpa.alloc(u8, 1 << 16);
+        t.buf = try gpa.alloc(u8, (8 * c + 1) * 4 + (1 << 16));
         t.r1 = .{ .m = &t.m1, .disk = null, .peer = .{ .fd = t.sv[1] }, .buf = t.buf };
         t.long.images = &t.imgs;
         t.long.prompt_len = len;
@@ -3545,7 +3873,7 @@ const ImageRig = struct {
         @memset(bytes, 3);
         try t.ln.sendImages(&spans, bytes);
         try t.m0.setSpans(&spans); // (setImages without its device copy)
-        for (0..3) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+        for (0..(bytes.len + image_piece - 1) / image_piece) |_| try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
         try std.testing.expectEqualSlices(Span, &spans, t.m1.spans.items);
         t.ln.fill = .{ .s = &t.long, .slot = 1, .base = 8 * c, .len = len, .replay = len - 128, .last_end = 4 * c, .start = 0, .keyed = false, .spans = try gpa.dupe(Span, &spans) };
     }
@@ -3646,7 +3974,10 @@ test "after a cut-in inside a picture both ranks embed each chunk's picture rows
     const whole = try ImageRig.run(.{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, false);
     // read whole: each chunk's overlap with the pictures, on both ranks alike
     const want = [5][2]usize{ .{ 1048, 0 }, .{ 452 + 596, 1048 + 1500 }, .{ 404 + 1144, 2096 + 2500 }, .{ 356, 3644 }, .{ 300, 4000 } };
-    for (whole.rows, want) |g, w| try std.testing.expectEqual([2][2]usize{ w, w }, g);
+    for (whole.rows, want) |g, w| {
+        const scaled = [2]usize{ w[0] * ImageRig.scale, w[1] * ImageRig.scale };
+        try std.testing.expectEqual([2][2]usize{ scaled, scaled }, g);
+    }
     try sameAsWhole(.{ 0, 0, 0, 0 }); // (sliced, no cut-in)
     try sameAsWhole(.{ 1, 0, 0, 0 });
 }
@@ -3853,6 +4184,14 @@ test "a request's telemetry: accepted prefixes, first rejections, full acceptanc
     // a buffer too small for the object: nothing, rather than a cut JSON
     var small: [16]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), t.write(null, &small));
+}
+
+test "a request's telemetry: the graphs' counters since its prefill, evictions included" {
+    var t: Telemetry = .{ .graphs0 = .{ 2, 3, 4, 5 } }; // the counters at the request's prefill
+    var g: round.Graphs = .{ .gpa = std.testing.allocator, .captured = 7, .replayed = 9, .eager = 6, .evicted = 8 };
+    var buf: [512]u8 = undefined;
+    const n = t.write(&g, &buf);
+    try std.testing.expectEqualStrings("{\"rounds_by_rows\": {}, \"draft_ms\": [0, 0.000, 0.000], \"drafted\": 0, \"accepted\": 0, \"committed\": 0, \"first_rejected\": 0, \"full_accepted\": 0, \"eos_drafted\": 0, \"budget_reached\": 0, \"graphs\": {\"captured\": 5, \"replayed\": 6, \"eager\": 2, \"evicted\": 3}}", buf[0..n]);
 }
 
 test "draftKey: a sampled stream that asks for it, at its temperature times the draft temperature" {

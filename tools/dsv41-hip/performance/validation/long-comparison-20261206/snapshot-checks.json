@@ -1,0 +1,42 @@
+[
+  {
+    "snapshot": "original19e-to7c-20261206-confirmed",
+    "hashed_files": 351,
+    "all_hashes_match": true
+  },
+  {
+    "snapshot": "original19e-to7c-20261206-initial",
+    "hashed_files": 176,
+    "all_hashes_match": true
+  },
+  {
+    "snapshot": "original19e-to7c-long-20261206-120k",
+    "hashed_files": 41,
+    "all_hashes_match": true,
+    "offline_replay_equal": true
+  },
+  {
+    "snapshot": "original19e-to7c-long-20261206-250k",
+    "hashed_files": 78,
+    "all_hashes_match": true,
+    "offline_replay_equal": true
+  },
+  {
+    "snapshot": "original19e-to7c-long-20261206-500k",
+    "hashed_files": 116,
+    "all_hashes_match": true,
+    "offline_replay_equal": true
+  },
+  {
+    "snapshot": "original19e-to7c-long-20261206-final",
+    "hashed_files": 154,
+    "all_hashes_match": true,
+    "offline_replay_equal": true
+  },
+  {
+    "snapshot": "original19e-to7c-long-20261206-million-firstpass",
+    "hashed_files": 136,
+    "all_hashes_match": true,
+    "offline_replay_equal": true
+  }
+]

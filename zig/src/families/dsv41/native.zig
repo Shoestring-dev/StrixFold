@@ -21,6 +21,12 @@
 //!   TF_DS_GRAPHS=1                              the rounds' stretches as CUDA graphs
 //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
+//!   TF_DS_L2_PREFETCH_MODE=line                its touch flavour (plain, dlc, line, line_dlc, line256,
+//!                                               line256_dlc, slc, glc_slc, glc, nt; default line, one 16-byte touch
+//!                                               a 128-byte line) and TF_DS_L2_PREFETCH_BLOCKS its grid (default 8
+//!                                               for the line flavours, else 40). Cache state only, never a value
+//!   TF_DS_ATTN_SIDE=0                           HIP: no attention side stream (on by default: a compressed layer's
+//!                                               kv source work beside q's linears; the same bytes)
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds TF_DS_POOL
@@ -49,8 +55,8 @@ pub const formats: []const []const u8 = &.{"exl3-mul1"};
 /// The Python lane's default window; the server's --context moves it up to the model's 1,048,576.
 pub const default_context: i64 = 262144;
 pub const max_segments: u32 = 1;
-/// The served build's prompt chunk (TF_DS_PREFILL_CHUNK).
-pub const prompt_rows: u32 = 2048;
+/// The maximum prompt batch reported by the native host.
+pub const prompt_rows: u32 = model.chunk_rows;
 /// The served lane's reasoning effort numbers (text.zig): the server passes each name and the template hears its number.
 pub const efforts = @import("text.zig").efforts;
 /// The served sampler's top_k (sampling.zig: top_k + MARGIN candidates, at most 64), which a sampled request must set:
@@ -204,6 +210,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
+        .attn_side = gpu.backend == .hip and if (getenv("TF_DS_ATTN_SIDE")) |v| !std.mem.eql(u8, v, "0") else true,
         .engram_aio = if (getenv("TF_DS_ENGRAM_AIO")) |v| !std.mem.eql(u8, v, "0") else false,
         .pool = poolOf(o.context) catch |err| return if (err == error.PoolNeedsHip) err else error.BadPool,
         .context = o.context,
@@ -322,6 +329,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.BadWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split (CUDA builds): set TF_TP_WORLD=2, or 4 on CUDA",
         error.NotPortedYet => "this request reaches a path the port does not have yet (the engine's log names its site)",
+        error.IndexerSplitNotWired => "TF_DS_IDX_SPLIT is a spike: the prefill indexer's row split has no selection gather yet, so a prompt chunk ending at 131,072 tokens or later is refused; unset it (or keep prompts shorter)",
         error.NeedsTopK => "sampling with top_k off (the nucleus over the whole vocabulary) is not ported yet: send top_k from 1 to 56, or temperature 0",
         error.TooManyCandidates => "top_k above 56 is beyond this engine's sampler (top_k + 8 candidates, at most 64): send top_k from 1 to 56",
         error.NoMaster, error.BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
@@ -366,6 +374,8 @@ test "refusals name what to set" {
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadWorld).?, "TF_TP_WORLD") != null);
     // a request that reaches an unported path is not told to change the ranks (U49)
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NotPortedYet).?, "TF_TP_WORLD") == null);
+    // the indexer split's spike refusal points at its own switch
+    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.IndexerSplitNotWired).?, "TF_DS_IDX_SPLIT") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.NeedsTopK).?, "top_k") != null);
     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.TooManyCandidates).?, "top_k") != null);
     try std.testing.expectEqual(@as(?[]const u8, null), explain(null, error.OutOfMemory));

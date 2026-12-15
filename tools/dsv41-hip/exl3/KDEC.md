@@ -255,8 +255,33 @@ weights, router and shared expert are known; the served build's CUDA path forks 
   K2 6 down gains (+6% at 3 KB), on about a third of the experts' time: at most ~0.2 ms a drafts-off token (0.6%). The
   kernel's own shortfall is elsewhere (served gate / up 203 GB/s vs the pattern's 223: decode, staging, the ready hand-off;
   down 183 vs 197). Below the 10% bar the lead set: not pursued.
-- MALL prefetch budget after wo_b: 8 MB today (prefetch_budget / 2); the shared expert alone is 8.8-11 MB a layer and
-  the window is ~70 us (~15 MB at 210 GB/s). Estimate +0.2-0.4 ms a drafts-off token with the prefetch on.
+- Touch flavour (2026-12-08, glue_test `l2_prefetch`, node1; 16 MiB range, the MALL flushed with a plain 48 MiB touch,
+  the µs of the touch and then of a nontemporal read of the range — the decode kernels' load flavour; cold 81.0). Two
+  runs; the second is shown:
+
+  | touch | 16B every | blocks | touch | NT read after | fills the MALL |
+  |---|---|---:|---:|---:|---|
+  | plain | 16 B | 40 | 81.6 | 30.3 | yes (the old read) |
+  | plain | 16 B | 8 | 196.9 | 30.0 | yes, but slower than the 230 GB/s pace |
+  | dlc (buffer load, bit 2) | 16 B | 40 | 83.5 | 81.7 | **no**: DLC does not allocate in the MALL |
+  | slc / glc|slc / glc (buffer loads) | 16 B | 40 | 82.0 / 82.0 / 82.9 | 30.2 / 30.1 / 30.1 | yes |
+  | **line (plain)** | **128 B** | **8** | **78.3** | **30.0** | **yes: the served flavour** |
+  | line (plain) | 128 B | 40 | 81.2 | 30.1 | yes |
+  | line + dlc | 128 B | 8 | 79.0 | 81.6 | no |
+  | line256 (plain) | 256 B | 40 | 41.8 | 52.7 | 2/3: a MALL line is 128 B |
+  | nt | 16 B | 40 | 81.4 | 81.2 | no (cold after itself) |
+
+  Paced as the engine paces it (3 us, then 1 MiB a 4,558 ns = 230 GB/s; 16 MiB is 73 us): plain/40 117.0 us, line/8 87.0,
+  line_dlc/8 85.6, dlc/40 113.4. At the wide sites' 24 MiB (cold nontemporal read 116.4 us): plain/40 touch 116.8, NT
+  read 42.0; line/8 touch 113.4, NT read 42.0; paced plain/40 **164.0** us, line/8 **122.1** us. So one touch a 128-byte
+  line fills the MALL exactly as the every-16-bytes read does with an eighth of the load instructions, and 8 blocks (8 of
+  the 40 CUs held ~87 us instead of all 40 ~117, and 122 instead of 164 at 24 MiB) keep up with the pace. DLC-only
+  reads, the flavour gufo #1431 streams its expert weights with, are the wrong tool for the touch itself: they do not
+  allocate. `TF_DS_L2_PREFETCH_MODE` / `TF_DS_L2_PREFETCH_BLOCKS` select the flavour and grid (plain = the old read); the
+  served default is `line` with 8 blocks.
+- Budget: `prefetch_budget` (the after-wo_b site) is 20 MiB since 2026-12-08 — hc_ffn 2.0 + router 3.9 + shared
+  expert 13.3 = 19.2 MB; the old 16 MiB cut ~3 MB of the shared expert's down projection, the only range the caps
+  clipped (the wide sites' ranges total 23-24 MB and fit their 24 MiB).
 - The >8-row glinear regression (row-invariant dot2 rows path 22-31% slower than WMMA at 16-63 rows): ~7-8 ms of TTFT on
   17-63-token prompts; nothing for single-stream decode. Fix keeping invariance: WMMA 16-row passes for prompt-chunk
   windows only (an args flag; decode / verify windows keep the 1-row order).

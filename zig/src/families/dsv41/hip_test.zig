@@ -35,11 +35,13 @@ test {
     _ = @import("model.zig");
     _ = @import("tcp_wire.zig");
     _ = @import("tcp_coll.zig");
+    _ = @import("host_wait.zig");
     _ = @import("tcp_proxy.zig");
     _ = @import("coll_deadline_test.zig");
     _ = @import("rdma_proxy.zig");
     _ = @import("fan.zig");
     _ = @import("config.zig");
+    _ = @import("indexer_split.zig");
     _ = @import("plan.zig");
     _ = @import("rank_cache.zig");
     _ = @import("checkpoint.zig");
@@ -64,6 +66,7 @@ test {
     _ = @import("draft.zig");
     _ = @import("round.zig");
     _ = @import("prompt.zig");
+    _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");
     _ = @import("stop_marker.zig");
     _ = @import("pair_exit.zig");

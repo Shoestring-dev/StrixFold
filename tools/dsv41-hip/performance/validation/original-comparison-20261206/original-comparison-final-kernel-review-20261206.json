@@ -1,0 +1,17 @@
+{
+  "utc": "2026-12-06T18:26:40.324524+00:00",
+  "hosts": {
+    "andromeda": {
+      "returncode": 0,
+      "visible_lines": 888,
+      "stderr": "",
+      "matches": []
+    },
+    "vivian": {
+      "returncode": 0,
+      "visible_lines": 4496,
+      "stderr": "",
+      "matches": []
+    }
+  }
+}

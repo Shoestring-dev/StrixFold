@@ -1,0 +1,18 @@
+{
+  "andromeda": {
+    "utc": "2026-12-06T23:21:31.273945+00:00",
+    "since": "2026-12-06 19:35:00 UTC",
+    "returncode": 0,
+    "stderr": "",
+    "matching_lines": [],
+    "visible_lines": 368
+  },
+  "vivian": {
+    "utc": "2026-12-06T23:21:32.055020+00:00",
+    "since": "2026-12-06 19:35:00 UTC",
+    "returncode": 0,
+    "stderr": "",
+    "matching_lines": [],
+    "visible_lines": 2119
+  }
+}
