@@ -123,7 +123,7 @@ Both runs used one `serve.conf` (1M context, four streams, drafts on, images on,
 `ENGRAM_ROW_CACHE_MIB=512`) apart from the model lines above, the deployment directory, and an empty `PROMPT_DISK_DIR`
 of each run's own. The same suite ran against each model:
 
-| | 1017 | 1214 |
+| | 1017 | 1214 at `307f7d7c` |
 | --- | --- | --- |
 | 54K OpenCode turn, cold: prompt / decode | 1,355 / 65.9 tok/s | 1,391 / 70.5 tok/s |
 | 76K turn, cold: prompt / decode | 1,386 / 82.2 tok/s | 1,385 / 81.6 tok/s |
@@ -141,6 +141,31 @@ every `reasoning_effort`, and no errors in either rank's log.
 
 The short code prompt at temperature 1 is the one case that got slower. All three seeds were lower, and I can't
 tell whether that is the 4 bpw drafter or how 1214 samples that prompt; on real turns acceptance did not drop.
+
+Those numbers are for nixlab's first upload (`307f7d7c`). I ran the same suite again for the republished pack
+(`31507125`) against the first one, on one engine build (my deployment of main plus the image placeholder fix), with
+one `serve.conf` apart from the bundle lines and a fresh `PROMPT_DISK_DIR` for each run. "Accepted" is the share of
+proposed draft tokens the model kept; the short prompts are the median of three runs:
+
+| | 1214 at `307f7d7c` | 1214 at `31507125` |
+| --- | --- | --- |
+| 54K OpenCode turn, cold: prompt / decode | 1,381 / 74.1 tok/s, 77.6% accepted | 1,248 / 60.2 tok/s, 62.4% accepted |
+| 76K turn, cold: prompt / decode | 1,270 / 80.8 tok/s, 82.2% accepted | 1,089 / 79.7 tok/s, 81.8% accepted |
+| 278K turn, cold: prompt / decode | 1,351 / 48.7 tok/s, 54.6% accepted | 1,350 / 50.9 tok/s, 58.6% accepted |
+| Resumed, first token at the server, 54K / 76K / 278K | 0.89 / 0.65 / 1.63 s | 0.91 / 0.66 / 1.65 s |
+| Four streams at once, delivered | 72.9 tok/s, 76.8% accepted | 73.1 tok/s, 75.2% accepted |
+| Short code prompt, temperature 1 | 57.1 tok/s, 56.9% accepted | 59.2 tok/s, 65.6% accepted |
+| Short code prompt, greedy | 103.7 tok/s, 95.6% accepted | 71.0 tok/s, 76.1% accepted |
+| Short chat prompt, temperature 1 / greedy | 55.0 / 56.4 tok/s | 51.8 / 52.5 tok/s |
+| Acceptance over every drafted reply of the suite (thinking on / off) | 76.4% / 66.5% | 71.4% / 64.8% |
+| Time per decode round, single-stream replies with drafts on | 49.6 ms | 50.2 ms |
+
+The new pack passed every check the first one did (56 of 56). The weights changed, so the two packs write different
+text, and every row above compares replies that are not the same tokens. The cold prompt rates moved a lot between
+two runs of the same pack (the 76K turn gave 1,089 and then 1,379 tokens/s), so I read nothing into them. A decode
+round took about as long with either pack, so the higher bits cost little if anything; what changed is how many
+draft tokens the 1214 drafter gets accepted, a few points lower in total and most on the 54K turn and the greedy code prompt. A second run
+of the new pack gave byte-identical text for every deterministic reply, and the same acceptance over the single-stream replies (67.4% and 67.5%).
 
 ## Known limits
 
