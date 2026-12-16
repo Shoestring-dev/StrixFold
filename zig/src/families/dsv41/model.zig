@@ -29,6 +29,7 @@ const exact = @import("exact.zig");
 const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
+const index_rows = @import("prefill_index_rows.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
@@ -193,6 +194,7 @@ pub const Model = struct {
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
+    index_rows: index_rows.Mode = .off,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -279,6 +281,8 @@ pub const Model = struct {
         m.ahead_planned = false;
         m.fill_seq = &.{};
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
+        m.index_rows = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_PREFILL_INDEX_ROWS")) |v| std.mem.span(v) else null);
+        if (m.index_rows != .off and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.spans = .empty;
         m.img_buf = null;
         m.host = std.heap.ArenaAllocator.init(gpa);
@@ -513,7 +517,11 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null };
+        if (m.index_rows != .off and !m.coll.directBuffers()) {
+            std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
+            return error.BadSetting;
+        }
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .index_rows = m.index_rows };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -698,6 +706,7 @@ pub const Model = struct {
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
             .image_rows = o.image_rows,
+            .index_rows = m.index_rows,
         });
         return id;
     }
@@ -728,6 +737,7 @@ pub const Model = struct {
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
+        index_rows: index_rows.Mode = .off,
     };
 
     /// The handshake's plan text (identity), in `buf`.
@@ -736,12 +746,13 @@ pub const Model = struct {
         const ctx = if (p.context != 0 and p.context != p.pool) try std.fmt.bufPrint(&cb, " context={d}", .{p.context}) else "";
         var ib: [32]u8 = undefined;
         const img = if (p.image_rows != image_rows_default) try std.fmt.bufPrint(&ib, " image_tokens={d}", .{p.image_rows}) else "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
+            p.index_rows.suffix(),
         });
     }
 
@@ -1613,4 +1624,20 @@ fn engramCache(gpa: std.mem.Allocator, io: std.Io, tables: *const engram_io.Tabl
         rs = @max(rs, t.row_s);
     }
     return engram_cache.RowCache.init(gpa, io, mib << 20, rw, rs, cap);
+}
+
+test "split index rows leave the original plan intact when off and isolate both enabled modes" {
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 1048576, .streams = 8, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = "zip", .engram_rows = true, .deploy = "candidate", .bundle = "same", .conf = "same", .strict = false, .disk = true };
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    const off = try Model.planText(&a, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "prefill_index_rows") == null);
+    p.index_rows = .split;
+    const split = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.startsWith(u8, split, off));
+    try std.testing.expect(std.mem.endsWith(u8, split, " prefill_index_rows=1"));
+    p.index_rows = .check;
+    const check = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.startsWith(u8, check, off));
+    try std.testing.expect(std.mem.endsWith(u8, check, " prefill_index_rows=check"));
 }

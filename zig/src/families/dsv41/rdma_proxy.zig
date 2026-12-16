@@ -63,6 +63,10 @@ pub const RdmaProxy = struct {
     const Begun = struct { host: bool, bulk: bool = false, recv: u64, bytes: usize, stream: gpu.Stream, trace_seq: u64, trace_site: u32 };
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts, .direct_buffers = directBuffers, .register_device = registerDevice, .release_devices = releaseDevices, .gather_submit = gatherSubmit, .gather_finish = gatherFinish, .can_queue = canQueue, .producer_tiles = producerTiles, .set_producer_poll = setProducerPoll, .gather_prepare = gatherPrepare, .gather_publish = gatherPublish };
 
+    pub fn bulkFor(phase: coll.Phase, bytes: usize, capacity: usize, direct: bool) bool {
+        return bytes > capacity or (bytes != 0 and direct and phase == .prompt_index);
+    }
+
     fn canQueue(ptr: *anyopaque, previous: coll.Coll.Pending, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         const b = t.bulk orelse return false;
@@ -102,7 +106,7 @@ pub const RdmaProxy = struct {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
         const b = t.bulk orelse return null;
-        if (b.settings.inflight != 2 or bytes <= nic.capacity(t.slot_bytes)) return null;
+        if (b.settings.inflight != 2 or !bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), b.settings.mode == .rdma_dmabuf)) return null;
         if (t.begun != null or t.queue_count >= 2) return t.misuse("pending gather capacity exceeded");
         if (stream.capturing() catch return error.CollectiveFailed) return t.misuse("bulk ticket inside graph capture");
         const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
@@ -258,7 +262,7 @@ pub const RdmaProxy = struct {
             tr.record(.gather_begin, trace_seq, site_word, bytes, 0);
             t.host.trace_seq = trace_seq;
         }
-        if (bytes > nic.capacity(t.slot_bytes)) {
+        if (bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), directBuffers(t))) {
             const capturing = stream.capturing() catch return error.CollectiveFailed;
             if (capturing) {
                 std.log.err("collectives: a {d}-byte gather inside a graph exceeds what a {d}-byte slot carries (TF_COLL_SLOT_KIB)", .{ bytes, t.slot_bytes });
@@ -494,4 +498,17 @@ test "poisoned RDMA transport reports first failure before inspecting pending ti
         try std.testing.expectError(expected, RdmaProxy.gatherFinish(&proxy, undefined, 1));
         try std.testing.expectEqual(expected, proxy.misuse("already poisoned"));
     }
+}
+
+test "index selections below the legacy slot threshold still use DMA-BUF without rerouting ordinary gathers" {
+    const t = std.testing;
+    const cap = 4352 * 1024 - 256;
+    try t.expect(RdmaProxy.bulkFor(.prompt_index, 4 << 20, cap, true));
+    try t.expect(RdmaProxy.bulkFor(.prompt_index, 2 << 20, cap, true));
+    try t.expect(!RdmaProxy.bulkFor(.prompt_index, 4 << 20, cap, false));
+    try t.expect(!RdmaProxy.bulkFor(.prompt_index, 0, cap, true));
+    try t.expect(!RdmaProxy.bulkFor(.prompt_attn, 4 << 20, cap, true));
+    try t.expect(RdmaProxy.bulkFor(.prompt_attn, 32 << 20, cap, true));
+    try t.expect(RdmaProxy.bulkFor(.prompt_attn, 32 << 20, cap, false));
+    try t.expectEqual(@as(u16, 15), @backingInt(coll.Phase.prompt_index));
 }
