@@ -2,9 +2,14 @@
 
 DeepSeek-V4.1-Flash-1214 is DeepSeek's December release of the model StrixFold serves. It has the same architecture,
 config and tokenizer as 1017; the weights are new. StrixFold serves it with no engine change, from
-[nixlab's EXL3 2.9 bpw pack](https://huggingface.co/nixlab/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw), whose layout and bit
-allocation follow the 1017 pack's. What you need is a different checkpoint lock for the input tools, a new input
-bundle and a new vision sidecar.
+[nixlab's EXL3 pack](https://huggingface.co/nixlab/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) at revision `31507125`
+(2.91 bpw), whose layout follows the 1017 pack's. What you need is a different checkpoint lock for the input tools, a
+new input bundle and a new vision sidecar.
+
+nixlab first published the pack as `307f7d7c` (2.9 bpw). On 2026-12-15 they rewrote the repository's history and
+republished it as `31507125`, recalibrated, with a few more bits in places (below). `307f7d7c` no longer downloads.
+Its lock, `locks/nixlab-1214-307f7d7c.json`, stays only to re-verify copies made before then; use
+`locks/nixlab-1214-31507125.json` for anything new.
 
 ## What differs from 1017
 
@@ -14,7 +19,7 @@ tensors that matter here one by one.
 | Part | 1214 against 1017 |
 | --- | --- |
 | Config, tokenizer, `inference/model.py` | the same files |
-| Trunk weights | all new; in the EXL3 packs every tensor has the same name, shape and bits (experts 3 bpw, 2 in layers 18-22; attention 5, layer 0's `wkv`/`wq_a` 6; indexer `wk` 8; head 6) |
+| Trunk weights | all new; nixlab's two revisions have the same tensors, names and dtypes, and differ only in bits. In `31507125`: routed experts 3 bpw, but gate/up 2 in layers 18-24; shared experts 5; attention 5, 6 in layers 0 and 39; indexer `wk` 8 and `wq_b` 6; the Engram `wkv` of layers 1 and 14 6; head 6. The 1017 pack and nixlab's `307f7d7c` had routed experts 2 in all three projections of layers 18-22 (3 in 23-24), shared experts 4 in layers 11-29 (the down projection in 11-28), and 5 for those 6 bpw projections except layer 0's `wkv`/`wq_a` (already 6) and layer 14's Engram `wkv` (4) |
 | Drafter (`mtp.0`-`mtp.2`) | new weights; its 46 dense projections are 4 bpw in nixlab's pack (6 in LibertAI's 1017 pack); experts 4 bpw in both |
 | Vision tower and aligner | retrained: all 266 tensors differ. nixlab's copies are DeepSeek's, byte for byte |
 | Image routing biases (`ffn.gate.bias_vl`) | unchanged: `gate_bias_vl.safetensors` comes out the same file (`4745da4b...`) |
@@ -24,7 +29,8 @@ tensors that matter here one by one.
 
 The tensor count is 192,499 (1017: 192,495, the four `ape`), with 47,900 EXL3 tensors. Every K2 has its kernels
 already: the kit has K2 8 kernels both for dense projections and for the routed experts, so the drafter's 4 bpw
-projections need nothing new.
+projections need nothing new. The same holds for `31507125`'s bits: the expert kernels take a K2 per expert and per
+projection (a layer whose gate/up and down differ takes one launch per K2), and the dense kernels cover K2 12.
 
 ## Setting it up
 
@@ -37,11 +43,12 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
 
    ```bash
    ~/venvs/tfp-inputs/bin/hf download nixlab/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw \
-       --revision 307f7d7c14d2973adad44f476dbf84d3acca9b91 --local-dir ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c
+       --revision 31507125e81c6f4709b224d39955f99691da8576 --local-dir ~/models/tf-port/nixlab-1214-2.91bpw-31507125
    ~/venvs/tfp-inputs/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
        model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
        --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 --local-dir ~/models/tf-port/ds1214-1589ebaa
-   rsync -a ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa node0:models/tf-port/
+   ssh node0 mkdir -p models/tf-port
+   rsync -a ~/models/tf-port/nixlab-1214-2.91bpw-31507125 ~/models/tf-port/ds1214-1589ebaa node0:models/tf-port/
    ```
 
    That is 211 GB and 203 GB. The 1017 Engram shards do not work with 1214's weights: use 1214's.
@@ -50,13 +57,13 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
    the input tools' directory. Without it the tools check against the 1017 pack, as before.
 
    ```bash
-   export TFP_INPUT_LOCK=$PWD/tools/dsv41-hip/locks/nixlab-1214-307f7d7c.json
+   export TFP_INPUT_LOCK=$PWD/tools/dsv41-hip/locks/nixlab-1214-31507125.json
    R=1048576
-   B=~/models/tf-port/inputs-tp2-nixlab1214-307f7d7c
-   tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa $B $R
+   B=~/models/tf-port/inputs-tp2-nixlab1214-31507125
+   tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/nixlab-1214-2.91bpw-31507125 ~/models/tf-port/ds1214-1589ebaa $B $R
    H=$(sha256sum $B/inputs_manifest.json | cut -d' ' -f1); echo $H
    rsync -a --exclude rank1/ $B node0:models/tf-port/
-   tools/dsv41-hip/verify_inputs.sh $B 1 ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa \
+   tools/dsv41-hip/verify_inputs.sh $B 1 ~/models/tf-port/nixlab-1214-2.91bpw-31507125 ~/models/tf-port/ds1214-1589ebaa \
        $H $((R - 49))
    ```
 
@@ -69,10 +76,10 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
    1214 tower (I hashed it from DeepSeek's shards), so anything else is refused:
 
    ```bash
-   python3 tools/dsv41-zig/kit/make_vision_sidecar.py ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c \
-       ~/models/tf-port/vision-nixlab1214-307f7d7c --expect 83509aecc36dc4adf053ca2721b3a687059f578536885e08f668a7ff6bbef238
-   rsync -a ~/models/tf-port/vision-nixlab1214-307f7d7c node0:models/tf-port/
-   python3 tools/dsv41-zig/kit/make_bias_vl.py ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c $B/kit/vision/gate_bias_vl.safetensors
+   python3 tools/dsv41-zig/kit/make_vision_sidecar.py ~/models/tf-port/nixlab-1214-2.91bpw-31507125 \
+       ~/models/tf-port/vision-nixlab1214-31507125 --expect 83509aecc36dc4adf053ca2721b3a687059f578536885e08f668a7ff6bbef238
+   rsync -a ~/models/tf-port/vision-nixlab1214-31507125 node0:models/tf-port/
+   python3 tools/dsv41-zig/kit/make_bias_vl.py ~/models/tf-port/nixlab-1214-2.91bpw-31507125 $B/kit/vision/gate_bias_vl.safetensors
    ```
 
    The image routing biases did not change: `make_bias_vl.py` prints `4745da4b...`, the same file as 1017's, so
@@ -85,18 +92,19 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
    C=$(git rev-parse HEAD)
    tools/dsv41-hip/deploy_rank0.sh --native zig-out/native-hip --bin-commit $C --ds-kit $B/kit
    tools/dsv41-hip/deploy_rank0.sh --host local --native zig-out/native-hip --bin-commit $C --ds-kit $B/kit
-   ssh node0 "TFP_BIN=\$HOME/tfp/bin TFP_INPUT_LOCK=\$HOME/tfp/deploy/current/tools/dsv41-hip/locks/nixlab-1214-307f7d7c.json \
-       ~/tfp/deploy/current/tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-nixlab1214-307f7d7c 0 \
-       ~/models/tf-port/nixlab-1214-2.9bpw-307f7d7c ~/models/tf-port/ds1214-1589ebaa $H $((R - 49))"
+   ssh node0 mkdir -p tfp/bin && scp zig-out/bin/tf-dsv41-check node0:tfp/bin/
+   ssh node0 "TFP_BIN=\$HOME/tfp/bin TFP_INPUT_LOCK=\$HOME/tfp/deploy/current/tools/dsv41-hip/locks/nixlab-1214-31507125.json \
+       ~/tfp/deploy/current/tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-nixlab1214-31507125 0 \
+       ~/models/tf-port/nixlab-1214-2.91bpw-31507125 ~/models/tf-port/ds1214-1589ebaa $H $((R - 49))"
    ```
 
 5. In your configuration, on both boxes:
 
    ```
-   BUNDLE='$HOME/models/tf-port/inputs-tp2-nixlab1214-307f7d7c'
+   BUNDLE='$HOME/models/tf-port/inputs-tp2-nixlab1214-31507125'
    BUNDLE_SHA256=<$H>
    ENGRAM_DIR='$HOME/models/tf-port/ds1214-1589ebaa'
-   VISION_DIR='$HOME/models/tf-port/vision-nixlab1214-307f7d7c'
+   VISION_DIR='$HOME/models/tf-port/vision-nixlab1214-31507125'
    ```
 
    and `CONTEXT` at most `R - 49`. sf-disk keeps each bundle's prompt states apart (its namespace holds the bundle's
@@ -138,8 +146,8 @@ tell whether that is the 4 bpw drafter or how 1214 samples that prompt; on real 
 
 - DeepSeek's 1214 `encoding.py` tokenizes text that happens to spell a special token as plain text, wherever it sits
   (messages, tool calls and results, schemas), except eight grounding markers it keeps special in the assistant's own
-  text. StrixFold's tokenizer, like 1017's reference, still reads such text as the special token (and the image
-  placeholder stays refused in text, as before). This matters only when a prompt contains those spellings literally.
+  text. StrixFold's tokenizer, like 1017's reference, still reads such text as the special token, except the image
+  placeholder, which a text-only request escapes. This matters only when a prompt contains those spellings literally.
 - `tools/strixfold/doctor.py` checks the downloads against the 1017 pack's file list. Before your 1214 inputs are
   made, it reports the 1214 files as missing; once the bundle's check has passed, its report is right.
 - A discussion on DeepSeek's 1214 repository reports a regression with several borderless single-colour pictures in
