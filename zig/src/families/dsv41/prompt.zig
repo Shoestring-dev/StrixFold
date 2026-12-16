@@ -18,6 +18,7 @@ const tri = @import("tri.zig");
 const tri_basic = @import("tri_basic.zig");
 const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
+const tri_aux = @import("tri_aux.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
@@ -26,6 +27,7 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
 const blas = @import("blas.zig");
 const coll = @import("coll.zig");
+const index_rows = @import("prefill_index_rows.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
@@ -152,6 +154,7 @@ pub const Engine = struct {
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
+    index_rows: index_rows.Mode = .off,
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -262,6 +265,7 @@ pub const Chunk = struct {
     keys: u64 = 0, // int64 [rows of a block, n_comp]: at most key_elems
     score: u64 = 0, // fp32 [rows of a block, n_comp]: the candidate pool's layers' index scores
     tmax: u64 = 0, // int64 [rows of a block, cdiv(n_comp, 64)]
+    index_ref: u64 = 0, // check mode only: full-row reference selected indices
     cidx: u64 = 0, // int64 [cap, index_topk]: the selected latents
     max_comp: usize = 0,
     // the candidate pool past candidate_blocks blocks (model.py _candidates, apply_candidates): the chunk's block mask
@@ -350,6 +354,7 @@ pub const Chunk = struct {
         const ex = l0.experts;
         const sl = e.slots();
         var ch: Chunk = undefined;
+        ch.index_ref = 0;
         ch.spans = &.{};
         ch.img_rows = 0;
         ch.cap = cap;
@@ -440,7 +445,8 @@ pub const Chunk = struct {
             ch.keys = try a.take(ke * 8);
             ch.score = try a.take(ke * 4);
             ch.tmax = try a.take((ke / tri_index.tile + cap) * 8);
-            ch.cidx = try a.take(cap * c.index_topk * 8);
+            ch.cidx = if (e.index_rows != .off) try a.takeComm(cap * c.index_topk * 8) else try a.take(cap * c.index_topk * 8);
+            ch.index_ref = if (e.index_rows == .check) try a.take(cap * c.index_topk * 8) else 0;
             ch.ktop = try a.take(cap * c.index_topk * 8);
             ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
             // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
@@ -852,6 +858,12 @@ pub fn attentionOutputRange(e: *const Engine, ch: *Chunk, li: usize, first: usiz
 }
 
 pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    return attentionPreparePending(e, ch, cs, sh, li, ring, floor, kv_done, null);
+}
+
+/// ZIP's preceding gather may overlap the query projections and local index scoring. It is drained only before
+/// exchanging indices; the next attention ticket must not have been reserved yet.
+pub fn attentionPreparePending(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, previous: ?*?coll.Coll.Pending) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -914,7 +926,7 @@ pub fn attentionPrepare(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Sh
         if (n > vis_host.len) return error.ChunkTooLong;
         for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
         try upload(e, ch.vis, &vis_host, n * 8);
-        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
+        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope, previous);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
@@ -1054,7 +1066,7 @@ fn visBlock(e: *const Engine, ch: *const Chunk, r0: usize, m: usize) !u64 {
 /// queries (idx_wq_b of q's latent, RoPE, fp4_qd's bytes), the heads' weights (x.float() @ idx_proj.t() through cuBLAS,
 /// or aux.gate_logits from the fp16 weight; to bf16, times idx_dim ** -0.5 * idx_heads ** -0.5), each row's int64 keys
 /// of the kv source's index keys and the top-k selection into cidx.
-fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope) !void {
+fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, wqb: weights.Linear, src: usize, n_comp_end: usize, rope: Rope, previous: ?*?coll.Coll.Pending) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1082,29 +1094,76 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const rb = @max(16, @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1))));
     if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
+    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
+    if (try indexRowPlan(e, ch, li)) |plan| {
+        if (e.index_rows == .check) try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb, keyed, 0, n, ch.index_ref);
+        try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb, keyed, plan.first, plan.end, ch.cidx);
+        // Equal-sized wire slices; only rank 1 may have a final padding row, beyond the logical output.
+        if (plan.end < plan.first + plan.wire_rows) try fill(e, ch.cidx + plan.end * kk * 8, 0xff, (plan.first + plan.wire_rows - plan.end) * kk * 8);
+        try index_rows.exchange(e.comm, previous, coll.Site.at(.prompt_index, li), ch.cidx + plan.first * kk * 8, ch.cidx, plan.wire_rows * kk, e.s);
+        if (e.index_rows == .check) try checkIndexRows(e, ch, li, n * kk, kk);
+    } else {
+        try indexSelectRows(e, ch, cs, sh, li, src, n_comp_end, kk, rb, keyed, 0, n, ch.cidx);
+    }
+    if (!keyed and li == c.candidate_source and (n_comp_end + c.candidate_block - 1) / c.candidate_block > c.candidate_blocks) sh.pool = true;
+    sh.kk = kk;
+}
+
+/// Only independent query rows before the candidate source. Query projections retain their original full-row
+/// shape; decode, pooled selection, edited output, BF16 wire and image chunks retain the original path.
+pub fn indexRowPlan(e: *const Engine, ch: *const Chunk, li: usize) !?index_rows.Plan {
+    if (e.index_rows == .off or gpu.backend != .hip or e.world != 2 or two2d(e) != null or ch.spans.len != 0) return null;
+    // A tail must keep the same per-row score arithmetic, even if its new batch is decode-sized.
+    // Triton's decode/prompt alternatives are outside this first experiment.
+    if (e.c.index_heads != tri_aux.index_heads or e.c.index_head_dim != tri_aux.index_dim) return null;
+    const aux = e.t.aux orelse return null;
+    if (aux.index == null) return null;
+    const lay = e.w.layers[li];
+    if (ch.n < index_rows.min_rows or lay.ratio == 0 or lay.idx_wq_b == null or li >= e.c.candidate_source or lay.wo_b_edit != null) return null;
+    const nkeys = (ch.start + ch.n) / lay.ratio;
+    const kk = @min(e.c.index_topk, nkeys);
+    if (nkeys < index_rows.min_keys or kk == 0 or kk & (kk - 1) != 0) return null;
+    if (!e.comm.directBuffers()) return error.IndexRowsNeedsDmaBuf;
+    return try index_rows.Plan.init(ch.n, ch.cap, e.comm.rank);
+}
+
+fn checkIndexRows(e: *const Engine, ch: *const Chunk, li: usize, count: usize, kk: usize) !void {
+    const a = std.heap.page_allocator;
+    const expected = try a.alloc(i64, count);
+    defer a.free(expected);
+    const got = try a.alloc(i64, count);
+    defer a.free(got);
+    try e.s.synchronize();
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(expected), ch.index_ref);
+    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got), ch.cidx);
+    for (expected, got, 0..) |want, value, i| if (want != value) {
+        std.log.err("prefill index rows mismatch: layer={d} row={d} column={d} expected={d} actual={d}", .{ li, i / kk, i % kk, want, value });
+        e.comm.abort(.device_fault);
+        return error.IndexRowsMismatch;
+    };
+    std.log.info("prefill_index_rows verified: rank={d} layer={d} start={d} rows={d} indices={d}", .{ e.comm.rank, li, ch.start, ch.n, count });
+}
+
+fn indexSelectRows(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, src: usize, n_comp_end: usize, kk: usize, rb: usize, keyed: bool, first: usize, end: usize, out_base: u64) !void {
+    const c = e.c;
+    const ih = c.index_heads;
+    const id = c.index_head_dim;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
     const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
-    if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
-    // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
-    // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
-    // the pool keeps each block with a finite score (the newest pinned: it holds the row's last visible key) and
-    // apply_candidates rewrites only scores already -inf: no launch changes a byte. Past it the source's block maxima
-    // (the newest block pinned to +inf) pick the pool's cand_blocks blocks (topk_indices: ties to the lower block), the
-    // picked blocks with a finite maximum make the chunk's mask, and the later layers' scores outside it become -inf.
     const cb = c.candidate_block;
     const nbk = (n_comp_end + cb - 1) / cb;
     const pooled = !keyed and nbk > c.candidate_blocks;
     if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
-    var r0: usize = 0;
-    while (r0 < n) : (r0 += rb) {
+    var r0: usize = first;
+    while (r0 < end) : (r0 += rb) {
         // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
         // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
-        const m = @min(n, r0 + rb) - r0;
+        const m = @min(end, r0 + rb) - r0;
         const q = ch.iq4 + r0 * ih * id * 2;
         const wb = ch.iw + r0 * ih * 2;
         const vr = try visBlock(e, ch, r0, m);
-        const out = ch.cidx + r0 * kk * 8;
+        const out = out_base + r0 * kk * 8;
         if (keyed) {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
@@ -1122,8 +1181,6 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
         }
     }
-    if (pooled and li == c.candidate_source) sh.pool = true;
-    sh.kk = kk;
 }
 
 /// topk_select's torch step, keys.topk(k).values: the top-k set of the unique int64 keys (ops.topkI64).
@@ -1792,4 +1849,20 @@ test "hd ** -0.5 as the served build passes it" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "partitioning keeps the original Triton path when native row-invariant scoring is unavailable" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var c: Config = undefined;
+    c.index_heads = tri_aux.index_heads;
+    c.index_head_dim = tri_aux.index_dim;
+    var e: Engine = undefined;
+    e.index_rows = .split;
+    e.world = 2;
+    e.c = &c;
+    e.t.aux = null;
+    var ch: Chunk = undefined;
+    ch.spans = &.{};
+    // The eligibility check must stop before touching any layer or GPU pointer on the Triton-only path.
+    try std.testing.expect((try indexRowPlan(&e, &ch, 0)) == null);
 }
