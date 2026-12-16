@@ -138,6 +138,7 @@ pub const Pf = struct {
     place: gpu.Function,
     rot: gpu.Function,
     combine: gpu.Function,
+    combine_range: ?gpu.Function = null,
     gu: [2][17]?gpu.Function = @splat(@splat(null)), // by nm (64, 128) and K2
     down: [2][17]?gpu.Function = @splat(@splat(null)),
 };
@@ -238,6 +239,11 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
 
 /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
+    try promptPfPrefix(pf, s, plan);
+    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+pub fn promptPfPrefix(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
     const mj: usize = plan.args.maxjobs;
@@ -248,7 +254,16 @@ pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     try pfLaunch(pf.rot, s, plan.grids[2], 256, plan.args);
     for (plan.k2_gu[0..plan.n_gu]) |k2| try pfLaunch(pf.gu[plan.nm][k2].?, s, mj * (i / 128), 256, plan.args);
     for (plan.k2_d[0..plan.n_d]) |k2| try pfLaunch(pf.down[plan.nm][k2].?, s, mj * (d / 256), 256, plan.args);
-    try pfLaunch(pf.combine, s, plan.grids[3], 256, plan.args);
+}
+
+pub fn promptPfRange(pf: *const Pf, s: gpu.Stream, plan: PfPlan, first: usize, rows: usize) !void {
+    if (rows == 0 or first > plan.args.r or rows > plan.args.r - first) return error.UnsupportedShape;
+    var a: gpu.Args = .{};
+    a.add(plan.args);
+    a.add(@as(u32, @intCast(first)));
+    a.add(@as(u32, @intCast(rows)));
+    const blocks = @min(@as(usize, 4096), (rows * @as(usize, plan.args.d) / 4 + 255) / 256);
+    try launch(pf.combine_range orelse return error.MissingKernel, s, .{ blocks, 1, 1 }, 256, &a);
 }
 
 fn pfLaunch(f: gpu.Function, s: gpu.Stream, blocks: usize, threads: usize, args: PfArgs) !void {

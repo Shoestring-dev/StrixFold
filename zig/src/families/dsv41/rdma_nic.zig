@@ -123,10 +123,22 @@ pub const Nic = struct {
     psn: u32,
     rx_base: u64,
     rx_len: u64,
+    recv_stride: u32 = 0,
+    qp_alive: bool = true,
     name: [64]u8 = @splat(0),
 
     /// Context, PD, two CQs, two MRs (TX local write; RX local and remote write), the QP in INIT, receives posted.
     pub fn open(v: *const Verbs, name: []const u8, gid_index: u8, tx: []u8, rx: []u8) Error!Nic {
+        return openImpl(v, name, gid_index, tx, rx, 0);
+    }
+
+    /// Bulk SEND metadata needs a distinct receive buffer for every outstanding receive credit.
+    pub fn openBulk(v: *const Verbs, name: []const u8, gid_index: u8, tx: []u8, rx: []u8, stride: u32) Error!Nic {
+        if (stride < 128 or rx.len < recv_depth * stride) return error.BadSetting;
+        return openImpl(v, name, gid_index, tx, rx, stride);
+    }
+
+    fn openImpl(v: *const Verbs, name: []const u8, gid_index: u8, tx: []u8, rx: []u8, stride: u32) Error!Nic {
         const api = v.api;
         const ctx = try v.openDevice(name);
         errdefer _ = api.ibv_close_device(ctx);
@@ -160,14 +172,15 @@ pub const Nic = struct {
         const m = vabi.mask;
         if (api.ibv_modify_qp(qp, &a, m.state | m.pkey_index | m.port | m.access_flags) != 0) return error.VerbsFailed;
         var n: Nic = .{ .api = api, .ctx = ctx, .pd = pd, .cq_send = cq_send, .cq_recv = cq_recv, .mr_tx = mr_tx, .mr_rx = mr_rx, .qp = qp, .gid = gid.raw, .gid_index = gid_index, .active_mtu = active_mtu, .psn = (qp.qp_num *% 2654435761) & 0xFF_FFFF, .rx_base = @intFromPtr(rx.ptr), .rx_len = rx.len };
+        n.recv_stride = stride;
         @memcpy(n.name[0..@min(name.len, 63)], name[0..@min(name.len, 63)]);
-        for (0..recv_depth) |_| try n.postRecv();
+        for (0..recv_depth) |i| try n.postRecvId(if (stride == 0) 0 else i);
         return n;
     }
 
     pub fn close(n: *Nic) void {
         const api = n.api;
-        _ = api.ibv_destroy_qp(n.qp);
+        if (n.qp_alive) _ = api.ibv_destroy_qp(n.qp);
         _ = api.ibv_dereg_mr(n.mr_rx);
         _ = api.ibv_dereg_mr(n.mr_tx);
         _ = api.ibv_destroy_cq(n.cq_recv);
@@ -193,8 +206,17 @@ pub const Nic = struct {
 
     /// Every posted work request completes with a flush error and nothing new is accepted (abort, close).
     pub fn toErr(n: *Nic) void {
+        if (!n.qp_alive) return;
         var a: vabi.QpAttr = .{ .qp_state = vabi.qps_err };
         _ = n.api.ibv_modify_qp(n.qp, &a, vabi.mask.state);
+    }
+
+    /// Data MRs must be deregistered after the QP stops and before its PD is released.
+    pub fn stopQp(n: *Nic) void {
+        if (!n.qp_alive) return;
+        n.toErr();
+        _ = n.api.ibv_destroy_qp(n.qp);
+        n.qp_alive = false;
     }
 
     pub fn statusText(n: *const Nic, status: c_int) []const u8 {
@@ -202,16 +224,52 @@ pub const Nic = struct {
     }
 
     pub fn postRecv(n: *Nic) Error!void {
-        var sge: vabi.Sge = .{ .addr = n.rx_base, .length = recv_sge_bytes, .lkey = n.mr_rx.lkey };
-        var wr: vabi.RecvWr = .{ .sg_list = @ptrCast(&sge), .num_sge = 1 };
+        return n.postRecvId(0);
+    }
+
+    pub fn postRecvId(n: *Nic, id: u64) Error!void {
+        if (id >= recv_depth) return error.BadSetting;
+        var sge: vabi.Sge = .{ .addr = n.rx_base + id * n.recv_stride, .length = if (n.recv_stride == 0) recv_sge_bytes else n.recv_stride, .lkey = n.mr_rx.lkey };
+        var wr: vabi.RecvWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1 };
         var bad: ?*vabi.RecvWr = null;
         if (n.ctx.ops.post_recv(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
 
     /// One signaled write with immediate of `local` (in the TX MR) to `remote` under `rkey`; wr_id and imm carry q.
     pub fn postWrite(n: *Nic, local: []const u8, remote: u64, rkey: u32, q: u64) Error!void {
-        var sge: vabi.Sge = .{ .addr = @intFromPtr(local.ptr), .length = @intCast(local.len), .lkey = n.mr_tx.lkey };
-        var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = immediate(q), .remote_addr = remote, .rkey = rkey };
+        return n.postWriteKeys(@intFromPtr(local.ptr), local.len, n.mr_tx.lkey, remote, rkey, q, immediate(q));
+    }
+
+    pub fn postWriteKeys(n: *Nic, address: u64, len: usize, lkey: u32, remote: u64, rkey: u32, id: u64, imm: u32) Error!void {
+        var sge: vabi.Sge = .{ .addr = address, .length = @intCast(len), .lkey = lkey };
+        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = imm, .remote_addr = remote, .rkey = rkey };
+        var bad: ?*vabi.SendWr = null;
+        if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
+    }
+
+    pub const Write = struct { address: u64, len: u32, lkey: u32, remote: u64, rkey: u32, id: u64, imm: u32, signaled: bool = true };
+
+    /// One verbs submission/doorbell for the bulk window; caller owns ordered completion retirement.
+    /// A partially accepted list is a terminal error; callers must quiesce the QP before freeing its MRs.
+    pub fn postWrites(n: *Nic, writes: []const Write) Error!void {
+        if (writes.len == 0 or writes.len > 8) return error.BadSetting;
+        var sges: [8]vabi.Sge = undefined;
+        var wrs: [8]vabi.SendWr = undefined;
+        for (writes, 0..) |w, i| {
+            sges[i] = .{ .addr = w.address, .length = w.len, .lkey = w.lkey };
+            wrs[i] = .{ .wr_id = w.id, .next = if (i + 1 < writes.len) &wrs[i + 1] else null, .sg_list = @ptrCast(&sges[i]), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = if (w.signaled) vabi.send_signaled else 0, .imm_data = w.imm, .remote_addr = w.remote, .rkey = w.rkey };
+        }
+        var bad: ?*vabi.SendWr = null;
+        if (n.ctx.ops.post_send(n.qp, &wrs[0], &bad) != 0) return error.PostFailed;
+    }
+
+    pub fn postControl(n: *Nic, len: usize, id: u64) Error!void {
+        return n.postControlAt(0, len, id);
+    }
+    pub fn postControlAt(n: *Nic, offset: usize, len: usize, id: u64) Error!void {
+        if (offset > n.mr_tx.length or len > n.mr_tx.length - offset) return error.BadSetting;
+        var sge: vabi.Sge = .{ .addr = @intFromPtr(n.mr_tx.addr.?) + offset, .length = @intCast(len), .lkey = n.mr_tx.lkey };
+        var wr: vabi.SendWr = .{ .wr_id = id, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_send, .send_flags = vabi.send_signaled };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }

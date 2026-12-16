@@ -947,16 +947,16 @@ __device__ void rot_body(const MoeView& a)
 // Combine: y[r] = (y[r] if accumulate else 0) then, over the row's slots in slot order (slots with
 // an expert outside [0, E) skipped): table form y += ypart (weight already applied before w2, as
 // w_moe.hip), engine form y = fma(w, ypart, y). One thread per 4 columns (16-byte accesses).
-__device__ void combine_body(const MoeView& a)
+__device__ void combine_range_body(const MoeView& a, int first, int rows)
 {
     typedef float f32x4 __attribute__((ext_vector_type(4)));
     const int H4 = (int) (a.H / 4);
-    const size_t total = (size_t) a.rows * H4;
+    const size_t total = (size_t) rows * H4;
     const AS1 int* sel = gp<const int>(a.sel);
     const AS1 float* wts = gp<const float>(a.wts);
     for (size_t i = (size_t) blockIdx.x * 256 + threadIdx.x; i < total; i += (size_t) gridDim.x * 256)
     {
-        const int r = (int) (i / H4), c = (int) (i % H4) * 4;
+        const int r = first + (int) (i / H4), c = (int) (i % H4) * 4;
         AS1 f32x4* yo = reinterpret_cast<AS1 f32x4*>(gp<float>(a.y) + (size_t) r * a.ldy + c);
         f32x4 s = a.accumulate ? *yo : (f32x4) {0, 0, 0, 0};
         for (int k = 0; k < (int) a.topk; ++k)
@@ -977,6 +977,8 @@ __device__ void combine_body(const MoeView& a)
     }
 }
 
+__device__ void combine_body(const MoeView& a) { combine_range_body(a, 0, (int) a.rows); }
+
 } // namespace pfmoe
 
 // ---- the kit's entries (abi.h tf_ds_exl3_pf_args; registry.json exl3.pf_experts.*: gu / down by {k2, cb, nm}) ----
@@ -984,6 +986,7 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_exl3_pf_experts_count(t
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_place(tf_ds_exl3_pf_args a) { pfmoe::place_body(view_of(a), (int) a.nmax); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_ds_exl3_pf_args a) { pfmoe::rot_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
+extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine_range(tf_ds_exl3_pf_args a, unsigned first, unsigned rows) { pfmoe::combine_range_body(view_of(a), (int) first, (int) rows); }
 #define PF_EXPERTS_ENTRY(KB, K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<KB, 64>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<KB, 64>(view_of(a)); } \

@@ -226,6 +226,10 @@ serve_env() {
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
+  if [ -n "${COLL_BULK:-}" ]; then
+    [ "$COLL_KIND" = rdma ] || die "COLL_BULK requires TRANSPORT=rdma"
+    SERVE_ENV+=(TF_COLL_BULK="$COLL_BULK" TF_COLL_BULK_CHUNK_MIB="${COLL_BULK_CHUNK_MIB:-4}" TF_COLL_BULK_WINDOW="${COLL_BULK_WINDOW:-4}")
+  fi
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")

@@ -34,6 +34,7 @@ const Fan = @import("fan.zig").Fan;
 const Link = @import("link.zig").Link;
 const wire = @import("tcp_wire.zig");
 
+const Trace = @import("prefill_trace.zig").Trace;
 const c = std.c;
 const hello_magic: u32 = 0x31484354; // "TCH1"
 
@@ -101,6 +102,10 @@ pub const TcpColl = struct {
     /// the gather begun by gatherBegin, which gatherEnd exchanges
     begun: ?Begun = null,
     /// the upload `uploaded` marks (its gather), for waitUploaded's log line
+    trace: ?*Trace = null,
+    trace_seq: u64 = 0,
+    trace_site: u32 = 0,
+    upload_trace_seq: u64 = 0,
     uploading: Wait = .{ .op = "upload", .site = .{ .phase = .test_only, .layer = 0 }, .bytes = 0 },
 
     const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .check = check, .counts = counts };
@@ -172,11 +177,16 @@ pub const TcpColl = struct {
     /// (abort, or the peer's failure seen earlier), or the GPU wait deadline passes. A wait that ends past the warn
     /// threshold, fails or passes the deadline logs one line as it ends.
     fn spinEvent(t: *TcpColl, ev: gpu.Event, what: Wait) coll.Error!void {
+        const trace_seq = if (std.mem.eql(u8, what.op, "upload")) t.upload_trace_seq else t.trace_seq;
+        const trace_part: u32 = (@as(u32, if (std.mem.eql(u8, what.op, "upload")) 1 else 0) << 24) | @as(u32, @intCast(what.chunk));
+        const trace_site = (@as(u32, @backingInt(what.site.phase)) << 16) | what.site.layer;
+        if (t.trace) |tr| tr.record(.gpu_wait_begin, trace_seq, trace_site, what.bytes, trace_part);
         const clock: WaitClock = .{ .t0 = wire.monotonicNs(), .limit_ns = t.gpu_wait_ns, .warn_ns = t.gpu_warn_ns };
         var spins: u32 = 0;
         while (true) {
             const ok = ev.done() catch return t.gpuFail();
             if (ok) {
+                if (t.trace) |tr| tr.record(.gpu_ready_seen, trace_seq, trace_site, what.bytes, trace_part);
                 if (spins >= 256) {
                     const now = wire.monotonicNs();
                     if (clock.slow(now)) t.logWait(what, clock.ms(now), "done");
@@ -209,13 +219,19 @@ pub const TcpColl = struct {
     /// One exchange on the wire; a failure logs one line (site, bytes, chunk, how long it ran, the wire's reason).
     fn exchange(t: *TcpColl, site: coll.Site, tx: []const u8, rx: []u8, chunk: usize, chunks: usize) coll.Error!void {
         const t0 = wire.monotonicNs();
-        const site_word = (@as(u32, @intFromEnum(site.phase)) << 16) | site.layer;
+        const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
+        if (t.trace) |tr| tr.record(.tcp_exchange_begin, t.trace_seq, site_word, tx.len, @intCast(chunk));
+        t.trace_site = site_word;
+        t.w.trace = t.trace;
+        t.w.trace_seq = t.trace_seq;
+        t.w.trace_part = @intCast(chunk);
         t.w.exchange(site_word, tx, rx) catch |e| {
             std.log.warn("collectives: rank {d} tcp_host exchange {d} failed after {d} ms ({s} layer {d}, {d} bytes, chunk {d} of {d}): {s} ({s})", .{
                 t.rank, t.w.seq, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks, @errorName(e), std.mem.sliceTo(&t.w.why, 0),
             });
             return t.mapWire(e);
         };
+        if (t.trace) |tr| tr.record(.tcp_exchange_done, t.trace_seq, site_word, tx.len, @intCast(chunk));
         if (t.gpu_warn_ns > 0 and t.w.peer_wait_ns > t.gpu_warn_ns) std.log.warn("collectives: rank {d} tcp_host exchange {d} waited {d} ms for the peer's arrival ({s} layer {d}, {d} bytes, chunk {d} of {d})", .{
             t.rank, t.w.seq, t.w.peer_wait_ns / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks,
         });
@@ -265,6 +281,7 @@ pub const TcpColl = struct {
         }
         t.uploaded.record(stream) catch return t.gpuFail();
         t.upload_pending = true;
+        t.upload_trace_seq = t.trace_seq;
         t.uploading = .{ .op = "upload", .site = site, .bytes = bytes };
         const own = recv + @as(u64, t.rank) * bytes;
         if (own != send) gpu.copyD2DAsync(t.d, stream.handle, own, send, bytes) catch return t.gpuFail();
@@ -318,17 +335,19 @@ pub const TcpColl = struct {
             const len = @min(b.chunk, b.bytes - off);
             try t.spinEvent(t.chunk_ready[k], .{ .op = "chunk", .site = b.site, .bytes = b.bytes, .chunk = k, .chunks = b.n });
             try t.exchange(b.site, tx[off..][0..len], rx[off..][0..len], k, b.n);
+            if (t.trace) |tr| tr.record(.upload_queued, t.trace_seq, t.trace_site, len, @intCast(k));
             gpu.uploadPinned(t.d, t.copy, b.recv + peer * b.bytes + off, rx[off..][0..len]) catch return t.gpuFail();
         }
         t.uploaded.record(t.copy) catch return t.gpuFail();
         t.upload_pending = true;
+        t.upload_trace_seq = t.trace_seq;
         t.uploading = .{ .op = "upload", .site = b.site, .bytes = b.bytes, .chunk = b.n - 1, .chunks = b.n };
         stream.wait(t.uploaded) catch return t.gpuFail();
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
         const t: *TcpColl = @ptrCast(@alignCast(ptr));
-        _ = t.reason.cmpxchgStrong(0, @as(u32, @intFromEnum(reason)) + 1, .acq_rel, .acquire);
+        _ = t.reason.cmpxchgStrong(0, @as(u32, @backingInt(reason)) + 1, .acq_rel, .acquire);
         t.w.abort();
     }
 
@@ -415,7 +434,7 @@ fn controlEnds(fd: c.fd_t, rank: u32) !struct { ip: [4]u8, port: u16 } {
 /// This rank's handshake text: the identity and the transport settings, as space-separated key=value pairs.
 fn identityText(buf: []u8, id: *const coll.Identity, s: Settings, data_links: usize) ![]u8 {
     return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
-        id.world, id.kit_abi, &id.kit_sha256, id.modalities, id.plan, wire.version, s.data_port, data_links,
+        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             wire.version,     s.data_port,   data_links,
         s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20,
     });
 }

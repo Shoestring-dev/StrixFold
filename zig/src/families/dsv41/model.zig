@@ -11,6 +11,7 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -493,6 +494,7 @@ pub const Model = struct {
         const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 3 * tbl };
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
+        m.arena.communication = &m.coll; // error-unwind also drains staged DMA before freeing its GPU source/destination
         errdefer m.arena.deinit();
         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
         // round over NCCL world 4)
@@ -603,6 +605,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
@@ -959,6 +962,7 @@ pub const Model = struct {
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        try m.coll.configureProducerPoll(n);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1166,7 +1170,15 @@ pub const Model = struct {
         var pend: ?coll.Coll.Pending = null;
         const Zip = struct {
             fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
-                if (p.*) |q| try en.comm.gatherEnd(q, en.s);
+                if (p.*) |q| {
+                    if (en.comm.canQueue(q, src, dst, count, dtype, en.s)) {
+                        const next_pending = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
+                        try en.comm.gatherEnd(q, en.s);
+                        p.* = next_pending;
+                        return;
+                    }
+                    try en.comm.gatherEnd(q, en.s);
+                }
                 p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
             }
         };
@@ -1230,8 +1242,10 @@ pub const Model = struct {
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j); // (after the mixes, U52)
-                try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
-                try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                if (!try prompt_tiles.attention(e, ch, &m.view, shh, li, m.ring_view[li], &pend)) {
+                    try prompt.attention(e, ch, &m.view, shh, li, m.ring_view[li], 0, false);
+                    try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                }
             }
             if (early) {
                 try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[0], li + 1, seq, &tq[0], &pend);
@@ -1239,8 +1253,10 @@ pub const Model = struct {
             }
             for (hs, 0..) |ch, hi| {
                 try prompt.ffnMixes(e, ch, li);
-                try prompt.moe(e, ch, li);
-                try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                if (!try prompt_tiles.moe(e, ch, li, &pend)) {
+                    try prompt.moe(e, ch, li);
+                    try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                }
                 prompt.endLayer(ch);
                 if (early and hi == 0) {
                     try EarlyEngram.rows(m, &m.eh.?, &ahead, hs[1], li + 1, seq, &tq[1], &pend);

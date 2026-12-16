@@ -17,8 +17,8 @@ const archs = [_][]const u8{"gfx1151"};
 
 /// Device-code flags (ADAPTER.md 9.1): a raw code-object ELF (no offload bundle), wave32, no contraction, no fast math.
 pub const hip_flags = [_][]const u8{
-    "--offload-device-only", "--no-gpu-bundle-output", "-O3",                    "-std=c++20",
-    "-fno-gpu-rdc",          "-mno-wavefrontsize64",   "-ffp-contract=off",      "-fno-fast-math",
+    "--offload-device-only",   "--no-gpu-bundle-output", "-O3",               "-std=c++20",
+    "-fno-gpu-rdc",            "-mno-wavefrontsize64",   "-ffp-contract=off", "-fno-fast-math",
     "-fdenormal-fp-math=ieee", "-D__HIP_PLATFORM_AMD__",
 };
 
@@ -445,7 +445,10 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .link_libc = true,
         .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family }, .{ .name = "smoke_kernels", .module = smoke_kernels } },
     }) });
-    gpu_test.dependOn(&b.addInstallArtifact(coll_check, .{ .dest_dir = .{ .override = install_test } }).step);
+    const install_coll = b.addInstallArtifact(coll_check, .{ .dest_dir = .{ .override = install_test } });
+    gpu_test.dependOn(&install_coll.step);
+    const coll_build = b.step("dsv41-hip-coll-build", "Build only the isolated HIP collective test program (does not run GPU work)");
+    coll_build.dependOn(&install_coll.step);
 }
 
 /// `dsv41_assets`: tools/dsv41-hip/assets' chat template (the file deploys pin) as `chat_template`, for server tests.
