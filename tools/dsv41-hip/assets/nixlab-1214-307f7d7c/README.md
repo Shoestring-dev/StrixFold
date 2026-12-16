@@ -1,4 +1,8 @@
-# Pinned file manifests for DeepSeek-V4.1-Flash-1214
+# Pinned file manifests for DeepSeek-V4.1-Flash-1214 (nixlab 2.9 bpw, withdrawn)
+
+This revision is no longer on the Hub (nixlab rewrote the repository's history on 2026-12-15 and republished the pack
+as 31507125, see `../nixlab-1214-31507125/`), so it cannot be downloaded any more. The lock and these manifests stay
+only to re-verify copies made before then; new setups use `locks/nixlab-1214-31507125.json`.
 
 - `checkpoint_files.json`: every file of nixlab/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw at 307f7d7c14d2973adad44f476dbf84d3acca9b91
   (2026-12-14; that commit changed only README.md and config.json against 3eb9aeb1, the weights are 3eb9aeb1's).

@@ -17,7 +17,7 @@
 #   TFP_BIN           tf-dsv41-rank-cache and tf-dsv41-check (default this checkout's zig-out/bin: `zig build install`
 #                     with no -Dnvcc builds them host-only)
 #   TFP_INPUT_LOCK    the checkpoint lock (default: TFP_INPUT_TOOLS/source_lock.json, the LibertAI 1017 pack); another
-#                     pack's lock must lie inside the input-tools directory (e.g. locks/nixlab-1214-307f7d7c.json), so the
+#                     pack's lock must lie inside the input-tools directory (e.g. locks/nixlab-1214-31507125.json), so the
 #                     tools' pinning covers it and its file manifests
 # It runs itself under a confinement (CPUQuota 800%, cores 8-15/24-31, MemoryHigh 4G / MemoryMax 8G,
 # nice 19, idle I/O) so its page cache cannot push other work out of RAM; as a capped streaming CPU job it does not take

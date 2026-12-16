@@ -51,7 +51,7 @@ class RopeReference(unittest.TestCase):
 
 
 class Lock(unittest.TestCase):
-    NIXLAB = HERE / "locks" / "nixlab-1214-307f7d7c.json"
+    NIXLAB = HERE / "locks" / "nixlab-1214-31507125.json"
 
     def run_verify(self, tmp, *extra):
         out = Path(tmp) / "report.json"
