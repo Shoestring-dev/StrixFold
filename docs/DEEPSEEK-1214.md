@@ -115,6 +115,36 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
 
 Going back to 1017 is the old values of those lines and a deploy with the old kit.
 
+## LibertAI's pack
+
+[LibertAI's EXL3 pack](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) at revision
+`1968c029` is the other 2.9 bpw pack of 1214. Its EXL3 tensors follow the same layout, and it differs from nixlab's in
+three places. The input tools read each one as the engine needs it, exactly or not at all:
+
+| Part | LibertAI's 1214 pack | What the input tools do |
+| --- | --- | --- |
+| Indexer `wk` (layers 2, 8, 14, 20) and Engram `wkv` (layers 1, 14) | dense F16 copies of DeepSeek's weights, not EXL3 | narrow them to BF16, refusing any value BF16 cannot hold (none in this pack); the engine runs them as dense BF16 projections |
+| Engram `q_weight` / `k_weight` | BF16 (nixlab and 1017: F32) | widen them to F32, exact |
+| DSpark Markov head | its training names, `markov_head.markov_w1` / `markov_w2` | read them as the released `markov_head.embed` / `head` |
+
+The F16 copies are DeepSeek's values except where those are too small for F16's normal range. Against DeepSeek's own
+weights, 0.06-0.17% of each indexer `wk` and 0.002-0.02% of each Engram `wkv` differ, every one of them smaller than
+8e-6 in magnitude; 3,702 tiny `wkv` values and one `wk` value became zero. Apart from those projections, the rank
+caches come out byte for byte the same as from this pack with DeepSeek's exact `wk`, `wkv` and Engram `q`/`k` put in
+(checked entry by entry).
+
+The setup is the steps above with this pack and its lock. The Engram shards are the same:
+
+```bash
+~/venvs/tfp-inputs/bin/hf download LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw \
+    --revision 1968c029b952217428c9639e68a91e0279e6f138 --local-dir ~/models/tf-port/libertai-1214-1968c029
+export TFP_INPUT_LOCK=$PWD/tools/dsv41-hip/locks/libertai-1214-1968c029.json
+```
+
+The dense projections cost prompt speed. On our pair, prompt reading at 23K-47K tokens ran at 1,285-1,291 tok/s,
+against 1,426-1,430 for LibertAI's 1017 pack, whose indexer `wk` and Engram `wkv` are EXL3. Decode was the same at
+short context and held up better past 65K (69 against 65 tok/s at 130K). Images were not tested with this pack.
+
 ## Results
 
 My pair: two Minisforum MS-S1 MAX, two USB4 cables, ROCm 10.0. The engine was main `89dd6b715` with my pull requests
@@ -180,6 +210,6 @@ of the new pack gave byte-identical text for every deterministic reply, and the 
 
 ## Credit
 
-[nixlab](https://huggingface.co/nixlab) made the EXL3 pack from
+[nixlab](https://huggingface.co/nixlab) and [LibertAI](https://huggingface.co/LibertAIDAI) made the EXL3 packs from
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). StrixFold
-redistributes neither: the lock holds their files' names, sizes and hashes only.
+redistributes none of them: the locks hold their files' names, sizes and hashes only.
