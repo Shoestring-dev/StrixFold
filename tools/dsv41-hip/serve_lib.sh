@@ -229,6 +229,25 @@ serve_env() {
   if [ -n "${COLL_BULK:-}" ]; then
     [ "$COLL_KIND" = rdma ] || die "COLL_BULK requires TRANSPORT=rdma"
     SERVE_ENV+=(TF_COLL_BULK="$COLL_BULK" TF_COLL_BULK_CHUNK_MIB="${COLL_BULK_CHUNK_MIB:-4}" TF_COLL_BULK_WINDOW="${COLL_BULK_WINDOW:-4}")
+    # The pipelined worker and its knobs (rdma_bulk_settings.zig's fromEnv/validate); an empty key leaves the
+    # engine's default (inline, inflight 1, round_robin, signal 1, tiles 1, fence event). Both ranks read the same
+    # serve.conf, and the handshake compares these, so they must match across ranks.
+    case "${COLL_BULK_PROGRESS:-}" in ""|inline|worker) ;; *) die "COLL_BULK_PROGRESS must be empty, inline or worker, not $COLL_BULK_PROGRESS";; esac
+    case "${COLL_BULK_SCHED:-}" in ""|round_robin|oldest_first) ;; *) die "COLL_BULK_SCHED must be empty, round_robin or oldest_first, not $COLL_BULK_SCHED";; esac
+    case "${COLL_BULK_PRODUCER_FENCE:-}" in ""|event|host_signal) ;; *) die "COLL_BULK_PRODUCER_FENCE must be empty, event or host_signal, not $COLL_BULK_PRODUCER_FENCE";; esac
+    case "${COLL_BULK_SIGNAL_EVERY:-}" in ""|1|4|8) ;; *) die "COLL_BULK_SIGNAL_EVERY must be empty, 1, 4 or 8, not $COLL_BULK_SIGNAL_EVERY";; esac
+    case "${COLL_BULK_PRODUCER_TILES:-}" in ""|1|2|4) ;; *) die "COLL_BULK_PRODUCER_TILES must be empty, 1, 2 or 4, not $COLL_BULK_PRODUCER_TILES";; esac
+    [ -z "${COLL_BULK_INFLIGHT:-}" ] || [[ $COLL_BULK_INFLIGHT =~ ^[0-9]+$ ]] || die "COLL_BULK_INFLIGHT must be empty or a whole number, not $COLL_BULK_INFLIGHT"
+    [ -z "${COLL_BULK_CPU:-}" ] || [[ $COLL_BULK_CPU =~ ^[0-9]+$ ]] || die "COLL_BULK_CPU must be empty or a whole number, not $COLL_BULK_CPU"
+    [ -z "${COLL_BULK_PRODUCER_POLL_US:-}" ] || [[ $COLL_BULK_PRODUCER_POLL_US =~ ^[0-9]+$ ]] || die "COLL_BULK_PRODUCER_POLL_US must be empty or a whole number (0 to 100), not $COLL_BULK_PRODUCER_POLL_US"
+    [ -n "${COLL_BULK_PROGRESS:-}" ] && SERVE_ENV+=(TF_COLL_BULK_PROGRESS="$COLL_BULK_PROGRESS")
+    [ -n "${COLL_BULK_INFLIGHT:-}" ] && SERVE_ENV+=(TF_COLL_BULK_INFLIGHT="$COLL_BULK_INFLIGHT")
+    [ -n "${COLL_BULK_SCHED:-}" ] && SERVE_ENV+=(TF_COLL_BULK_SCHED="$COLL_BULK_SCHED")
+    [ -n "${COLL_BULK_SIGNAL_EVERY:-}" ] && SERVE_ENV+=(TF_COLL_BULK_SIGNAL_EVERY="$COLL_BULK_SIGNAL_EVERY")
+    [ -n "${COLL_BULK_CPU:-}" ] && SERVE_ENV+=(TF_COLL_BULK_CPU="$COLL_BULK_CPU")
+    [ -n "${COLL_BULK_PRODUCER_TILES:-}" ] && SERVE_ENV+=(TF_COLL_BULK_PRODUCER_TILES="$COLL_BULK_PRODUCER_TILES")
+    [ -n "${COLL_BULK_PRODUCER_FENCE:-}" ] && SERVE_ENV+=(TF_COLL_BULK_PRODUCER_FENCE="$COLL_BULK_PRODUCER_FENCE")
+    [ -n "${COLL_BULK_PRODUCER_POLL_US:-}" ] && SERVE_ENV+=(TF_COLL_BULK_PRODUCER_POLL_US="$COLL_BULK_PRODUCER_POLL_US")
   fi
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
   if [ "$TRANSPORT" = rdma ]; then
