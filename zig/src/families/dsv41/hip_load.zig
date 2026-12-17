@@ -367,6 +367,10 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
         std.log.err("TF_DS_GEMM_BM must be auto, 128, or 256 (got '{s}')", .{s});
         return error.BadSetting;
     };
+    // TF_DS_PREFILL_GEMM_BATCH (opt-in, default off): exl3.gemm_batch for matmulBatch's 2..4 same-K2 layers in one
+    // launch. Off, matmulBatch runs each layer's exl3.gemm, the same bits: on a USB4 TCP pair (1017 pack) the batch read
+    // a 46,812-token prompt ~1.2% slower than per-layer launches.
+    const gemm_batch = if (std.c.getenv("TF_DS_PREFILL_GEMM_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
     for (kit.entries, 0..) |*e, i| {
         if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
             k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
@@ -376,6 +380,7 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
             if (bm != 128 and bm != 256) return error.KitManifest;
             k.gemm[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
         } else if (std.mem.eql(u8, e.k.id, "exl3.gemm_batch")) {
+            if (!gemm_batch) continue;
             if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
             const bm = try specValue(e, "bm", 256);
             if (bm != 128 and bm != 256) return error.KitManifest;

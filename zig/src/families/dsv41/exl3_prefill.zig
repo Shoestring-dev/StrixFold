@@ -62,7 +62,8 @@ pub const Kernels = struct {
     /// The AMD kit's exl3.gemm by {k2, bm 128 | 256} (hip_load.zig): the trellis decoded inside the GEMM, in place of
     /// unpack + the Triton _gemm; null in a CUDA build or a kit without it.
     gemm: [17][2]?gpu.Function = @splat(@splat(null)),
-    /// Optional batched prompt GEMM (up to 4 same-K2 layers in one launch, e.g. wo_a[0..3] or wq_a+wkv).
+    /// Optional batched prompt GEMM (up to 4 same-K2 layers in one launch, e.g. wo_a[0..3] or wq_a+wkv); bound only
+    /// with TF_DS_PREFILL_GEMM_BATCH=1 (hip_load.zig), else matmulBatch runs each layer's exl3.gemm.
     gemm_batch: [17][2]?gpu.Function = @splat(@splat(null)),
     /// Optional TF_DS_GEMM_BM override: 0 = force bm 128, 1 = force bm 256, null = gemmTile heuristic.
     bm_override: ?usize = null,
