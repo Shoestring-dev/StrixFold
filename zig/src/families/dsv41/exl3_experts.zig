@@ -283,7 +283,6 @@ pub fn promptAtomic(d_drv: *const gpu.Driver, k: *const Kernels, s: gpu.Stream, 
 pub fn promptPfPrefix(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
     const d: usize = plan.args.d;
-    const mj: usize = plan.args.maxjobs;
     for (plan.k2_gu[0..plan.n_gu]) |k2| _ = pf.gu[plan.nm][k2] orelse return error.MissingKernel;
     for (plan.k2_d[0..plan.n_d]) |k2| _ = pf.down[plan.nm][k2] orelse return error.MissingKernel;
     try pfLaunch(pf.count, s, plan.grids[0], 1024, plan.args);
