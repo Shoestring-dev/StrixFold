@@ -191,9 +191,6 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .gather = try bind(kit, "glue.gather_rows", p.GatherRows),
         .copy16 = try bind(kit, "glue.copy_rows16", p.CopyRows16),
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
-        .argmax_half = try bind(kit, "glue.argmax_half", p.ArgmaxHalf),
-        .head_merge = try bind(kit, "glue.head_merge", p.HeadMerge),
-        .head_topk = try optional(kit, "aux.head_topk", p.HeadTopk),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -590,9 +587,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .gather = fake(&n),
         .copy16 = fake(&n),
         .argmax_rows = fake(&n),
-        .argmax_half = fake(&n),
-        .head_merge = fake(&n),
-        .head_topk = fake(&n),
         .gpu_clock = fake(&n),
         .clock_ns_q32 = 1,
     };
@@ -622,9 +616,6 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.copyRows(s, 16, 1024, 32, 2048, 1024, 4), .{.{ o.copy16, p.CopyRows16 }});
     try expectPacked(o.copyRows(s, 16, 1000, 32, 2000, 1000, 4), .{.{ o.strided, p.StridedCopy }});
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
-    try expectPacked(o.argmaxHalf(s, 16, 64640, 64640, 2, 32, true), .{.{ o.argmax_half.?, p.ArgmaxHalf }});
-    try expectPacked(o.headMerge(s, 16, 64640, 2, 2, 64640), .{.{ o.head_merge.?, p.HeadMerge }});
-    try expectPacked(o.headTopk(s, 16, 64640, 64640, 2, true, 40, 32, 528), .{.{ o.head_topk.?, p.HeadTopk }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});
