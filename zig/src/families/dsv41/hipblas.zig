@@ -5,6 +5,7 @@
 //! The vision MLP's bf16 linear (cublas.zig linearBf16) has no counterpart: the HIP build serves text only.
 const std = @import("std");
 const gpu = @import("gpu");
+const lt_mod = @import("hipblaslt.zig");
 
 pub const Status = c_int;
 pub const Handle = ?*opaque {};
@@ -40,11 +41,13 @@ pub const Blas = struct {
     lib: std.DynLib,
     api: Api,
     handle: Handle = null,
+    /// TF_DS_HIPBLASLT's hipBLASLt for gemmBf16 (a dense projection's prompt GEMM); null: hipBLAS as before
+    lt: ?lt_mod.Lt = null,
 
     /// The workspace prompt.Chunk carves for it (cublas.zig's size: torch's default on the served GPU).
     pub const workspace_bytes: usize = 32 << 20;
 
-    pub fn open(stream: gpu.Stream, workspace: u64) Error!Blas {
+    pub fn open(stream: gpu.Stream, workspace: u64) (Error || lt_mod.Error || error{BadSetting})!Blas {
         var lib = std.DynLib.open("libhipblas.so.3") catch std.DynLib.open("libhipblas.so") catch return error.LibraryUnavailable;
         errdefer lib.close();
         var api: Api = undefined;
@@ -59,10 +62,12 @@ pub const Blas = struct {
         try check(api.hipblasSetWorkspace(b.handle, @ptrFromInt(workspace), workspace_bytes), "hipblasSetWorkspace");
         try check(api.hipblasSetPointerMode(b.handle, pointer_mode_host), "hipblasSetPointerMode");
         try check(api.hipblasSetAtomicsMode(b.handle, atomics_not_allowed), "hipblasSetAtomicsMode");
+        if (try lt_mod.solutionFromEnv()) |solution| b.lt = try lt_mod.Lt.open(stream, solution);
         return b;
     }
 
     pub fn close(b: *Blas) void {
+        if (b.lt) |*l| l.close();
         _ = b.api.hipblasDestroy(b.handle);
         b.lib.close();
         b.* = undefined;
@@ -87,6 +92,7 @@ pub const Blas = struct {
     /// (beta 1), w bf16 [n, k] (dense.zig's prompt chunks: a dense projection's rank slice): xwT's column-major call
     /// through GemmEx, bf16 inputs, fp32 output and compute.
     pub fn gemmBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
+        if (b.lt) |*l| return l.gemmBf16(w, x, ldx, out, ldo, rows, k, n, accumulate) catch error.BlasFailed;
         const one: f32 = 1;
         const beta: f32 = if (accumulate) 1 else 0;
         try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
@@ -105,4 +111,8 @@ extern fn tf_hipblas_abi_checked() c_int;
 
 test "hipBLAS prototypes and values agree with the installed headers" {
     try std.testing.expectEqual(@as(c_int, 8), tf_hipblas_abi_checked());
+}
+
+test {
+    _ = lt_mod;
 }

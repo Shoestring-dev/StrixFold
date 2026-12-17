@@ -259,6 +259,10 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     }
 
     const host_test = b.step("test-dsv41-hip-host", "dsv41 HIP backend, gpu facades, kit and ABI tooling: host tests incl. a metadata cross-check against llvm-readelf (no GPU work)");
+    // hipblaslt.zig's values, prototypes and layouts against the installed hipBLASLt headers (C++ only: hipcc, syntax only)
+    const lt_abi = b.addSystemCommand(&.{ o.hipcc, "-fsyntax-only", "-std=c++17", "-D__HIP_PLATFORM_AMD__", "-Wall", "-Werror", "-Wno-unused-command-line-argument", "-I", o.include });
+    lt_abi.addFileArg(b.path("zig/src/families/dsv41/hipblaslt_abi_check.cpp"));
+    host_test.dependOn(&lt_abi.step);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gpuModule(b, host, .Debug, o) })).step);
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cudaGpuModule(b, host, .Debug) })).step);
     const version = hipccVersion(b, o);

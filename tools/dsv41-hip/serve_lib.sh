@@ -278,9 +278,9 @@ serve_env() {
   if [ "${ENGRAM_ROW_CACHE_MIB:-0}" -gt 0 ]; then SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB"); fi
   # each rank log line starts with its UTC time, both ranks alike; nothing at all when off
   if [ "$LOG_TIME" = 1 ]; then SERVE_ENV+=(TF_LOG_TIME=1); fi
-  # rocBLAS hands its GEMMs to hipBLASLt, both ranks alike: gfx1151 has tuned hipBLASLt kernels for the dense
-  # projections' bf16-in / fp32-out GEMM, where rocBLAS has only its fallback (a 1214 pack's Engram wkv, ~3% prompt speed)
-  if [ "$HIPBLASLT" = 1 ]; then SERVE_ENV+=(ROCBLAS_USE_HIPBLASLT=1); fi
+  # a dense projection's prompt GEMM through hipBLASLt's solution 1251, both ranks alike (hipblaslt.zig): gfx1151's
+  # rocBLAS has only its fallback for bf16 in / fp32 out, 6x slower on a 1214 pack's Engram wkv
+  if [ "$HIPBLASLT" = 1 ]; then SERVE_ENV+=(TF_DS_HIPBLASLT=1251); fi
   # sf-disk, both ranks alike (the handshake compares " disk=1"); nothing at all when off
   if serve_disk_on; then
     mkdir -p "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" && chmod 700 "${PROMPT_DISK_DIR:-$HOME/strixfold-cache/prefix}" ||
