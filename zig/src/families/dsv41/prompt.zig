@@ -422,7 +422,9 @@ pub const Chunk = struct {
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
         ch.pm = try a.take(cap * d * 4);
-        ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null) ch.ga else try a.takeComm(e.world * cap * d * 4);
+        // the MoE gather shares the attention gather's registered buffer only on the bulk transport (a bulk ticket);
+        // elsewhere its own buffer, so the two gathers can overlap as before
+        ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null and e.comm.directBuffers()) ch.ga else try a.takeComm(e.world * cap * d * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
         for (e.w.layers) |lay| {
