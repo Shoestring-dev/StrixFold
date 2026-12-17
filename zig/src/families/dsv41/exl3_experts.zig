@@ -202,6 +202,14 @@ pub const PfPlan = struct {
     grids: [4]usize, // count, place, rot, combine (gu and down: gu_jobs[k] * (i / 128), d_jobs[k] * (d / 256))
 };
 
+/// Upper bound on the number of nm-row jobs for `ne` experts across `r` rows (total picks `p`), given that each row
+/// picks every expert at most once (so those `ne` experts receive at most min(p, ne * r) picks in total).
+fn pfK2JobsBound(maxjobs: usize, p: usize, r: usize, nm: usize, ne: usize) usize {
+    if (ne == 0) return maxjobs;
+    const bound = (@min(p, ne * r) + ne * (nm - 1)) / nm;
+    return @max(@as(usize, 1), @min(maxjobs, bound));
+}
+
 /// The prompt experts on the AMD kit: null when ex's bits are not the kernels' (gate and up of an expert differing:
 /// weights.Experts.k2_masks) or the shapes are not (a 2D node's halves stay on exl3_experts2d).
 pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ?PfPlan {
@@ -230,13 +238,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
         if (masks[0] >> @intCast(k2) & 1 != 0) {
             if (plan.n_gu == plan.k2_gu.len) return null;
             plan.k2_gu[plan.n_gu] = @intCast(k2);
-            plan.gu_jobs[plan.n_gu] = maxjobs;
+            plan.gu_jobs[plan.n_gu] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs;
             plan.n_gu += 1;
         }
         if (masks[1] >> @intCast(k2) & 1 != 0) {
             if (plan.n_d == plan.k2_d.len) return null;
             plan.k2_d[plan.n_d] = @intCast(k2);
-            plan.d_jobs[plan.n_d] = maxjobs;
+            plan.d_jobs[plan.n_d] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs;
             plan.n_d += 1;
         }
     }
