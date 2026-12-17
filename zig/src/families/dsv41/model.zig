@@ -211,7 +211,7 @@ pub const Model = struct {
     index_min_keys: usize = index_rows.default_min_keys,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 or 4096 (HIP default)
-    moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (default on for TP2 HIP): fused fp32 atomicAdd in down_atomic
+    moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
     window_dir: ?[]const u8 = null,
@@ -362,7 +362,7 @@ pub const Model = struct {
         m.index_rows = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_PREFILL_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.index_rows != .off and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.index_min_keys = try index_rows.parseMinKeys(if (std.c.getenv("TF_DS_PREFILL_INDEX_MIN_KEYS")) |v| std.mem.span(v) else null);
-        m.moe_atomic = if (std.c.getenv("TF_DS_PREFILL_MOE_ATOMIC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip and o.world == 2);
+        m.moe_atomic = if (std.c.getenv("TF_DS_PREFILL_MOE_ATOMIC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (m.moe_atomic and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_PREFILL_MOE_ATOMIC=1 is supported on TP2 HIP builds only", .{});
             return error.BadSetting;
@@ -788,7 +788,7 @@ pub const Model = struct {
         index_rows: index_rows.Mode = .off,
         index_min_keys: usize = index_rows.default_min_keys,
         engram_pipe: bool = false,
-        moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (default on for TP2 HIP)
+        moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
     };
 
     /// The handshake's plan text (identity), in `buf`.
