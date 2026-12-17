@@ -28,7 +28,6 @@ const ops = @import("ops.zig");
 const blas = @import("blas.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
-const router_split = @import("prefill_router_split.zig");
 const engram_prefetch = @import("engram_prefetch.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
@@ -158,7 +157,6 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
-    router_split: router_split.Mode = .off,
     moe_atomic: bool = false, // default on for TP2 HIP (TF_DS_PREFILL_MOE_ATOMIC=0 to disable): fused fp32 atomicAdd in down_atomic (skips combine)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
@@ -290,9 +288,6 @@ pub const Chunk = struct {
     logits: u64, // fp32 [cap, experts]
     pick: u64, // int32 [cap, slots]
     wts: u64, // fp32 [cap, slots]
-    router_pack: u64 = 0, // [2, wire_rows, slots * 8] packed (pick, wts) exchange for TF_DS_PREFILL_ROUTER_SPLIT
-    router_ref_pick: u64 = 0, // check mode reference pick [cap, slots]
-    router_ref_wts: u64 = 0, // check mode reference wts [cap, slots]
     // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
     // weights (int32 / fp32 [cap, slots - 1]), its gate and up (fp32 [cap, I]) and their activation (bf16 [cap, I])
     pick_r: u64 = 0,
@@ -459,9 +454,6 @@ pub const Chunk = struct {
         };
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
-        ch.router_pack = if (e.router_split != .off) try a.take(2 * (cap / 2 + 1) * sl * 8) else 0;
-        ch.router_ref_pick = if (e.router_split == .check) try a.take(cap * sl * 4) else 0;
-        ch.router_ref_wts = if (e.router_split == .check) try a.take(cap * sl * 4) else 0;
         ch.pm = try a.take(cap * d * 4);
         ch.gm = if (gpu.backend == .hip and e.world == 2 and two2d(e) == null) ch.ga else try a.takeComm(e.world * cap * d * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
@@ -1433,38 +1425,6 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     swapStreams(ch, src);
 }
 
-pub fn routerSplitPlan(e: *const Engine, ch: *const Chunk) !?router_split.Plan {
-    if (e.router_split == .off or gpu.backend != .hip or e.world != 2 or two2d(e) != null or ch.spans.len != 0) return null;
-    if (ch.n < router_split.min_rows or ch.router_pack == 0) return null;
-    const aux = e.t.aux orelse return null;
-    if (aux.gate == null or aux.route_parts == null) return null;
-    if (e.c.hidden != tri_aux.gate_d or e.c.experts % tri_aux.gate_bn != 0) return null;
-    return try router_split.Plan.init(ch.n, e.comm.rank);
-}
-
-fn checkRouterSplit(e: *const Engine, ch: *const Chunk, li: usize, count: usize, sl: usize) !void {
-    const a = std.heap.page_allocator;
-    const exp_p = try a.alloc(i32, count);
-    defer a.free(exp_p);
-    const got_p = try a.alloc(i32, count);
-    defer a.free(got_p);
-    const exp_w = try a.alloc(u32, count);
-    defer a.free(exp_w);
-    const got_w = try a.alloc(u32, count);
-    defer a.free(got_w);
-    try e.s.synchronize();
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(exp_p), ch.router_ref_pick);
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got_p), ch.pick);
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(exp_w), ch.router_ref_wts);
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got_w), ch.wts);
-    for (exp_p, got_p, exp_w, got_w, 0..) |wp, gp, ww, gw, i| if (wp != gp or ww != gw) {
-        std.log.err("prefill router split mismatch: layer={d} row={d} slot={d} pick={d}/{d} wts=0x{x}/0x{x}", .{ li, i / sl, i % sl, wp, gp, ww, gw });
-        e.comm.abort(.device_fault);
-        return error.RouterSplitMismatch;
-    };
-    std.log.info("prefill_router_split verified: rank={d} layer={d} start={d} rows={d} slots={d}", .{ e.comm.rank, li, ch.start, ch.n, sl });
-}
-
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
@@ -1476,35 +1436,6 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     const sl = e.slots();
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
     const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
-    if (try routerSplitPlan(e, ch)) |plan| {
-        if (e.router_split == .check) {
-            if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) return error.MissingKernel;
-            try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.router_ref_pick, ch.router_ref_wts, n, c.experts, sl);
-        }
-        const m = plan.end - plan.first;
-        const x_off = ch.x + plan.first * d * 2;
-        const lg_off = ch.logits + plan.first * c.experts * 4;
-        const pk_off = ch.pick + plan.first * sl * 4;
-        const wt_off = ch.wts + plan.first * sl * 4;
-        if (!try tri_norm.gateLogits(e.t, x_off, lay.gate_w, lg_off, m, d, c.experts)) return error.MissingKernel;
-        try tri_norm.route(e.t, lg_off, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, pk_off, wt_off, m, c.experts, sl);
-        const wire_half = plan.wire_rows * sl * 4;
-        const wire_bytes = plan.wireBytes(sl);
-        const own_bytes = m * sl * 4;
-        const send_base = ch.router_pack + @as(u64, e.comm.rank) * wire_bytes;
-        try gpu.copyD2DAsync(e.d, e.s.handle, send_base, pk_off, own_bytes);
-        try gpu.copyD2DAsync(e.d, e.s.handle, send_base + wire_half, wt_off, own_bytes);
-        try e.comm.allGather(.at(.prompt_router, li), send_base, ch.router_pack, wire_bytes, .u8, e.s);
-        const peer: u64 = 1 - e.comm.rank;
-        const peer_base = ch.router_pack + peer * wire_bytes;
-        const peer_bytes = plan.peer_rows * sl * 4;
-        try gpu.copyD2DAsync(e.d, e.s.handle, ch.pick + plan.peer_first * sl * 4, peer_base, peer_bytes);
-        try gpu.copyD2DAsync(e.d, e.s.handle, ch.wts + plan.peer_first * sl * 4, peer_base + wire_half, peer_bytes);
-        if (e.router_split == .check) try checkRouterSplit(e, ch, li, n * sl, sl);
-        ch.route_in = ch.logits;
-        ch.route_kc = 0;
-        return;
-    }
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing

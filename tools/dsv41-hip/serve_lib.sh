@@ -98,8 +98,6 @@ serve_load() {
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
-  PREFILL_ROUTER_SPLIT=${PREFILL_ROUTER_SPLIT:-}
-  case "$PREFILL_ROUTER_SPLIT" in ""|0|1|check) ;; *) die "PREFILL_ROUTER_SPLIT must be empty, 0, 1, or check";; esac
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
@@ -258,7 +256,6 @@ serve_env() {
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
   [ -n "${PREFILL_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_INDEX_ROWS="$PREFILL_INDEX_ROWS")
-  [ -n "${PREFILL_ROUTER_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_ROUTER_SPLIT="$PREFILL_ROUTER_SPLIT")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off

@@ -30,7 +30,6 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
-const router_split = @import("prefill_router_split.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
@@ -209,7 +208,6 @@ pub const Model = struct {
     engram_prefetch: bool = false, // TF_DS_ENGRAM_PREFETCH (WS4): continuous 3-slot background Engram prefetch ring
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
-    router_split: router_split.Mode = .off,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 or 4096 (HIP default)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (default on for TP2 HIP): fused fp32 atomicAdd in down_atomic
@@ -358,8 +356,6 @@ pub const Model = struct {
         m.index_rows = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_PREFILL_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.index_rows != .off and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.index_min_keys = try index_rows.parseMinKeys(if (std.c.getenv("TF_DS_PREFILL_INDEX_MIN_KEYS")) |v| std.mem.span(v) else null);
-        m.router_split = try router_split.Mode.parse(if (std.c.getenv("TF_DS_PREFILL_ROUTER_SPLIT")) |v| std.mem.span(v) else null);
-        if (m.router_split != .off and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.moe_atomic = if (std.c.getenv("TF_DS_PREFILL_MOE_ATOMIC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip and o.world == 2);
         if (m.moe_atomic and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_PREFILL_MOE_ATOMIC=1 is supported on TP2 HIP builds only", .{});
@@ -555,7 +551,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .router_split = m.router_split };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -743,7 +739,6 @@ pub const Model = struct {
             .moe_atomic = m.moe_atomic,
             .index_rows = m.index_rows,
             .index_min_keys = m.index_min_keys,
-            .router_split = m.router_split,
             .engram_pipe = m.engram_pipe,
         });
         return id;
@@ -777,7 +772,6 @@ pub const Model = struct {
         image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
         index_rows: index_rows.Mode = .off,
         index_min_keys: usize = index_rows.default_min_keys,
-        router_split: router_split.Mode = .off,
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (default on for TP2 HIP)
     };
@@ -793,13 +787,13 @@ pub const Model = struct {
             try std.fmt.bufPrint(&mk_buf, " prefill_index_min_keys={d}", .{p.index_min_keys})
         else
             "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
-            p.index_rows.suffix(), mk_tok, p.router_split.suffix(), if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
+            p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
         });
     }
 
@@ -1512,11 +1506,6 @@ pub const Model = struct {
                     if (hi == 1) pipe_phase1_done = li + 1;
                 }
                 try prompt.ffnMixes(e, ch, li);
-                // router_split exchanges packed picks on the proxy QP (t.nic), which cannot overlap a non-bulk begun gather.
-                if (e.router_split != .off and ch.n >= router_split.min_rows) {
-                    if (pend) |p| if (p.ticket == null) try Zip.flush(e, &pend, &pend_unpack);
-                    for (0..2) |si| if (pend_e[si]) |pe| if (pe.ticket == null) try Zip.flushHalfSide(e, &pend_e, si);
-                }
                 if (try prompt_tiles.moe(e, ch, li, &pend, &pend_unpack)) {
                     // tiled moe queued gm and drained prior pend while keeping side Engram alive
                 } else {
@@ -1909,10 +1898,6 @@ test "split index rows leave the original plan intact when off and isolate both 
     try std.testing.expect(std.mem.startsWith(u8, check, off));
     try std.testing.expect(std.mem.endsWith(u8, check, " prefill_index_rows=check"));
     p.index_rows = .off;
-    p.router_split = .split;
-    const rsplit = try Model.planText(&b, p);
-    try std.testing.expect(std.mem.endsWith(u8, rsplit, " prefill_router_split=1"));
-    p.router_split = .off;
     p.engram_pipe = true;
     const epipe = try Model.planText(&b, p);
     try std.testing.expect(std.mem.endsWith(u8, epipe, " engram_pipe=1"));
@@ -1920,6 +1905,5 @@ test "split index rows leave the original plan intact when off and isolate both 
     p.moe_atomic = true;
     const matom = try Model.planText(&b, p);
     try std.testing.expect(std.mem.endsWith(u8, matom, " prefill_moe_atomic=1"));
-    _ = router_split;
     _ = engram_prefetch;
 }
