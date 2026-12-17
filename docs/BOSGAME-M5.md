@@ -342,14 +342,15 @@ a few percent of each token's time. Don't chase link speed; do keep both cables 
 
 | | Two cables | One cable |
 |---|---:|---:|
-| Code, median of 5 | 82.1 tok/s | 76.4 tok/s |
+| Code (the prompt set's `coding` category, median of 5) | 82.1 tok/s | 76.4 tok/s |
 | Prose | 41.2 tok/s | 39.3 tok/s |
 | Prompt reading, 1,818 tokens | 1,298 tok/s | 1,085 tok/s |
 | Prompt reading, 11,594 and 23,406 tokens | about 1,440 tok/s | about 1,245 tok/s |
 
 That isn't the cable's bandwidth: one cable still carries about 30 Gb/s. Each cable gets its own proxy thread on the CPU,
 and one thread moves about 1.6 GB/s; with two cables the 16 KiB stripe also splits the drafting's gathers between them. (These two
-columns are a later build than the tables above, which is why the decode numbers are higher.)
+columns are a later build than the tables above, and their code row is `benchmark.py --categories coding --reps 5`, a
+longer code prompt that drafts better than the bench's code case; that case gave 70.5-74.6 tok/s on the same run.)
 
 ### Keep the USB4 controllers awake
 
