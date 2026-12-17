@@ -24,6 +24,9 @@ HERE = Path(__file__).resolve().parent
 DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
                "F8_E8M0": 1, "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
                "I32": 4, "U32": 4, "F32": 4, "I64": 8, "U64": 8, "F64": 8}
+# checkpoint.zig's aliases: the DSpark Markov head's released names, and the training names some packs keep
+ALIASES = ((".markov_head.embed.weight", ".markov_head.markov_w1.weight"),
+           (".markov_head.head.weight", ".markov_head.markov_w2.weight"))
 RANK_DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32",
                "I16": "int16", "I32": "int32", "I64": "int64", "U8": "uint8"}
 VALID_K2 = frozenset((2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16))
@@ -178,12 +181,15 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
     def plain(name, dtype=None):
         nonlocal offset
         t = tensors.get(name)
+        for released, kept in ALIASES:  # checkpoint.zig aliases: the Markov head under its training names
+            if t is None and name.endswith(released):
+                t = tensors.get(name[: -len(released)] + kept)
         if t is None:
             raise InputError(f"rank {rank} needs missing tensor {name}")
         out_dtype = dtype or t["dtype"]
         if out_dtype not in RANK_DTYPES:
             raise InputError(f"unsupported rank dtype {out_dtype}: {name}")
-        if out_dtype != t["dtype"] and (t["dtype"], out_dtype) != ("F16", "F32"):
+        if out_dtype != t["dtype"] and (t["dtype"], out_dtype) not in (("F16", "F32"), ("BF16", "F32")):
             raise InputError(f"pinned loader does not support {t['dtype']} -> {out_dtype}: {name}")
         key = name + "|" + ("torch." + RANK_DTYPES[dtype] if dtype else "None")
         size = math.prod(t["shape"]) * DTYPE_BYTES[out_dtype]
@@ -222,8 +228,8 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
         """plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns and input rows."""
         nonlocal offset
         t = tensors.get(prefix + ".weight")
-        if t is None or t["dtype"] != "BF16" or len(t["shape"]) != 2:
-            raise InputError(f"rank {rank} needs a dense BF16 {prefix}.weight")
+        if t is None or t["dtype"] not in ("BF16", "F16") or len(t["shape"]) != 2:
+            raise InputError(f"rank {rank} needs a dense BF16 or F16 {prefix}.weight")
         full_n, full_k = t["shape"]
         if (n is not None and n != full_n) or (k is not None and k != full_k):
             raise InputError(f"dense projection dimensions disagree with config: {prefix}")

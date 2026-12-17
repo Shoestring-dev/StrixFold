@@ -140,12 +140,24 @@ fn dtypeOf(d: st.DType) !DType {
 
 const Source = struct { t: st.Tensor, name: []const u8 };
 
+/// The DSpark Markov head's names in packs that kept the training names (LibertAI's 1214 pack: markov_w1 / markov_w2)
+/// for the released ones the plan reads (embed / head); the bytes are the same tensor.
+const aliases = [_][2][]const u8{
+    .{ ".markov_head.embed.weight", ".markov_head.markov_w1.weight" },
+    .{ ".markov_head.head.weight", ".markov_head.markov_w2.weight" },
+};
+
 fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
     const name = if (!k.exl3) k.name else blk: {
         const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "dense")) "weight" else return error.BadKey;
         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
     };
-    return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
+    if (sh.get(name)) |t| return .{ .t = t, .name = name };
+    for (aliases) |a| if (std.mem.endsWith(u8, name, a[0])) {
+        const other = try std.fmt.bufPrint(buf[buf.len / 2 ..], "{s}{s}", .{ name[0 .. name.len - a[0].len], a[1] });
+        if (sh.get(other)) |t| return .{ .t = t, .name = other };
+    };
+    return error.MissingTensor;
 }
 
 /// The layout `key` reads into.
@@ -157,8 +169,11 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
     if (k.dtype) |d| out.dtype = d;
     if (k.exl3) {
         if (std.mem.eql(u8, k.part, "dense")) {
-            // [N, K]: output columns are the weight's rows, input rows its columns
+            // [N, K]: output columns are the weight's rows, input rows its columns; bf16 whatever the shard holds (an
+            // f16 weight is narrowed exactly, readFrom)
             if (s.t.rank != 2) return error.UnexpectedTensor;
+            if (out.dtype != .bf16 and out.dtype != .f16) return error.UnexpectedTensor;
+            out.dtype = .bf16;
             if (k.cols) |c| out.shape[0] = c[1] - c[0];
             if (k.rows) |r| out.shape[1] = r[1] - r[0];
         } else if (std.mem.eql(u8, k.part, "tr")) {
@@ -207,6 +222,7 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
+        if (from == .bf16 and k.dtype.? == .f32) return widenBf16(t.bytes, out);
         return error.UnsupportedConversion;
     }
     const es = (try dtypeOf(t.dtype)).size();
@@ -218,6 +234,7 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
         const w = want.shape[1] * es;
         if (n0 + want.shape[0] > t.dim(0) or k0 * es + w > kk * es) return error.BadSlice;
         for (0..want.shape[0]) |i| @memcpy(out[i * w ..][0..w], t.bytes[((n0 + i) * kk + k0) * es ..][0..w]);
+        if (try dtypeOf(t.dtype) == .f16) try narrowHalf(out);
         return;
     }
     if (std.mem.eql(u8, k.part, "tr")) {
@@ -245,6 +262,24 @@ fn widenHalf(src: []const u8, out: []u8) void {
     for (0..n) |i| {
         const h: f16 = @bitCast(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
         std.mem.writeInt(u32, out[4 * i ..][0..4], @bitCast(@as(f32, h)), .little);
+    }
+}
+
+/// bf16 -> f32, exact (bf16 is f32's upper half): a pack that ships an f32 tensor as bf16 (LibertAI's 1214 Engram q/k).
+fn widenBf16(src: []const u8, out: []u8) void {
+    const n = src.len / 2;
+    for (0..n) |i| std.mem.writeInt(u32, out[4 * i ..][0..4], @as(u32, std.mem.readInt(u16, src[2 * i ..][0..2], .little)) << 16, .little);
+}
+
+/// f16 -> bf16 in place, refused unless every value is exact in bf16: a dense projection a pack keeps as an f16 copy of
+/// bf16 weights (LibertAI's 1214 indexer wk and Engram wkv) gives back those bf16 values, and nothing is ever rounded.
+fn narrowHalf(buf: []u8) !void {
+    const n = buf.len / 2;
+    for (0..n) |i| {
+        const h: f16 = @bitCast(std.mem.readInt(u16, buf[2 * i ..][0..2], .little));
+        const x: u32 = @bitCast(@as(f32, h));
+        if (x & 0xffff != 0) return error.InexactConversion;
+        std.mem.writeInt(u16, buf[2 * i ..][0..2], @intCast(x >> 16), .little);
     }
 }
 
@@ -388,4 +423,57 @@ test "denseOf: the blocks whose indexer wk and Engram wkv are `.weight` tensors,
     try std.testing.expectEqual(@as(u64, 1 << 2), dn.idx_wk);
     try std.testing.expectEqual(@as(u64, 1 << 14), dn.engram_wkv);
     try std.testing.expectEqual(@as(u64, 0), dn.wo_b | dn.shared_w2);
+}
+
+test "a pack's f16 dense weight, bf16 f32 tensor and Markov head training names read as the plan's bf16, f32, names" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // w.weight f16 [2, 2] of bf16-exact values; q bf16 [2]; the head's markov_w1 [2] bf16; bad.weight f16 [1, 2] with
+    // 1 + 2^-10 (not a bf16 value)
+    const wv = [_]f16{ 1.5, -0.375, 0.000030517578125, 64000.0 }; // 2^-15 is an f16 subnormal
+    var body: [8 + 4 + 4 + 4]u8 = undefined;
+    for (wv, 0..) |v, i| std.mem.writeInt(u16, body[2 * i ..][0..2], @bitCast(v), .little);
+    std.mem.writeInt(u16, body[8..10], 0x3fc0, .little); // bf16 1.5
+    std.mem.writeInt(u16, body[10..12], 0xc040, .little); // bf16 -3.0
+    std.mem.writeInt(u16, body[12..14], 0x4000, .little);
+    std.mem.writeInt(u16, body[14..16], 0x4040, .little);
+    std.mem.writeInt(u16, body[16..18], @bitCast(@as(f16, 1.0 + 1.0 / 1024.0)), .little);
+    std.mem.writeInt(u16, body[18..20], @bitCast(@as(f16, 2.0)), .little);
+    const json = "{\"w.weight\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]}," ++
+        "\"q\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[8,12]}," ++
+        "\"mtp.2.markov_head.markov_w1.weight\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[12,16]}," ++
+        "\"bad.weight\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[16,20]}}";
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(a);
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, json.len, .little);
+    try file.appendSlice(a, &len);
+    try file.appendSlice(a, json);
+    try file.appendSlice(a, &body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    var sh = try Shards.open(a, io, dir);
+    defer sh.close(io);
+    // the dense weight: bf16 out, each value the f16's exactly
+    try std.testing.expectEqual(DType.bf16, (try describe(&sh, "w|None|None|dense")).dtype);
+    var w: [8]u8 = undefined;
+    try read(&sh, "w|None|None|dense", &w);
+    for (wv, 0..) |v, i| try std.testing.expectEqual(@as(f32, v), @as(f32, @bitCast(@as(u32, std.mem.readInt(u16, w[2 * i ..][0..2], .little)) << 16)));
+    // a value bf16 cannot hold is refused, not rounded
+    var b: [4]u8 = undefined;
+    try std.testing.expectError(error.InexactConversion, read(&sh, "bad|None|None|dense", &b));
+    // bf16 -> f32 for an f32 key
+    try std.testing.expectEqual(DType.f32, (try describe(&sh, "q|torch.float32")).dtype);
+    var q: [8]u8 = undefined;
+    try read(&sh, "q|torch.float32", &q);
+    try std.testing.expectEqual(@as(f32, 1.5), @as(f32, @bitCast(std.mem.readInt(u32, q[0..4], .little))));
+    try std.testing.expectEqual(@as(f32, -3.0), @as(f32, @bitCast(std.mem.readInt(u32, q[4..8], .little))));
+    // the released name finds the training name's tensor, bytes as they are
+    var e: [4]u8 = undefined;
+    try read(&sh, "mtp.2.markov_head.embed.weight|None", &e);
+    try std.testing.expectEqualSlices(u8, body[12..16], &e);
+    try std.testing.expectError(error.MissingTensor, describe(&sh, "mtp.2.markov_head.head.weight|None"));
 }
