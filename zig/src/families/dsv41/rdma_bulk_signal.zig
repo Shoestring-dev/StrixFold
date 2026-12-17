@@ -3,6 +3,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const options = @import("rdma_bulk_settings.zig");
 const clock = @import("tcp_wire.zig").monotonicNs;
+const max_slots = @import("rdma_bulk_queue.zig").max_slots;
 const SignalK = gpu.Kernel("coll.bulk_signal", extern struct { ready: u64, sequence: u64 });
 
 pub const Markers = struct {
@@ -10,12 +11,12 @@ pub const Markers = struct {
     kernel: SignalK,
     device: u64,
     offset: usize,
-    streams: [2]?gpu.Stream = .{ null, null },
+    streams: [max_slots]?gpu.Stream = @splat(null),
     queries: u64 = 0,
     next_health_ns: u64 = 0,
 
     pub fn init(d: *const gpu.Driver, kit: *const gpu.Kit) !Markers {
-        var buffer = try gpu.HostBuffer.allocFlags(d, 576, .{ .mapped = true, .coherent = true });
+        var buffer = try gpu.HostBuffer.allocFlags(d, (max_slots * 4 + 1) * 64, .{ .mapped = true, .coherent = true });
         errdefer buffer.free();
         @memset(buffer.bytes, 0);
         const address = @intFromPtr(buffer.bytes.ptr);
