@@ -45,9 +45,8 @@ or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Fram
 GMKtec EVO-X2s, Beelink GTR9 Pros, and Acemagic F9As paired with Bosgame M5s: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
 
 StrixFold is built for systemd distributions. If you would rather not run systemd, it also works on Void Linux with
-runit: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md) is the container route and [docs/VOID-INSTALL.md](docs/VOID-INSTALL.md)
-is the encrypted install procedure. That route is not maintained upstream, so treat it as a worked example rather than
-a supported platform.
+runit: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md) is the container route. That route is not maintained upstream, so treat
+it as a worked example rather than a supported platform.
 
 ## Tested on
 
