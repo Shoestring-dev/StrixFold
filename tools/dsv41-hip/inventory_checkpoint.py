@@ -218,6 +218,25 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
             entries.append([key, RANK_DTYPES[dtype], out_shape, offset, size])
             offset += size
 
+    def dense(prefix, cols=None, rows=None, n=None, k=None):
+        """plan.zig Builder.dense: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns and input rows."""
+        nonlocal offset
+        t = tensors.get(prefix + ".weight")
+        if t is None or t["dtype"] != "BF16" or len(t["shape"]) != 2:
+            raise InputError(f"rank {rank} needs a dense BF16 {prefix}.weight")
+        full_n, full_k = t["shape"]
+        if (n is not None and n != full_n) or (k is not None and k != full_k):
+            raise InputError(f"dense projection dimensions disagree with config: {prefix}")
+        for span_, limit, label in ((cols, full_n, "cols"), (rows, full_k, "rows")):
+            if span_ is not None and (span_[0] < 0 or span_[1] > limit or span_[1] <= span_[0]):
+                raise InputError(f"invalid {label} slice {span_} for {prefix}")
+        shape = [cols[1] - cols[0] if cols else full_n, rows[1] - rows[0] if rows else full_k]
+        size = math.prod(shape) * 2
+        entries.append([f"{prefix}|{str(cols)}|{str(rows)}|dense", "bfloat16", shape, offset, size])
+        offset += size
+
+    # checkpoint.denseOf: a `.weight` in place of the trellis (the 1214 pack keeps these two at 16 bits)
+    is_dense = lambda prefix: prefix + ".weight" in tensors and prefix + ".trellis" not in tensors
     span = lambda per: (rank * per, (rank + 1) * per)
     def block(prefix, layer, expert_count):
         for hc in ("hc_attn", "hc_ffn"):
@@ -245,7 +264,10 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
             exl3(prefix + ".attn.indexer.wq_b", k=qlora)
             plain(prefix + ".attn.indexer.weights_proj.weight", "F32")
             if layer in kv:
-                exl3(prefix + ".attn.indexer.wk", k=hd, n=need("index_head_dim"))
+                if is_dense(prefix + ".attn.indexer.wk"):
+                    dense(prefix + ".attn.indexer.wk", n=need("index_head_dim"), k=hd)
+                else:
+                    exl3(prefix + ".attn.indexer.wk", k=hd, n=need("index_head_dim"))
                 plain(prefix + ".attn.indexer.k_norm.weight")
         plain(prefix + ".ffn.gate.weight", "F16")
         plain(prefix + ".ffn.gate.bias", "F32")
@@ -258,7 +280,10 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
             rows = (need("engram_max_ngram_size") - 1) * need("engram_n_heads")
             if rows % world:
                 raise InputError("Engram hash columns not divisible by world")
-            exl3(prefix + ".engram.wkv", rows=span(rows // world * need("engram_head_dim")))
+            if is_dense(prefix + ".engram.wkv"):
+                dense(prefix + ".engram.wkv", rows=span(rows // world * need("engram_head_dim")))
+            else:
+                exl3(prefix + ".engram.wkv", rows=span(rows // world * need("engram_head_dim")))
             plain(prefix + ".engram.q_weight", "F32")
             plain(prefix + ".engram.k_weight", "F32")
 

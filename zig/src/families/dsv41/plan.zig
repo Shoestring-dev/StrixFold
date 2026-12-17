@@ -93,11 +93,14 @@ pub const Split = struct {
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
 /// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
-/// in place of the EXL3 parts: a dense pack's layers 10-36): bit i for block i (a DSpark stage j is
-/// block layers + j). checkpoint.denseOf reads it off the shards; the EXL3 pack has none.
+/// in place of the EXL3 parts: a dense pack's layers 10-36), and whose attn.indexer.wk and engram.wkv it does (the
+/// 1214 pack's, kept at 16 bits): bit i for block i (a DSpark stage j is block layers + j). checkpoint.denseOf reads
+/// it off the shards; the 1017 EXL3 pack has none.
 pub const Dense = struct {
     wo_b: u64 = 0,
     shared_w2: u64 = 0,
+    idx_wk: u64 = 0,
+    engram_wkv: u64 = 0,
 
     pub fn has(set: u64, i: usize) bool {
         return i < 64 and (set >> @intCast(i)) & 1 != 0;
@@ -195,7 +198,9 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
         try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
         if (c.kv_sources.has(i)) {
-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+            if (Dense.has(dn.idx_wk, i)) {
+                try b.dense(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null);
+            } else try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
             try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
         }
     }
@@ -212,7 +217,9 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
     }
     if (c.engram_layers.has(i)) {
-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
+        if (Dense.has(dn.engram_wkv, i)) {
+            try b.dense(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
+        } else try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
         try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
         try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
     }
@@ -359,4 +366,33 @@ test "dense blocks: wo_b and the shared expert's w2 as one bf16 slice each, by t
     }
     try std.testing.expect(other and routed);
     try std.testing.expect(Dense.has(dn.wo_b, 3) and !Dense.has(dn.wo_b, 4) and !Dense.has(dn.wo_b, 70));
+}
+
+test "1214 dense: the indexer's wk whole and Engram wkv by the rank's input rows, one bf16 slice each" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+    const plain = try wants(a, c, .{ .rank = 1, .world = 2 }, true, .{});
+    const dn: Dense = .{ .idx_wk = 1 << 2, .engram_wkv = 1 << 14 };
+    const w = try wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
+    try std.testing.expectEqual(plain.len - 2 * 2, w.len);
+    var wk = false;
+    var ekv = false;
+    for (w) |x| {
+        if (std.mem.eql(u8, x.key, "layers.2.attn.indexer.wk|None|None|dense")) wk = x.dtype.? == .bf16 and x.k16 == null;
+        if (std.mem.eql(u8, x.key, "layers.14.engram.wkv|None|(3072, 6144)|dense")) ekv = x.dtype.? == .bf16;
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.2.attn.indexer.wk|None|None|tr"));
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.14.engram.wkv|None|(3072, 6144)|s"));
+    }
+    try std.testing.expect(wk and ekv);
+    // the other layers' keep their EXL3 parts
+    var other_wk = false;
+    var other_ekv = false;
+    for (w) |x| {
+        other_wk = other_wk or std.mem.eql(u8, x.key, "layers.8.attn.indexer.wk|None|None|tr");
+        other_ekv = other_ekv or std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|tr");
+    }
+    try std.testing.expect(other_wk and other_ekv);
 }

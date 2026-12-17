@@ -296,6 +296,9 @@ pub const Chunk = struct {
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
     counters: [640]Counter = undefined,
     n_counters: usize = 0,
+    // a dense projection with bf16 out (the 1214 pack's indexer wk): its fp32 rows before their rounding
+    dense_y: u64 = 0, // fp32 [max(cap, 128), the widest such projection's N]
+    dense_y_bytes: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
     taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
@@ -539,6 +542,22 @@ pub const Chunk = struct {
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
+        {
+            // a dense indexer wk (the 1214 pack) rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
+            var dense_n: usize = 0;
+            for (e.w.layers) |lay| {
+                const l = lay.idx_wk orelse continue;
+                if (l.dense != 0) dense_n = @max(dense_n, l.n);
+            }
+            if (e.w.dspark) |ds| for (ds.blocks) |lay| {
+                const l = lay.idx_wk orelse continue;
+                if (l.dense != 0) dense_n = @max(dense_n, l.n);
+            };
+            if (dense_n != 0) {
+                ch.dense_y_bytes = @max(cap, 128) * dense_n * 4;
+                ch.dense_y = try a.take(ch.dense_y_bytes);
+            }
+        }
         // the scratch as experts.py makes it: zeros, the member lists -1
         for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
         try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
@@ -651,13 +670,36 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
+    var nc: usize = 0;
     var off: usize = 0;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        if (l.dense != 0) {
+            // a dense member (the 1214 pack's indexer wk, Engram wkv): dense.zig's GEMV, no rotated rows
+            try denseRows(e, ch, m, l, xs[i], ldxs[i], outs[i], ldos[i], types[i]);
+            continue;
+        }
+        calls[nc] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        nc += 1;
         off += m * l.k;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    if (nc == 0) return;
+    try exl3_linear.rotMany(e.lin, e.s, calls[0..nc], m, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..nc], m, ch.gz, true, true);
+}
+
+/// A dense projection's m decode rows (1..128, dense.zig's GEMV) into out at its dtype: fp32 as the GEMV writes them,
+/// bf16 those fp32 rows rounded to nearest even (the EXL3 kernels' bf16 out) through the chunk's dense_y.
+fn denseRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, ldo: usize, dt: exl3_linear.DType) !void {
+    const dk = e.dk orelse return error.NoDenseKernels;
+    switch (dt) {
+        .f32 => try dense.gemv(dk, e.s, l, x, ldx, out, ldo, m, false),
+        .bf16 => {
+            if (ldo != l.n or m * l.n * 4 > ch.dense_y_bytes) return error.UnsupportedShape;
+            try dense.gemv(dk, e.s, l, x, ldx, ch.dense_y, l.n, m, false);
+            try e.ops.toBf16(e.s, ch.dense_y, out, m * l.n);
+        },
+        .f16 => return error.UnsupportedDType,
+    }
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
@@ -808,9 +850,16 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.dense != 0) {
-        // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
-        if (out_type != .fp32) return error.UnsupportedDType;
-        return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
+        // a dense projection: hipBLAS for every prompt chunk, fp32 out (wo_b, the shared expert's down, Engram wkv) or
+        // bf16 out (the indexer wk: its fp32 rows rounded to nearest even through dense_y)
+        switch (out_type) {
+            .fp32 => return dense.gemm(e.blas, l, x, ldx, out, os, m, false),
+            .bf16 => {
+                if (os != l.n or m * l.n * 4 > ch.dense_y_bytes) return error.UnsupportedShape;
+                try dense.gemm(e.blas, l, x, ldx, ch.dense_y, l.n, m, false);
+                return e.ops.toBf16(e.s, ch.dense_y, out, m * l.n);
+            },
+        }
     }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
@@ -1610,11 +1659,17 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
 }
 
 /// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
-/// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
+/// linear's decode plan (plan_n), so each column is computed exactly as by the whole; a dense one's rows of its
+/// bf16 [N, K] weight.
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
-    const s = exl3_linear.strides(l);
     const hn = l.n / 2;
     var p = l;
+    if (l.dense != 0) {
+        p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
+        p.n = hn;
+        return p;
+    }
+    const s = exl3_linear.strides(l);
     p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
     p.svh = l.svh + half * hn * 2;
     p.n = hn;

@@ -536,7 +536,9 @@ const Loader = struct {
             }
             lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
             if (c.kv_sources.has(i)) {
-                lay.idx_wk = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null);
+                const wk = try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p});
+                var wb: [256]u8 = undefined;
+                lay.idx_wk = if (L.has(try plan.partKey(&wb, wk, null, null, "dense"))) try L.dense(wk, null, null) else try L.linear(wk, null, null);
                 lay.idx_k_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.k_norm.weight", .{p}), null);
             }
         }
@@ -564,8 +566,11 @@ const Loader = struct {
             };
         }
         if (c.engram_layers.has(i)) {
-            lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
-            if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
+            const ep = try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p});
+            var eb: [256]u8 = undefined;
+            const dense_ekv = L.has(try plan.partKey(&eb, ep, s.engramCols(c), s.range(s.engramRows(c)), "dense"));
+            lay.engram_wkv = if (dense_ekv) try L.dense(ep, s.engramCols(c), s.range(s.engramRows(c))) else try L.linear(ep, s.engramCols(c), s.range(s.engramRows(c)));
+            if (s.pair != null and !dense_ekv) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
             var kb: [256]u8 = undefined;
             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
             defer L.gpa.free(q);
