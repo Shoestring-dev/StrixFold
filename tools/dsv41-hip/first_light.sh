@@ -32,6 +32,18 @@ R0_TOOLS=$DEPLOY_DIR_RAW/tools/dsv41-hip   # expanded on node0 (its $HOME)
 # TF_SERVE_CONF under this box's $HOME names the same file under node0's (the two homes can differ)
 R0_CONF=${TF_SERVE_CONF:+${TF_SERVE_CONF/#$HOME/\$HOME}}
 r0() { ssh "$R0" "RUN_ID=$RUN_ID${R0_CONF:+ TF_SERVE_CONF=$R0_CONF} $R0_TOOLS/serve-rank0.sh $*"; }
+# this box's USB4 interfaces' MTUs, "name=mtu" each (TB_NET: the sysfs net directory, for the tests)
+tb_mtus() { local f; for f in "${TB_NET:-/sys/class/net}"/thunderbolt*/mtu; do [ -e "$f" ] && printf '%s=%s ' "$(basename "$(dirname "$f")")" "$(cat "$f")"; done; }
+# a warning, not a stop, for each USB4 interface on either box whose MTU is not 1500 (docs/TUNING.md, The link)
+mtu_check() {
+  [ "$TRANSPORT" = tcp ] || return 0
+  local box x
+  for box in "$R0" "$(hostname)"; do
+    for x in $(if [ "$box" = "$R0" ]; then ssh "$R0" "$(declare -f tb_mtus); tb_mtus"; else tb_mtus; fi); do
+      [ "${x#*=}" = 1500 ] || echo "warning: $box's ${x%%=*} has MTU ${x#*=}, not 1500: larger MTUs lose more packets under bulk load (docs/TUNING.md, The link)" >&2
+    done
+  done
+}
 
 # quiet windows: an optional hook that holds other work on a box while a timed run goes (QUIET_BIN, default
 # ~/bin/halo-quiet, called as QUIET_BIN on|off TAG; skipped on a box where it isn't installed). node0 first on, both off.
@@ -98,6 +110,7 @@ kind = ea.get("TF_COLL_KIND", "host")
 wire = f"rdma (devices {ea.get('TF_RDMA_DEVICES') or ea.get('TF_RDMA_IFNAME') or 'resolved'}, gid {ea.get('TF_RDMA_GID_INDEX', '3')})" if kind == "rdma" else f"tcp ({kind})"
 print(f"both ranks: deploy {a['deploy']['commit'][:12]}, kit {a['kit_manifest_sha256'][:12]}, config {a['config_sha256'][:12]}, collectives {wire}")
 PY
+  mtu_check
   trap 'echo "first light failed: taking run $RUN_ID down" >&2; down; exit 1' ERR
   local try
   for try in $(seq 1 "${LOCK_TRIES:-20}"); do

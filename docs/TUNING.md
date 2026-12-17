@@ -37,6 +37,24 @@ same short floor (`TCP_RTO_MIN_US=8000`) on a socket carrying 42 MB prompt excha
 stalled: the receiver ended 3–7 MB short and hit its deadline. The fix is a short floor for the small messages
 (`COLL_RTO_MIN_US=8000`) and a 200 ms floor during bulk phases.
 
+## When a pair exits with `Timeout`
+
+Two deadlines end a pair with the same `Timeout`, so the error alone doesn't say which one fired:
+
+- `COLL_PROGRESS_MS` (2 s): an exchange whose bytes stopped moving.
+- `COLL_GPU_WAIT_S` (10 s): a GPU wait inside a collective, such as the device waiting for a free slot or for the
+  peer's block.
+
+The rank log says which. Every wait or exchange longer than `COLL_GPU_WARN_S` (2 s by default) logs one line as it
+ends, with the rank, the site, the bytes and how it ended. With no such line before the exit, it was the progress
+deadline.
+
+One report ([#98](https://github.com/Shoestring-dev/StrixFold/issues/98)) traced a `Timeout` deep into a 125K-token
+prompt to a badly seated cable: one cable ran about 5% behind the other, and both warnings named it. Reseating both
+ends fixed it, and 20 trials of 199K-token prompts then passed. In the same test, MTU 9000 cost 4–6 times as many
+missed frames as 1500 but didn't end a pair on its own. `first_light.sh` now warns at start-up when a USB4 interface's
+MTU isn't 1500.
+
 ## Power
 
 The boxes serve at the default balanced power setting. The CPU's performance setting is faster: DwarfStar went from
