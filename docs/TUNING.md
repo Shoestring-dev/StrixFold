@@ -29,6 +29,12 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
 - **Link speed barely matters.** Raising the M5 pair's links from 19 to 51 Gb/s (Gen 2 to Gen 3 plus AMD's host-to-host
   setting) gave +1–2% decode and +6% prompt reading. Decode is limited by latency on small exchanges, not bandwidth.
   Details: [BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links).
+- **RDMA over USB4 hasn't beaten TCP.** On a pair of Minisforum MS-S1 MAXes, HIM0413 ran the whole pair over USB4 RDMA
+  (`thunderbolt_ibverbs`, neuhaus/donnerkeule) in eight configurations
+  ([#83](https://github.com/Shoestring-dev/StrixFold/issues/83)). TCP with the two-cable stripe stayed ahead on decode
+  (code 63.8 against 57.3–58.1 tok/s); AMD's host-to-host setting brought RDMA's prompt reading level with TCP (1,420
+  against 1,418 tok/s) but not its decode. RDMA over a network card is another matter: see
+  [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md).
 
 ## TCP retransmits
 
