@@ -42,7 +42,7 @@ pub const Bulk = struct {
     tx_mr: ?*abi.Mr = null,
     rx_mr: ?*abi.Mr = null,
     producer: gpu.Event,
-    producer2: ?gpu.Event = null,
+    extra_producers: [queue_mod.max_slots - 1]?gpu.Event = @splat(null),
     markers: ?Markers = null,
     tiles: ?Tiles = null,
     uploaded: gpu.Event,
@@ -73,7 +73,7 @@ pub const Bulk = struct {
     device: c_int,
     notification: std.atomic.Value(u32) = .init(0),
     queue: queue_mod.Queue = undefined,
-    tickets: [2]Ticket = .{ .{}, .{} },
+    tickets: [queue_mod.max_slots]Ticket = .{ .{}, .{}, .{} },
     ticket_next: u64 = 0,
     compat_ticket: ?u64 = null,
     const Ticket = struct { state: std.atomic.Value(u32) = .init(0), command: Begun = undefined, next_query_ns: u64 = 0 };
@@ -105,13 +105,15 @@ pub const Bulk = struct {
         try d.check(d.api.hipEventCreateWithFlags(&event_handle, gpu.abi.event_disable_timing | @as(c_uint, 0x80000000)), "hipEventCreateWithFlags(system release)");
         var producer: gpu.Event = .{ .d = d, .handle = event_handle };
         errdefer producer.deinit();
-        var producer2: ?gpu.Event = null;
-        if (settings.inflight == 2) {
-            var second: gpu.abi.Event = null;
-            try d.check(d.api.hipEventCreateWithFlags(&second, gpu.abi.event_disable_timing | @as(c_uint, 0x80000000)), "bulk second system release event");
-            producer2 = .{ .d = d, .handle = second };
+        var extra_producers: [queue_mod.max_slots - 1]?gpu.Event = @splat(null);
+        errdefer for (&extra_producers) |*ep| if (ep.*) |*e| e.deinit();
+        if (settings.inflight >= 2) {
+            for (0..settings.inflight - 1) |k| {
+                var ev: gpu.abi.Event = null;
+                try d.check(d.api.hipEventCreateWithFlags(&ev, gpu.abi.event_disable_timing | @as(c_uint, 0x80000000)), "bulk extra system release event");
+                extra_producers[k] = .{ .d = d, .handle = ev };
+            }
         }
-        errdefer if (producer2) |*e| e.deinit();
         var markers: ?Markers = null;
         errdefer if (markers) |*m| m.close();
         if (settings.producer_fence == .host_signal) markers = try Markers.init(d, kit);
@@ -133,8 +135,8 @@ pub const Bulk = struct {
             hsa = try Hsa.open();
             break :blk verbs.lib.lookup(DmabufMr, "ibv_reg_dmabuf_mr") orelse return error.NoDmabuf;
         } else null;
-        b.* = .{ .gpa = gpa, .d = d, .device = ctx.device, .settings = settings, .producer_poll = .init(settings.producer_poll_us), .verbs = verbs, .n = n, .control_tx = tx, .control_rx = rx, .copy = copy, .producer = producer, .producer2 = producer2, .uploaded = uploaded, .ready = ready, .gpu_wait_ns = gpu_wait_ns, .hsa = hsa, .reg_dmabuf = reg_dmabuf, .core = .{ .nic = &b.n, .control_tx = tx.host.bytes, .control_rx = rx.host.bytes, .epoch = epoch, .rank = rank, .window = settings.window, .signal_every = settings.signal_every, .peer_fd = peer_fd, .progress_ns = progress_ns, .arrival_ns = gpu_wait_ns + progress_ns } };
-        b.queue = .{ .health = &b.core, .signal_every = settings.signal_every, .schedule = settings.schedule };
+        b.* = .{ .gpa = gpa, .d = d, .device = ctx.device, .settings = settings, .producer_poll = .init(settings.producer_poll_us), .verbs = verbs, .n = n, .control_tx = tx, .control_rx = rx, .copy = copy, .producer = producer, .extra_producers = extra_producers, .uploaded = uploaded, .ready = ready, .gpu_wait_ns = gpu_wait_ns, .hsa = hsa, .reg_dmabuf = reg_dmabuf, .core = .{ .nic = &b.n, .control_tx = tx.host.bytes, .control_rx = rx.host.bytes, .epoch = epoch, .rank = rank, .window = settings.window, .signal_every = settings.signal_every, .peer_fd = peer_fd, .progress_ns = progress_ns, .arrival_ns = gpu_wait_ns + progress_ns } };
+        b.queue = .{ .health = &b.core, .capacity = settings.inflight, .signal_every = settings.signal_every, .schedule = settings.schedule };
         b.markers = markers;
         b.tiles = tiles;
         if (markers != null) std.log.info("bulk_rdma producer_fence=host_signal coherent=1 retained_system_release_event=1 gpu_health_us=1000", .{});
@@ -172,7 +174,7 @@ pub const Bulk = struct {
         };
         b.worker_state.store(0, .release);
         b.wake();
-        if (b.settings.inflight == 2) {
+        if (b.settings.inflight >= 2) {
             @import("rdma_bulk_worker.zig").runQueue(b) catch |e| {
                 b.setFailure(e);
                 b.worker_state.store(2, .release);
@@ -232,7 +234,7 @@ pub const Bulk = struct {
         _ = std.os.linux.futex_4arg(&b.notification.raw, .{ .cmd = .WAIT, .private = true }, expected, &timeout);
     }
     pub fn producerAt(b: *Bulk, index: usize) gpu.Event {
-        return if (index == 0) b.producer else b.producer2.?;
+        return if (index == 0) b.producer else b.extra_producers[index - 1].?;
     }
     pub fn producerComplete(b: *Bulk, index: usize, ticket: u64) !bool {
         if (b.markers) |*m| return m.done(index * 4, ticket, b.producerAt(index), &b.gpu_wait_queries);
@@ -244,9 +246,9 @@ pub const Bulk = struct {
     }
     pub fn prepare(b: *Bulk, stream: gpu.Stream, site: u32, send: u64, recv: u64, bytes: usize, trace_seq: u64, ends: []const usize) !u64 {
         if (b.failure()) |e| return e;
-        if (b.settings.inflight != 2 or b.closed or bytes == 0 or bytes > std.math.maxInt(usize) / 2 or b.core.stop.load(.acquire)) return error.BadSetting;
+        if (b.settings.inflight < 2 or b.closed or bytes == 0 or bytes > std.math.maxInt(usize) / 2 or b.core.stop.load(.acquire)) return error.BadSetting;
         var index: ?usize = null;
-        for (&b.tickets, 0..) |*t, i| {
+        for (b.tickets[0..b.settings.inflight], 0..) |*t, i| {
             if (t.state.load(.acquire) == 0) {
                 if (index == null) index = i;
             } else if (t.command.stream.handle != stream.handle or !coll.disjointGathers(t.command.send, t.command.recv, t.command.bytes, send, recv, bytes)) return error.BadSetting;
@@ -371,7 +373,7 @@ pub const Bulk = struct {
     }
 
     pub fn begin(b: *Bulk, stream: gpu.Stream, site: u32, send: u64, recv: u64, bytes: usize, trace_seq: u64) !void {
-        if (b.settings.inflight == 2) {
+        if (b.settings.inflight >= 2) {
             if (b.compat_ticket != null) return error.BadSetting;
             b.compat_ticket = try b.submit(stream, site, send, recv, bytes, trace_seq);
             return;
@@ -409,7 +411,7 @@ pub const Bulk = struct {
     }
 
     pub fn end(b: *Bulk, stream: gpu.Stream) !void {
-        if (b.settings.inflight == 2) {
+        if (b.settings.inflight >= 2) {
             const ticket = b.compat_ticket orelse return error.BadSetting;
             b.compat_ticket = null;
             return b.finish(ticket, stream);
@@ -553,7 +555,7 @@ pub const Bulk = struct {
             if (b.rx) |*p| p.deinit();
         } // never free a pinned region still referenced by a GPU DMA
         b.producer.deinit();
-        if (b.producer2) |*e| e.deinit();
+        for (&b.extra_producers) |*ep| if (ep.*) |*e| e.deinit();
         b.uploaded.deinit();
         for (&b.ready) |*e| e.deinit();
         b.copy.deinit();
@@ -565,7 +567,7 @@ pub const Bulk = struct {
         // Progress-loop wall overlaps GPU work/copies and peer waiting. These are nested observations,
         // not mutually exclusive critical-path components, and must never be added to GPU trace durations.
         std.log.info("bulk_rdma_timing rank={d} end_ns={d} producer_wait_ns={d} previous_upload_wait_ns={d} progress_loop_ns={d} registration_ns={d} data_doorbells={d} peer_health_checks={d}", .{ b.core.rank, b.end_ns, b.producer_wait_ns, b.previous_upload_wait_ns, b.progress_loop_ns, b.registration_ns, b.core.doorbells, b.core.peer_checks });
-        if (b.settings.inflight == 2) std.log.info("bulk_rdma_queue doorbells={d} send_completions={d}", .{ b.queue.doorbells, b.queue.completions });
+        if (b.settings.inflight >= 2) std.log.info("bulk_rdma_queue doorbells={d} send_completions={d}", .{ b.queue.doorbells, b.queue.completions });
         std.log.info("bulk_rdma_producer_poll queries={d} pause_us={d} pause_calls={d}", .{ b.gpu_wait_queries, b.producerPoll(), b.producer_pause_calls });
         if (b.markers) |m| std.log.info("bulk_rdma_host_signal marker_queries={d} hip_health_queries={d}", .{ m.queries, b.gpu_wait_queries });
         const gpa = b.gpa;

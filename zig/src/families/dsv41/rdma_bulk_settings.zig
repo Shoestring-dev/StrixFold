@@ -46,12 +46,12 @@ pub const Settings = struct {
     pub fn validate(s: Settings) !void {
         if (s.producer_poll_min_rows > 8192 or (s.producer_poll_min_rows != 0 and (s.producer_poll_us == 0 or s.progress != .worker))) return error.BadSetting;
         if (s.producer_tiles != 1 and s.producer_tiles != 2 and s.producer_tiles != 4) return error.BadSetting;
-        if (s.producer_tiles != 1 and (s.mode != .rdma_dmabuf or s.progress != .worker or s.inflight != 2)) return error.BadSetting;
-        if (s.producer_fence != .event and (s.mode != .rdma_dmabuf or s.progress != .worker or s.inflight != 2)) return error.BadSetting;
+        if (s.producer_tiles != 1 and (s.mode != .rdma_dmabuf or s.progress != .worker or s.inflight < 2)) return error.BadSetting;
+        if (s.producer_fence != .event and (s.mode != .rdma_dmabuf or s.progress != .worker or s.inflight < 2)) return error.BadSetting;
         if (s.producer_poll_us > 100 or (s.producer_poll_us != 0 and s.progress != .worker)) return error.BadSetting;
-        if (s.schedule != .round_robin and s.inflight != 2) return error.BadSetting;
-        if (s.inflight != 1 and s.inflight != 2) return error.BadSetting;
-        if (s.inflight == 2 and (s.mode != .rdma_dmabuf or s.progress != .worker)) return error.BadSetting;
+        if (s.schedule != .round_robin and s.inflight < 2) return error.BadSetting;
+        if (s.inflight < 1 or s.inflight > queue_mod.max_slots) return error.BadSetting;
+        if (s.inflight >= 2 and (s.mode != .rdma_dmabuf or s.progress != .worker)) return error.BadSetting;
         if (s.signal_every != 1 and s.signal_every != 4 and s.signal_every != 8) return error.BadSetting;
         if (s.mode == .legacy and s.signal_every != 1) return error.BadSetting;
         if (s.cpu < 0 or s.cpu >= @bitSizeOf(std.os.linux.cpu_set_t)) return error.BadSetting;
@@ -88,7 +88,9 @@ test "two pending bulk gathers require direct worker and reject unsupported sett
     try (Settings{ .mode = .rdma_dmabuf, .progress = .worker, .inflight = 2, .signal_every = 8 }).validate();
     try std.testing.expectError(error.BadSetting, (Settings{ .mode = .rdma_dmabuf, .inflight = 2 }).validate());
     try std.testing.expectError(error.BadSetting, (Settings{ .mode = .rdma_dma, .progress = .worker, .inflight = 2 }).validate());
+    try (Settings{ .mode = .rdma_dmabuf, .progress = .worker, .inflight = 3, .producer_tiles = 2 }).validate();
     try std.testing.expectError(error.BadSetting, (Settings{ .inflight = 3 }).validate());
+    try std.testing.expectError(error.BadSetting, (Settings{ .mode = .rdma_dmabuf, .progress = .worker, .inflight = 4 }).validate());
     try std.testing.expectError(error.BadSetting, (Settings{ .mode = .rdma_dmabuf, .signal_every = 2 }).validate());
 }
 

@@ -63,10 +63,23 @@ pub const RdmaProxy = struct {
         return bytes > capacity or (bytes != 0 and direct and phase == .prompt_index);
     }
 
-    fn canQueue(ptr: *anyopaque, previous: coll.Coll.Pending, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool {
+    fn canQueue(ptr: *anyopaque, previous: coll.Coll.Pending, phase: coll.Phase, stream: gpu.Stream, send: u64, recv: u64, bytes: usize) bool {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         const b = t.bulk orelse return false;
-        return b.settings.inflight == 2 and t.queue_count == 1 and previous.ticket != null and previous.stream != null and previous.stream.?.handle == stream.handle and previous.bytes > nic.capacity(t.slot_bytes) and bytes > nic.capacity(t.slot_bytes) and coll.disjointGathers(previous.send, previous.recv, previous.bytes, send, recv, bytes);
+        const cap = nic.capacity(t.slot_bytes);
+        const direct = b.settings.mode == .rdma_dmabuf;
+        if (b.settings.inflight < 2 or t.queue_count == 0 or t.queue_count >= b.settings.inflight) return false;
+        if (previous.ticket == null or previous.stream == null or previous.stream.?.handle != stream.handle) return false;
+        if (!bulkFor(previous.site.phase, previous.bytes, cap, direct) or !bulkFor(phase, bytes, cap, direct)) return false;
+        if (!coll.disjointGathers(previous.send, previous.recv, previous.bytes, send, recv, bytes)) return false;
+        // Verify disjointness against every active queued ticket when inflight > 2.
+        for (b.tickets[0..b.settings.inflight]) |*slot| {
+            if (slot.state.load(.acquire) != 0) {
+                if (slot.command.stream.handle != stream.handle) return false;
+                if (!coll.disjointGathers(slot.command.send, slot.command.recv, slot.command.bytes, send, recv, bytes)) return false;
+            }
+        }
+        return true;
     }
     fn setProducerPoll(ptr: *anyopaque, rows: usize, microseconds: ?usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
@@ -93,6 +106,7 @@ pub const RdmaProxy = struct {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         const b = t.bulk orelse return null;
         if (b.settings.producer_tiles == 1 or send != recv + @as(u64, t.rank) * bytes) return null;
+        if (t.begun != null or t.queue_count >= b.settings.inflight) return null;
         return gatherSubmit0(ptr, stream, site, send, recv, bytes, ends);
     }
     fn gatherSubmit(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!?u64 {
@@ -102,8 +116,8 @@ pub const RdmaProxy = struct {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
         const b = t.bulk orelse return null;
-        if (b.settings.inflight != 2 or !bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), b.settings.mode == .rdma_dmabuf)) return null;
-        if (t.begun != null or t.queue_count >= 2) return t.misuse("pending gather capacity exceeded");
+        if (b.settings.inflight < 2 or !bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), b.settings.mode == .rdma_dmabuf)) return null;
+        if (t.begun != null or t.queue_count >= b.settings.inflight) return t.misuse("pending gather capacity exceeded");
         if (stream.capturing() catch return error.CollectiveFailed) return t.misuse("bulk ticket inside graph capture");
         const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
         var trace_seq: u64 = 0;
@@ -227,7 +241,9 @@ pub const RdmaProxy = struct {
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
-        if (t.begun != null or t.queue_count != 0) return t.misuse("an all-gather while a begun gather is pending");
+        const is_bulk = bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), directBuffers(t));
+        // Small slot gathers (prompt_router, 56 KiB) use the dedicated proxy QP (t.nic), independent of t.bulk tickets.
+        if (t.begun != null or ((is_bulk or site.phase != .prompt_router) and t.queue_count != 0)) return t.misuse("an all-gather while a begun gather is pending");
         try gatherBegin(ptr, stream, site, send, recv, bytes);
         return gatherEnd(ptr, stream);
     }
@@ -243,7 +259,8 @@ pub const RdmaProxy = struct {
     fn gatherBegin(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
         const t: *RdmaProxy = @ptrCast(@alignCast(ptr));
         if (t.status()) |e| return e;
-        if (t.begun != null or t.queue_count != 0) return t.misuse("a gather begun while another is pending");
+        const is_bulk = bulkFor(site.phase, bytes, nic.capacity(t.slot_bytes), directBuffers(t));
+        if (t.begun != null or ((is_bulk or site.phase != .prompt_router) and t.queue_count != 0)) return t.misuse("a gather begun while another is pending");
         const site_word = (@as(u32, @backingInt(site.phase)) << 16) | site.layer;
         var trace_seq: u64 = 0;
         if (t.trace) |tr| {
@@ -377,7 +394,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const dev_name = try nic.deviceName(&vb, &name_buf, id.rank);
     // the device name is this rank's own (the two boxes may differ), so it is logged, not compared
     var extra_buf: [256]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0 bulk={s} bulk_proto={d} bulk_chunk={d} bulk_window={d} bulk_progress={s} bulk_signal={d} bulk_inflight={d} bulk_sched={s} bulk_poll_us={d}", .{ gid_index, nslot, slot_kib, @tagName(bulk_settings.mode), if (bulk_settings.inflight == 2) @as(u32, 2) else @as(u32, 1), bulk_settings.chunk, bulk_settings.window, @tagName(bulk_settings.progress), bulk_settings.signal_every, bulk_settings.inflight, @tagName(bulk_settings.schedule), bulk_settings.producer_poll_us });
+    const extra = try std.fmt.bufPrint(&extra_buf, "kind=rdma gid={d} tc=0 slots={d} slot_kib={d} stripe=0 bulk={s} bulk_proto={d} bulk_chunk={d} bulk_window={d} bulk_progress={s} bulk_signal={d} bulk_inflight={d} bulk_sched={s} bulk_poll_us={d}", .{ gid_index, nslot, slot_kib, @tagName(bulk_settings.mode), if (bulk_settings.inflight >= 2) @as(u32, 2) else @as(u32, 1), bulk_settings.chunk, bulk_settings.window, @tagName(bulk_settings.progress), bulk_settings.signal_every, bulk_settings.inflight, @tagName(bulk_settings.schedule), bulk_settings.producer_poll_us });
     var contract_buf: [384]u8 = undefined;
     const contract = if (bulk_settings.producer_fence == .event) extra else try std.fmt.bufPrint(&contract_buf, "{s} bulk_producer_fence={s}", .{ extra, @tagName(bulk_settings.producer_fence) });
     var tile_contract_buf: [448]u8 = undefined;

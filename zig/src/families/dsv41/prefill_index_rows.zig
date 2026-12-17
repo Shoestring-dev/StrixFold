@@ -1,8 +1,17 @@
 //! Experimental TP2 query-row partitioning. Each row keeps the original score/top-k arithmetic.
 const std = @import("std");
 
-pub const min_keys = 32768;
+pub const default_min_keys: usize = 8192;
+pub const min_keys = default_min_keys;
 pub const min_rows = 256;
+
+pub fn parseMinKeys(value: ?[]const u8) error{BadSetting}!usize {
+    const v = value orelse return default_min_keys;
+    if (v.len == 0) return default_min_keys;
+    const n = std.fmt.parseInt(usize, v, 10) catch return error.BadSetting;
+    if (n < 512) return error.BadSetting;
+    return n;
+}
 
 pub const Mode = enum {
     off,
@@ -41,6 +50,22 @@ pub const Plan = struct {
         return .{ .first = first, .end = @min(rows, first + half), .wire_rows = half, .recv_rows = recv_rows };
     }
 };
+
+/// Begin async index exchange on slot 1 so wire transfer hides behind wkv+wq_b+rope before sparseAttn.
+pub fn beginAsync(comm: anytype, previous: anytype, site: anytype, send: u64, recv: u64, count: usize, stream: anytype) @TypeOf(comm.gatherBegin(site, send, recv, count, .i64, stream)) {
+    if (previous) |p| if (p.*) |old| {
+        if (!comm.canQueue(old, site.phase, send, recv, count, .i64, stream)) {
+            try comm.gatherEnd(old, stream);
+            p.* = null;
+        }
+    };
+    return try comm.gatherBegin(site, send, recv, count, .i64, stream);
+}
+
+pub fn endAsync(comm: anytype, pending: anytype, stream: anytype) !void {
+    errdefer comm.abort(.device_fault);
+    try comm.gatherEnd(pending, stream);
+}
 
 /// Finish the preceding ZIP gather before acquiring an index ticket. At most two tickets exist;
 /// the attention producer ticket is acquired only after this exchange has finished.

@@ -2,6 +2,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const clock = @import("tcp_wire.zig").monotonicNs;
+const max_slots = @import("rdma_bulk_queue.zig").max_slots;
 
 pub fn rowEnds(rows: usize, requested: usize) struct { count: usize, ends: [4]usize } {
     var n: usize = 1;
@@ -23,17 +24,17 @@ pub fn validateEnds(ends: []const usize, bytes: usize) !void {
 }
 
 pub const Tiles = struct {
-    reuse: [2]gpu.Event,
-    ready: [2][4]gpu.Event,
-    published: [2]std.atomic.Value(usize) = .{ .init(0), .init(0) },
-    observed: [2]usize = .{ 0, 0 }, // worker owned while the ticket is live
-    ends: [2][4]usize = undefined, // immutable between command publication and finish
-    count: [2]usize = .{ 0, 0 },
+    reuse: [max_slots]gpu.Event,
+    ready: [max_slots][4]gpu.Event,
+    published: [max_slots]std.atomic.Value(usize) = .{ .init(0), .init(0), .init(0) },
+    observed: [max_slots]usize = @splat(0), // worker owned while the ticket is live
+    ends: [max_slots][4]usize = undefined, // immutable between command publication and finish
+    count: [max_slots]usize = @splat(0),
     prepared_gathers: u64 = 0,
     published_regions: u64 = 0,
 
     pub fn init(d: *const gpu.Driver) !Tiles {
-        var events: [10]gpu.Event = undefined;
+        var events: [max_slots * 5]gpu.Event = undefined;
         var made: usize = 0;
         errdefer for (events[0..made]) |*event| event.deinit();
         for (&events) |*event| {
@@ -42,7 +43,12 @@ pub const Tiles = struct {
             event.* = .{ .d = d, .handle = handle };
             made += 1;
         }
-        return .{ .reuse = events[0..2].*, .ready = .{ events[2..6].*, events[6..10].* } };
+        var out: Tiles = .{ .reuse = undefined, .ready = undefined };
+        for (0..max_slots) |i| {
+            out.reuse[i] = events[i];
+            out.ready[i] = events[max_slots + i * 4 ..][0..4].*;
+        }
+        return out;
     }
     pub fn close(t: *Tiles) void {
         std.log.info("bulk_rdma_tiles prepared_gathers={d} published_regions={d}", .{ t.prepared_gathers, t.published_regions });

@@ -258,8 +258,8 @@ fn ticketGpuCheck(e: *Env, reps: usize) !void {
             dst[i] = try e.recv.at(i * (200 << 20));
             src[i] = if (e.inplace) dst[i] + @as(u64, e.rank) * bytes else try e.send.at(i * (100 << 20));
             if (i == 1) {
-                if (!e.c.canQueue(pending[0], src[1], dst[1], bytes, .u8, e.s)) return error.MissingTicketCapacity;
-                if (e.c.canQueue(pending[0], src[0], dst[0], bytes, .u8, e.s)) return error.AliasedTicketAccepted;
+                if (!e.c.canQueue(pending[0], .test_only, src[1], dst[1], bytes, .u8, e.s)) return error.MissingTicketCapacity;
+                if (e.c.canQueue(pending[0], .test_only, src[0], dst[0], bytes, .u8, e.s)) return error.AliasedTicketAccepted;
             }
             const tiles = if (e.inplace) e.c.producerTiles() else 1;
             var ends: [4]usize = undefined;
@@ -286,7 +286,7 @@ fn ticketGpuCheck(e: *Env, reps: usize) !void {
             pending[i] = partial orelse try e.c.gatherBegin(.at(.test_only, i), src[i], dst[i], bytes, .u8, e.s);
             if (pending[i].ticket == null) return error.MissingTicket;
         }
-        if (e.c.canQueue(pending[1], src[0], dst[0], bytes, .u8, e.s)) return error.ThirdTicketAccepted;
+        if (e.c.canQueue(pending[1], .test_only, src[0], dst[0], bytes, .u8, e.s)) return error.ThirdTicketAccepted;
         // Finish in both orders; consume the first finished buffer while its peer ticket is active.
         for (0..2) |step| {
             const i = if (rep % 2 == 0) step else 1 - step;
