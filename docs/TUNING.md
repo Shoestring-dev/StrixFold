@@ -35,6 +35,17 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   (code 63.8 against 57.3–58.1 tok/s); AMD's host-to-host setting brought RDMA's prompt reading level with TCP (1,420
   against 1,418 tok/s) but not its decode. RDMA over a network card is another matter: see
   [COMMUNITY-RESULTS.md](COMMUNITY-RESULTS.md).
+- **A greedy decode round sends 8 bytes a row, not the head's logits.** By default (`HEAD_ARGMAX` empty or 1) each rank
+  takes its own vocabulary half's argmax on the GPU and the ranks all-gather one (value, id) pair a row; they merge it
+  with the same comparison `argmaxRows` makes over `[rank 0 half | rank 1 half]` (the larger value, the lower id on a
+  tie, a NaN never larger, and 0 when the row's first value is NaN). The head GEMM and every logit are unchanged: the
+  round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB at sixteen), now it
+  sends R × 8 bytes (8, 48, 128 bytes), and the merge lands in the same buffer the greedy path read. A round whose
+  logits something else reads keeps the full gather: a sampled row, a grammar-constrained row, `ROUND_LOGITS_SHA` or
+  `TRACE_ROUNDS=2`, probes. `HEAD_ARGMAX=0` is the old path; `HEAD_ARGMAX=check` runs both and fails the round, with a
+  log line naming the row and the two ids, if the merged token differs from `argmaxRows` on the full logits — the way
+  to prove the new path exact on speed runs, since the SHA gate itself forces the full gather. It changes the
+  handshake's plan text (`head_argmax=0|check`), so the two ranks must agree and sf-disk keeps the paths' caches apart.
 
 ## TCP retransmits
 
