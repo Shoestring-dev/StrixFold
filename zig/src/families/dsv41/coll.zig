@@ -76,6 +76,7 @@ pub const Phase = enum(u16) {
     two_parts, // CUDA world 4: prompt2d's parts
     two_pair, // CUDA world 4: prompt2d's pair exchanges
     prompt_index, // opt-in query-row partition: selected int64 indices, always DMA-BUF
+    round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
     test_only = 0xffff,
 };
