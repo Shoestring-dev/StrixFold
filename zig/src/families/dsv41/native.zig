@@ -204,6 +204,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
+        .attn_side = gpu.backend == .hip and if (getenv("TF_DS_ATTN_SIDE")) |v| !std.mem.eql(u8, v, "0") else true,
         .engram_aio = if (getenv("TF_DS_ENGRAM_AIO")) |v| !std.mem.eql(u8, v, "0") else false,
         .pool = poolOf(o.context) catch |err| return if (err == error.PoolNeedsHip) err else error.BadPool,
         .context = o.context,
