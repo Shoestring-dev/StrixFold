@@ -160,6 +160,9 @@ pub const Options = struct {
 };
 
 pub const Model = struct {
+    /// What host readback Model.verify prepares right after round.forward (overlapped with drafter absorbMany).
+    pub const VerifyRead = enum { none, argmax, logits };
+
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
     io: std.Io,
@@ -238,9 +241,12 @@ pub const Model = struct {
     host_pos: []i64,
     ids64: []i64,
     vocab: usize,
-    logits: []f32, // round.max_rows rows of logits on the host
-    amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
-    amax_host: [round.max_rows]u32 = undefined,
+    logits: []f32, // round.max_rows rows of logits on the host (backed by pinned logits_buf)
+    logits_buf: ?gpu.HostBuffer = null, // pinned host logits buffer for async D2H overlapped with absorbMany
+    amax: u64, // u32 [round.max_rows]: device address of mapped amax_buf (roundArgmax)
+    amax_buf: ?gpu.HostBuffer = null, // mapped (HIP: coherent) host buffer written directly by argmaxRows
+    ev_head: ?gpu.Event = null, // recorded after round.forward + readback, before absorbMany
+    read_ready: VerifyRead = .none, // set by verify when ev_head completed argmax or logits readback
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -311,6 +317,10 @@ pub const Model = struct {
         if (m.index_rows != .off and (gpu.backend != .hip or o.world != 2)) return error.BadSetting;
         m.spans = .empty;
         m.img_buf = null;
+        m.logits_buf = null;
+        m.amax_buf = null;
+        m.ev_head = null;
+        m.read_ready = .none;
         m.host = std.heap.ArenaAllocator.init(gpa);
         errdefer m.host.deinit();
         const a = m.host.allocator();
@@ -584,7 +594,6 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
-        m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
@@ -652,7 +661,26 @@ pub const Model = struct {
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
-        m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.amax_buf = if (comptime gpu.backend == .hip)
+            try gpu.HostBuffer.allocFlags(d, round.max_rows * 4, .{ .mapped = true, .coherent = true })
+        else
+            try gpu.HostBuffer.allocMapped(d, round.max_rows * 4);
+        errdefer if (m.amax_buf) |*b| {
+            b.free();
+            m.amax_buf = null;
+        };
+        m.amax = try m.amax_buf.?.device();
+        m.ev_head = try gpu.Event.init(d, false);
+        errdefer if (m.ev_head) |*ev| {
+            ev.deinit();
+            m.ev_head = null;
+        };
+        m.logits_buf = try gpu.HostBuffer.alloc(d, round.max_rows * m.vocab * @sizeOf(f32));
+        errdefer if (m.logits_buf) |*b| {
+            b.free();
+            m.logits_buf = null;
+        };
+        m.logits = m.logits_buf.?.slice(f32);
         return m;
     }
 
@@ -660,6 +688,9 @@ pub const Model = struct {
         m.joinAhead();
         m.stream.synchronize() catch {};
         m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
+        if (m.ev_head) |*ev| ev.deinit();
+        if (m.amax_buf) |*b| b.free();
+        if (m.logits_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
@@ -1652,9 +1683,11 @@ pub const Model = struct {
     /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
-    /// overwrites them). absorb[i]: window i's stream drafts.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+    /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped argmax/logits readback.
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead) !void {
         const e = &m.eng;
+        const R = rows.ids.len;
+        m.read_ready = .none;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
@@ -1676,6 +1709,20 @@ pub const Model = struct {
                 m.clk_rounds += 1;
             }
         }
+        // `read` (non-profiling, not .none): the readback is enqueued before absorbMany; ev_head's sync overlaps it.
+        const overlap = !m.prof and read != .none and m.ev_head != null;
+        if (overlap) {
+            switch (read) {
+                .none => unreachable,
+                .argmax => try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax),
+                .logits => {
+                    const bytes = R * m.vocab * @sizeOf(f32);
+                    const dev: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.logits, .len = bytes };
+                    try dev.downloadAsync(0, m.logits_buf.?.bytes[0..bytes], m.stream.handle);
+                },
+            }
+            try m.ev_head.?.record(m.stream);
+        }
         const t1 = m.now();
         if (m.dr) |*dr| {
             const wins = rows.windows orelse return error.BadRound;
@@ -1688,10 +1735,15 @@ pub const Model = struct {
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
-        try m.stream.synchronize();
+        if (overlap) {
+            try m.ev_head.?.synchronize();
+        } else {
+            try m.stream.synchronize();
+        }
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
+        if (overlap) m.read_ready = read;
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
@@ -1732,14 +1784,20 @@ pub const Model = struct {
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
-        const d = m.ctx.d;
+        if (m.read_ready == .argmax) {
+            m.read_ready = .none;
+            return m.amax_buf.?.slice(u32)[0..R];
+        }
         try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
         try m.stream.synchronize();
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.amax_host[0..R]), m.amax);
-        return m.amax_host[0..R];
+        return m.amax_buf.?.slice(u32)[0..R];
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+        if (m.read_ready == .logits) {
+            m.read_ready = .none;
+            return m.logits[0 .. R * m.vocab];
+        }
         const d = m.ctx.d;
         try m.stream.synchronize();
         try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
