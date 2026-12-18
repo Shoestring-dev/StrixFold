@@ -66,8 +66,8 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 pub const chunk_rows = 2048;
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan;
-/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode.
-pub const frame_protocol = 8;
+/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode; 9 its want.
+pub const frame_protocol = 9;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
@@ -211,7 +211,7 @@ pub const Options = struct {
 
 pub const Model = struct {
     /// What host readback Model.verify prepares right after round.forward (overlapped with drafter absorbMany).
-    pub const VerifyRead = enum { none, argmax, logits };
+    pub const VerifyRead = enum { none, argmax, logits, candidates };
 
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
@@ -294,6 +294,8 @@ pub const Model = struct {
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host (backed by pinned logits_buf)
     logits_buf: ?gpu.HostBuffer = null, // pinned host logits buffer for async D2H overlapped with absorbMany
+    cand_buf: ?gpu.HostBuffer = null, // TF_DS_HEAD_ARGMAX sampled rows: the gathered candidates [world, R], pinned
+    cand_fell_back: bool = false, // a rank 0 half held a NaN among the first `want` values: the round ran the full path
     amax: u64, // u32 [round.max_rows]: device address of mapped amax_buf (roundArgmax)
     amax_buf: ?gpu.HostBuffer = null, // mapped (HIP: coherent) host buffer written directly by argmaxRows
     // TF_DS_HEAD_ARGMAX=check: argmaxRows on the full logits, compared with the halves' merge each round
@@ -780,6 +782,12 @@ pub const Model = struct {
             m.logits_buf = null;
         };
         m.logits = m.logits_buf.?.slice(f32);
+        m.cand_buf = try gpu.HostBuffer.alloc(d, round.max_rows * sp.world * round.cand_stride);
+        errdefer if (m.cand_buf) |*b| {
+            b.free();
+            m.cand_buf = null;
+        };
+        m.cand_fell_back = false;
         logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
@@ -792,6 +800,7 @@ pub const Model = struct {
         if (m.amax_buf) |*b| b.free();
         if (m.amax_ref_buf) |*b| b.free();
         if (m.logits_buf) |*b| b.free();
+        if (m.cand_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
         if (m.snap_spare) |*b| b.free();
         if (m.window_l) |*b| b.free();
@@ -1820,8 +1829,14 @@ pub const Model = struct {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
-        // TF_DS_HEAD_ARGMAX: off forces the full gather; check runs it beside the halves' merge when argmax was asked
-        m.rd.head = if (m.head_argmax == .off) .full else if (m.head_argmax == .check and head == .argmax) .check else head;
+        m.cand_fell_back = false;
+        // TF_DS_HEAD_ARGMAX: off forces the full gather; check runs each path beside its halves' merge
+        m.rd.head = if (m.head_argmax == .off) .full else switch (head) {
+            .argmax => if (m.head_argmax == .check) .check else .argmax,
+            .candidates => if (m.head_argmax == .check) .check_candidates else .candidates,
+            else => head,
+        };
+        m.rd.want = @intCast(@min(rows.want, std.math.maxInt(u8)));
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
@@ -1847,10 +1862,16 @@ pub const Model = struct {
             }
         }
         // `read` (non-profiling, not .none): the readback is enqueued before absorbMany; ev_head's sync overlaps it.
-        const overlap = !m.prof and read != .none and m.ev_head != null;
+        const cand = m.rd.head == .candidates or m.rd.head == .check_candidates;
+        const overlap = !m.prof and (read != .none or cand) and m.ev_head != null;
         if (overlap) {
+            if (cand) {
+                const bytes = R * e.world * round.cand_stride;
+                const dev: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.hcr, .len = bytes };
+                try dev.downloadAsync(0, m.cand_buf.?.bytes[0..bytes], m.stream.handle);
+            }
             switch (read) {
-                .none => unreachable,
+                .none, .candidates => {},
                 .argmax => if (m.rd.head == .full) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax), // (else the round's head wrote it)
                 .logits => {
                     const bytes = R * m.vocab * @sizeOf(f32);
@@ -1881,8 +1902,41 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
-        if (overlap) m.read_ready = read;
+        if (cand) {
+            // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
+            if (!overlap) {
+                const bytes = R * e.world * round.cand_stride;
+                try gpu.copyD2H(m.ctx.d, m.cand_buf.?.bytes[0..bytes], m.rd.hcr);
+            }
+            var flagged = false;
+            for (0..e.world) |k| {
+                for (0..R) |r| {
+                    if (round.candFlag(m.cand_buf.?.bytes, k, R, r) != 0) flagged = true;
+                }
+            }
+            if (flagged) {
+                m.cand_fell_back = true;
+                if (m.rd.head == .candidates) {
+                    try m.fullHeadGather(R);
+                } else if (!(overlap and read == .logits)) {
+                    try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logits);
+                }
+            }
+        }
+        if (overlap and read != .none) m.read_ready = read else if (m.cand_fell_back) m.read_ready = .logits;
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    /// TF_DS_HEAD_ARGMAX's sampled rows on a rank-0 NaN flag: this round's full head gather, then its rows on the host.
+    fn fullHeadGather(m: *Model, R: usize) !void {
+        const e = &m.eng;
+        if (e.world != 2) return error.NotPortedYet;
+        const hn = e.w.head.n;
+        const hl = e.sendOf(m.rd.hl, m.rd.hg, R * hn * @sizeOf(f32));
+        try e.gatherF32(hl, m.rd.hg, R * hn, .at(.round_head, e.w.layers.len));
+        for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
+        try m.stream.synchronize();
+        try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logits);
     }
 
     /// TF_DS_HEAD_ARGMAX=check: the halves' merged tokens against argmaxRows' on the full logits; a difference fatal.
@@ -1947,7 +2001,7 @@ pub const Model = struct {
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
-        if (m.rd.head != .full) return error.NoFullLogits; // (a greedy round nothing else reads took the halves' argmax)
+        if (m.rd.head != .full and m.rd.head != .check_candidates and !m.cand_fell_back) return error.NoFullLogits; // (the round's head took a halves' path and gathered no logits)
         if (m.read_ready == .logits) {
             m.read_ready = .none;
             return m.logits[0 .. R * m.vocab];
@@ -1958,9 +2012,25 @@ pub const Model = struct {
         return m.logits[0 .. R * m.vocab];
     }
 
+    /// TF_DS_HEAD_ARGMAX's sampled round candidates: the recv buffer [world, R] rows of round.cand_stride bytes.
+    pub fn roundCandidates(m: *Model, R: usize) ![]const u8 {
+        if (m.rd.head != .candidates and m.rd.head != .check_candidates) return error.NoCandidates;
+        return m.cand_buf.?.bytes[0 .. R * m.eng.world * round.cand_stride];
+    }
+
+    /// The round's effective head mode (TF_DS_HEAD_ARGMAX=off forces .full; =check runs both paths).
+    pub fn headMode(m: *const Model) round.HeadMode {
+        return m.rd.head;
+    }
+
+    /// Whether a candidate round's rank 0 half held a NaN in the first `want` values: verify ran the full gather.
+    pub fn headFellBack(m: *const Model) bool {
+        return m.cand_fell_back;
+    }
+
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
-        if (m.rd.head != .full) return error.NoFullLogits;
+        if (m.rd.head != .full and m.rd.head != .check_candidates and !m.cand_fell_back) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         const V = m.vocab;
