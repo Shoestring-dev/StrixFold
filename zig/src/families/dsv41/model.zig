@@ -609,7 +609,6 @@ pub const Model = struct {
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
         // the loop's shared-expert views (r5a) go through exl3_prefill.matmul: Chunk.init sizes its unpack workspace
         prompt.loop_r5a = loop_mode == .r5a;
-        if (std.c.getenv("TF_LOOP_TRACE")) |v| prompt.loop_trace = std.mem.eql(u8, std.mem.span(v), "1");
         errdefer prompt.loop_r5a = false;
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
@@ -1296,6 +1295,30 @@ pub const Model = struct {
     /// pass 1 restores them.
     const LoopAnchor = struct { sh: prompt.Shared = .{}, pending: bool = false };
 
+    /// The hipBLAS entry path for a loop turn: per tile of entry_tile_rows row-streams, entry_prep writes the
+    /// normalized [ns | na] fp32 rows, Sgemm [tile, 2D] @ A -> mid [tile, 128], Sgemm mid @ B -> delta [tile, D], then
+    /// entry_apply writes the bf16 output. The fp32 entry weights, normalized rows and stat arithmetic match
+    /// loop_ops.entry; the GEMMs' reduction order is hipBLAS's.
+    fn entryBlas(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, n: usize) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const d = c.hidden;
+        const hc = c.hc;
+        const ew = lp.entry orelse return error.NoLoopEntry;
+        const rs = n * hc;
+        var r0: usize = 0;
+        while (r0 < rs) : (r0 += loop_resident.entry_tile_rows) {
+            const tr = @min(loop_resident.entry_tile_rows, rs - r0);
+            const a_ptr = lp.anchor_h + r0 * d * 2;
+            const s_ptr = ch.h + r0 * d * 2;
+            const o_ptr = ch.h_alt + r0 * d * 2;
+            try loop_ops.entryPrep(&lp.k, e.s, a_ptr, s_ptr, lp.e_x, lp.e_stat, tr, d);
+            try e.blas.xTimesW(lp.e_x, ew.a, lp.e_mid, tr, 2 * d, loop_ops.entry_rank);
+            try e.blas.xTimesW(lp.e_mid, ew.b, lp.e_x, tr, loop_ops.entry_rank, d);
+            try loop_ops.entryApply(&lp.k, e.s, a_ptr, s_ptr, lp.e_stat, lp.e_x, ew.gs, ew.gm, o_ptr, tr, hc, d);
+        }
+    }
+
     /// The loop turn. Zero mode stashes/restores the anchor's pending MoE gather so pass 1 replays stock's fused path
     /// bit-exactly. R5-A posts the prelude/pass-0 gathers first, then enters pass 1 from the posted anchor and pass 0.
     fn loopTurn(m: *Model, lp: *loop_resident.Loop, ch: *prompt.Chunk, sh: *prompt.Shared, anchor: *LoopAnchor, pass_idx: u1) !void {
@@ -1341,14 +1364,12 @@ pub const Model = struct {
             }
             return;
         }
-        const ew = lp.entry orelse return error.NoLoopEntry;
-        prompt.tr(e, "entry_start");
-        try loop_ops.entry(&lp.k, e.s, lp.anchor_h, ch.h, ew, lp.e_mid, lp.e_stat, ch.h_alt, n, c.hc, c.hidden);
-        prompt.tr(e, "entry_done");
+        _ = lp.entry orelse return error.NoLoopEntry;
+        try entryBlas(m, lp, ch, n);
         // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference: after pass 0,
         // ch.h is s0 (the first recurrent state), not h0 (the prelude state). Depth 2's `first` and
         // `prev` references are both s0.
-        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, ch.h, lp.anchor_h, hb);
+        if (lp.cdActive()) try gpu.copyD2DAsync(e.d, e.s.handle, lp.anchor_h, ch.h, hb);
         std.mem.swap(u64, &ch.h, &ch.h_alt);
     }
 
@@ -1400,9 +1421,7 @@ pub const Model = struct {
                     try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
                     ch.pending = false;
                 }
-                prompt.tr(e, "cd_start");
                 try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
-                prompt.tr(e, "cd_done");
             }
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1444,19 +1463,14 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .mix_attn);
             const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
             try prompt.attentionLo(e, ch, &m.view, &shared, li, ring, floor, kv_done != null and kv_done.? == li, v.lora, &lx);
-            prompt.tr(e, "attn_done");
             if (pt) |t| try t.mark(m.stream, .attn);
             if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
-            prompt.tr(e, "gather_a");
             if (pt) |t| try t.mark(m.stream, .gather_a);
             try prompt.ffnMixesWorld(e, ch, li, ch.attn_world);
-            prompt.tr(e, "mix_ffn");
             if (pt) |t| try t.mark(m.stream, .mix_ffn);
             try prompt.moeLora(e, ch, li, v.lora, &lx);
-            prompt.tr(e, "moe_done");
             if (pt) |t| try t.mark(m.stream, .moe);
             try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
-            prompt.tr(e, "gather_m");
             if (pt) |t| try t.mark(m.stream, .gather_m);
             prompt.endLayer(ch);
         }
@@ -1855,9 +1869,7 @@ pub const Model = struct {
                         try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
                         ch.pending = false;
                     }
-                    prompt.tr(e, "cd_start");
                     try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
-                    prompt.tr(e, "cd_done");
                 }
                 try prompt.attnMixes(e, ch, li);
                 if (taps and v.pass == 0) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);

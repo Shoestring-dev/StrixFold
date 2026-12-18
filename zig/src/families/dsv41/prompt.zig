@@ -218,16 +218,9 @@ pub fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
 /// When the loop path is active (r5a), Chunk.init also sizes ws.w/ws.h for the experts-table shared expert's k2
 /// when the kit has no exl3.gemm for it (loopSharedTotal calls exl3_prefill.matmul on the shared views).
 pub var loop_r5a = false;
-/// Fault bisect aid: print + synchronize after each loop op (TF_LOOP_TRACE=1; env must reach the rank).
-pub var loop_trace = false;
 pub var grouped_slot: usize = 0;
 pub var grouped_pdl = true;
 pub var grouped_pdl_gate = false;
-pub fn tr(e: *const Engine, what: []const u8) void {
-    if (!loop_trace) return;
-    std.debug.print("ltrace: {s}\n", .{what});
-    e.s.synchronize() catch {};
-}
 pub const Chunk = struct {
     cap: usize,
     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
@@ -1287,11 +1280,13 @@ pub fn loopAttnIn(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, 
         const f = &l.fused;
         if (rows >= loop_lora.fused_min_rows) {
             // fused BF16 (prompt chunks): t [rows, 2r] bf16 = x @ in_a^T ([2r, D]); qa += t[:, 0:r] @ wq_a_b^T ;
-            // ykv += t[:, r:2r] @ wkv_b^T
-            try e.blas.gemmBf16OutBf16(f.in_a, x, ldx, lx.t, 2 * r, rows, c.hidden, 2 * r, false);
-            try e.blas.gemmBf16OutBf16(f.wq_a_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, qa, ld_qa, rows, r, c.q_lora, true);
-            try e.blas.gemmBf16OutBf16(f.wkv_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, ykv, ld_kv, rows, r, c.head_dim, true);
-            return;
+            // ykv += t[:, r:2r] @ wkv_b^T (HIP hipBLAS only; non-HIP falls through to the loop kernels)
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.in_a, x, ldx, lx.t, 2 * r, rows, c.hidden, 2 * r, false);
+                try e.blas.gemmBf16OutBf16(f.wq_a_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, qa, ld_qa, rows, r, c.q_lora, true);
+                try e.blas.gemmBf16OutBf16(f.wkv_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, ykv, ld_kv, rows, r, c.head_dim, true);
+                return;
+            }
         }
         if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = ldx, .x_kind = .bf16, .a = f.in_a, .a_kind = .bf16_t, .k = c.hidden, .c = 32, .t = lx.t, .rows = rows });
@@ -1312,9 +1307,11 @@ pub fn loopWqB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
     if (lx.fused) {
         const f = &l.fused;
         if (rows >= loop_lora.fused_min_rows) {
-            try e.blas.gemmBf16OutBf16(f.wq_b.a, qr, ld_qr, lx.t, r, rows, f.wq_b.k, r, false);
-            try e.blas.gemmBf16OutBf16(f.wq_b.b, lx.t, r, q, ld_q, rows, r, f.wq_b.n, true);
-            return;
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.wq_b.a, qr, ld_qr, lx.t, r, rows, f.wq_b.k, r, false);
+                try e.blas.gemmBf16OutBf16(f.wq_b.b, lx.t, r, q, ld_q, rows, r, f.wq_b.n, true);
+                return;
+            }
         }
         if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = qr, .ldx = ld_qr, .x_kind = .bf16, .a = f.wq_b.a, .a_kind = .bf16_t, .k = f.wq_b.k, .c = r, .t = lx.t, .rows = rows });
@@ -1334,9 +1331,11 @@ pub fn loopWoA(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
         const f = &l.fused;
         if (rows >= loop_lora.fused_min_rows) {
             // two strided-batched GEMMs over the groups: t_g [rows, r] = o_g @ wo_a_a_g^T ; u_g += t_g @ wo_a_b_g^T
-            try e.blas.gemmBf16StridedBatched(f.wo_a_a, r * gk, o, ld_o, gk, lx.t, r, rows * r, rows, gk, r, groups, false);
-            try e.blas.gemmBf16StridedBatched(f.wo_a_b, o_rank * r, lx.t, r, rows * r, u, uw, o_rank, rows, r, o_rank, groups, true);
-            return;
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16StridedBatched(f.wo_a_a, r * gk, o, ld_o, gk, lx.t, r, rows * r, rows, gk, r, groups, false);
+                try e.blas.gemmBf16StridedBatched(f.wo_a_b, o_rank * r, lx.t, r, rows * r, u, uw, o_rank, rows, r, o_rank, groups, true);
+                return;
+            }
         }
         if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = o, .ldx = ld_o, .x_kind = .bf16, .a = f.wo_a_a, .a_kind = .bf16_t, .k = gk, .c = r, .t = lx.t, .rows = rows, .groups = groups, .x_gstride = gk, .a_gstride = gk * r });
@@ -1356,9 +1355,11 @@ pub fn loopWoB(e: *const Engine, ch: *const Chunk, lx: *const loop_lora.Ctx, l: 
     if (lx.fused) {
         const f = &l.fused;
         if (rows >= loop_lora.fused_min_rows) {
-            try e.blas.gemmBf16OutBf16(f.wo_b.a, u, uw, lx.t, r, rows, f.wo_b.k, r, false);
-            try e.blas.gemmBf16(f.wo_b.b, lx.t, r, out, d, rows, r, d, true); // fp32 out (the row-parallel partial)
-            return;
+            if (comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16OutBf16(f.wo_b.a, u, uw, lx.t, r, rows, f.wo_b.k, r, false);
+                try e.blas.gemmBf16(f.wo_b.b, lx.t, r, out, d, rows, r, d, true); // fp32 out (the row-parallel partial)
+                return;
+            }
         }
         if (lx.decode_bf16) {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = u, .ldx = uw, .x_kind = .bf16, .a = f.wo_b.a, .a_kind = .bf16_t, .k = f.wo_b.k, .c = r, .t = lx.t, .rows = rows });
@@ -1761,14 +1762,11 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     const d = c.hidden;
     const sl = e.slots();
     if (two2d(e) != null) return error.LoopNeedsTp2;
-    tr(e, "moe_entry");
     const shared_id = (lay.experts.count + 15) / 16 * 16;
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
-        tr(e, "moe_gate");
         try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
-        tr(e, "moe_route");
     } else {
         if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) {
             try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
@@ -1780,17 +1778,13 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
-    tr(e, "moe_spans");
     // The routed table holds no out-of-range shared slot: compact the routed slots alone for the prompt/decode experts
     // (the shared expert is computed separately below; its slot id 400 would make the expert kernels read past E).
     try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
-    tr(e, "moe_compact");
     const rslots = c.top_k;
     var xs = ch.xs;
     xs.slots = rslots;
-    tr(e, "moe_shared_start");
     const shared_add = try loopSharedTotal(e, ch, ch.x, n, l, lx);
-    tr(e, "moe_shared_done");
     const add = shared_add;
     // the routed experts over the routed slots alone (sl - 1), then the loop's shared contribution added in the
     // combine (add = sh_out, store_y false: no unrouted slot adds anything). PR96's decode path carries both args
@@ -1802,7 +1796,6 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     } else {
         try exl3_experts.decodeOpts(e.ex, e.s, lay.experts, xsd, ch.x, d, ch.pick_r, ch.wts_r, ch.moeOut(e), n, c.swiglu_limit, add, false);
     }
-    tr(e, "moe_experts");
     if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
 }
 
@@ -1842,7 +1835,6 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
     const pa_ = if (ch.pa != 0) ch.pa else lx.sh_tmp_u;
     if (pm_ == 0 or pa_ == 0) return error.LoopNoSharedScratch;
     const gemv = n < loop_lora.fused_min_rows;
-    tr(e, "sh_gate");
     if (gemv and sh.dense == 0 and sh3.dense == 0) {
         try loopGemm(e, ch, n, &.{ sh, sh3 }, &.{ x, x }, &.{ d, d }, &.{ pm_, pa_ }, &.{ il, il }, &.{ .f32, .f32 }, &.{ lx.sh_cnt_g, lx.sh_cnt_u });
     } else {
@@ -1853,7 +1845,6 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
         } else {
             try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh, x, .bf16, d, pm_, .fp32, il, n);
         }
-        tr(e, "sh_gate_done");
         if (sh3.dense != 0) {
             try mmRows(e, ch, n, sh3, x, d, pa_, .fp32, il);
         } else if (gemv) {
@@ -1862,37 +1853,26 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
             try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh3, x, .bf16, d, pa_, .fp32, il, n);
         }
     }
-    tr(e, "sh_up_done");
     if (l.sh_a != 0 or l.fused.sh_a != 0) {
         const r = loop_ops.lora_rank;
-        if (lx.fused and n >= loop_lora.fused_min_rows) {
+        if ((comptime gpu.backend == .hip) and lx.fused and n >= loop_lora.fused_min_rows) {
             const f = &l.fused;
             try e.blas.gemmBf16OutBf16(f.sh_a, x, d, lx.t, 2 * r, n, d, 2 * r, false);
-            tr(e, "sh_lora_a");
             try e.blas.gemmBf16(f.w1_b, loop_ops.packedHalfBf16(lx.t, 0), 2 * r, pm_, il, n, r, il, true);
-            tr(e, "sh_lora_w1");
             try e.blas.gemmBf16(f.w3_b, loop_ops.packedHalfBf16(lx.t, 1), 2 * r, pa_, il, n, r, il, true);
-            tr(e, "sh_lora_w3");
         } else if (lx.fused and lx.decode_bf16) {
             const f = &l.fused;
             try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = f.sh_a, .a_kind = .bf16_t, .k = d, .c = 32, .t = lx.t, .rows = n });
-            tr(e, "sh_lora_a");
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = f.w1_b, .b_kind = .bf16_t, .n = il, .scale = lx.scale, .out = pm_, .ldo = il, .out_kind = .f32, .rows = n });
-            tr(e, "sh_lora_w1");
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = f.w3_b, .b_kind = .bf16_t, .n = il, .scale = lx.scale, .out = pa_, .ldo = il, .out_kind = .f32, .rows = n });
-            tr(e, "sh_lora_w3");
         } else {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = x, .ldx = d, .x_kind = .bf16, .a = l.sh_a, .a_kind = .f32_t, .k = d, .c = 32, .t = lx.t, .rows = n });
-            tr(e, "sh_lora_a");
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 0), .t_ld = 32, .b = l.w1_b, .n = il, .scale = lx.scale, .out = pm_, .ldo = il, .out_kind = .f32, .rows = n });
-            tr(e, "sh_lora_w1");
             try loop_ops.loraB(&lx.k, e.s, .{ .t = loop_ops.packedHalf(lx.t, 1), .t_ld = 32, .b = l.w3_b, .n = il, .scale = lx.scale, .out = pa_, .ldo = il, .out_kind = .f32, .rows = n });
-            tr(e, "sh_lora_w3");
         }
     }
     const dk = e.dk orelse return error.NoDenseKernels;
     try dense.swiglu(dk, e.s, pm_, pa_, il, lx.sh_hh, il, n, il, c.swiglu_limit);
-    tr(e, "sh_swiglu");
     if (sh2.dense != 0) {
         try mmRows(e, ch, n, sh2, lx.sh_hh, il, lx.sh_out, .fp32, d);
     } else if (gemv) {
@@ -1900,23 +1880,19 @@ pub fn loopSharedTotal(e: *const Engine, ch: *const Chunk, x: u64, n: usize, l: 
     } else {
         try exl3_prefill.matmulShared(e.pf, e.t, ch.ws, sh2, lx.sh_hh, .bf16, il, lx.sh_out, .fp32, d, n);
     }
-    tr(e, "sh_down");
     if (l.w2.a != 0 or l.fused.w2.a != 0) {
         const r = loop_ops.lora_rank;
-        if (lx.fused and n >= loop_lora.fused_min_rows) {
+        if ((comptime gpu.backend == .hip) and lx.fused and n >= loop_lora.fused_min_rows) {
             const f = &l.fused;
             try e.blas.gemmBf16OutBf16(f.w2.a, lx.sh_hh, il, lx.t, r, n, f.w2.k, r, false);
             try e.blas.gemmBf16(f.w2.b, lx.t, r, lx.sh_out, d, n, r, d, true);
-            tr(e, "sh_lora_down");
         } else if (lx.fused and lx.decode_bf16) {
             const f = &l.fused;
             try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = f.w2.a, .a_kind = .bf16_t, .k = f.w2.k, .c = r, .t = lx.t, .rows = n });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = f.w2.b, .b_kind = .bf16_t, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
-            tr(e, "lora_down");
         } else {
             try loop_ops.loraA(&lx.k, e.s, .{ .x = lx.sh_hh, .ldx = il, .x_kind = .bf16, .a = l.w2.a, .a_kind = .f32_t, .k = l.w2.k, .c = r, .t = lx.t, .rows = n });
             try loop_ops.loraB(&lx.k, e.s, .{ .t = lx.t, .t_ld = r, .b = l.w2.b, .n = d, .scale = lx.scale, .out = lx.sh_out, .ldo = d, .out_kind = .f32, .rows = n });
-            tr(e, "sh_lora_down");
         }
     }
     return lx.sh_out;
