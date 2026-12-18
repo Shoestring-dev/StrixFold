@@ -10,6 +10,11 @@ const lr = @import("loop_reference.zig");
 pub const lora_rank = 16;
 pub const entry_rank = 128;
 pub const max_entry_d = 5120;
+/// Columns of lora_a's output a workgroup computes: the grid's z dimension splits C (16 or 32) into 8 or 16 tiles,
+/// filling the CUs at decode's small row counts with the same per-column reduction order.
+pub const lora_a_cols = 2;
+/// Rows of lora_b a workgroup tiles while reading B once per output column (bit-exact per-row FMA order).
+pub const lora_b_rows = 8;
 
 /// The t of a packed [A1 | A2] lora_a (C = 32): half 0 -> A1's rank columns, half 1 -> A2's; read with t_ld = 32.
 pub fn packedHalf(t: u64, half: u1) u64 {
@@ -23,6 +28,9 @@ pub fn packedHalfBf16(t: u64, half: u1) u64 {
 
 pub const XKind = enum(i32) { bf16 = 0, f32 = 1 };
 pub const OutKind = enum(i32) { bf16 = 0, f32 = 1, local_bf16 = 2 };
+/// A LoRA operand's layout: f32 A [k, c] / B [r, n] (the reference upload), or the fused path's transposed bf16
+/// A^T [c, k] / pre-scaled B^T [n, r] (the same buffers hipBLAS reads: one upload serves both paths).
+pub const WKind = enum(i32) { f32 = 0, bf16_t = 1, f32_t = 2 };
 
 /// Field-for-field parameter lists of loop.hip's extern "C" kernels (u64: a device address).
 pub const params = struct {
@@ -38,6 +46,7 @@ pub const params = struct {
         g: i32,
         x_gstride: i64,
         a_gstride: i64,
+        a_kind: i32,
     };
     pub const LoraB = extern struct {
         t: u64,
@@ -53,6 +62,7 @@ pub const params = struct {
         t_gstride: i64,
         b_gstride: i64,
         o_gstride: i64,
+        b_kind: i32,
     };
     pub const EntryMid = extern struct {
         anchor: u64,
@@ -115,6 +125,7 @@ pub const LoraA = struct {
     groups: usize = 1,
     x_gstride: usize = 0,
     a_gstride: usize = 0,
+    a_kind: WKind = .f32,
 };
 
 pub const LoraB = struct {
@@ -131,6 +142,7 @@ pub const LoraB = struct {
     t_gstride: usize = 0,
     b_gstride: usize = 0,
     o_gstride: usize = 0,
+    b_kind: WKind = .f32,
 };
 
 pub const EntryW = struct { gs: u64, gm: u64, a: u64, b: u64 };
@@ -143,7 +155,7 @@ fn i64v(v: usize) !i64 {
     return if (v <= std.math.maxInt(i64)) @intCast(v) else error.LoopShape;
 }
 
-/// tf_ds_loop_lora_a: grid (ceil(rows / 4), groups), block 256.
+/// tf_ds_loop_lora_a: grid (ceil(rows / 4), groups, C / lora_a_cols), block 256.
 pub fn loraA(k: *const Kernels, s: gpu.Stream, p: LoraA) !void {
     if (p.rows == 0) return;
     if (p.c != 16 and p.c != 32) return error.BadLoraColumns;
@@ -160,13 +172,14 @@ pub fn loraA(k: *const Kernels, s: gpu.Stream, p: LoraA) !void {
     a.add(try i32v(p.groups));
     a.add(try i64v(p.x_gstride));
     a.add(try i64v(p.a_gstride));
-    try gpu.launch.launch(k.lora_a, .{ .grid = .{ .x = @intCast((p.rows + 3) / 4), .y = @intCast(p.groups) }, .block = .{ .x = 256 } }, s, &a);
+    a.add(@as(i32, @backingInt(p.a_kind)));
+    try gpu.launch.launch(k.lora_a, .{ .grid = .{ .x = @intCast((p.rows + 3) / 4), .y = @intCast(p.groups), .z = @intCast(p.c / lora_a_cols) }, .block = .{ .x = 256 } }, s, &a);
 }
 
-/// tf_ds_loop_lora_b: grid (ceil(n / 256), rows, groups), block 256.
+/// tf_ds_loop_lora_b: grid (ceil(n / 256), ceil(rows / lora_b_rows), groups), block 256.
 pub fn loraB(k: *const Kernels, s: gpu.Stream, p: LoraB) !void {
     if (p.rows == 0) return;
-    if (p.rows > 65535 or p.groups == 0 or p.groups > 65535 or p.n == 0) return error.LoopShape;
+    if ((p.rows + lora_b_rows - 1) / lora_b_rows > 65535 or p.groups == 0 or p.groups > 65535 or p.n == 0) return error.LoopShape;
     if (p.t_ld < lora_rank) return error.LoopShape;
     var a: gpu.Args = .{};
     a.add(p.t);
@@ -182,7 +195,8 @@ pub fn loraB(k: *const Kernels, s: gpu.Stream, p: LoraB) !void {
     a.add(try i64v(p.t_gstride));
     a.add(try i64v(p.b_gstride));
     a.add(try i64v(p.o_gstride));
-    try gpu.launch.launch(k.lora_b, .{ .grid = .{ .x = @intCast((p.n + 255) / 256), .y = @intCast(p.rows), .z = @intCast(p.groups) }, .block = .{ .x = 256 } }, s, &a);
+    a.add(@as(i32, @backingInt(p.b_kind)));
+    try gpu.launch.launch(k.lora_b, .{ .grid = .{ .x = @intCast((p.n + 255) / 256), .y = @intCast((p.rows + lora_b_rows - 1) / lora_b_rows), .z = @intCast(p.groups) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// tf_ds_loop_entry_mid over `rs = rows * hc` row-streams: grid rs, block 128.
