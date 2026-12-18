@@ -155,6 +155,8 @@ const Host = struct {
     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
     cache_images: bool = false, // the family resumes and keeps prompts with images (its pass keys them by picture)
+    reply_rows: u32 = 0, // the row step at which the family keeps states inside replies (0: prompt states only)
+    reply_grid: u32 = 0, // the step of those it keeps past the newest two (LaneHost.reply_grid)
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
 
     fn close(p: *anyopaque) void {
@@ -209,6 +211,8 @@ const Host = struct {
         h.host.disk = disk;
         if (h.cache) |*store| h.host.cache = store;
         h.host.cache_images = h.cache != null and h.cache_images;
+        h.host.reply_rows = if (h.cache != null) h.reply_rows else 0;
+        h.host.reply_grid = h.reply_grid;
         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true };
         try h.host.start();
     }
@@ -397,6 +401,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
             h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop, .resumes = if (@hasField(@TypeOf(sn), "resumes")) sn.resumes else null, .live = if (@hasField(@TypeOf(sn), "live")) sn.live else null };
             h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);
             h.cache_images = @hasField(@TypeOf(loaded), "cache_images") and loaded.cache_images;
+            h.reply_rows = if (@hasField(@TypeOf(loaded), "reply_rows")) loaded.reply_rows else 0;
+            h.reply_grid = if (@hasField(@TypeOf(loaded), "reply_grid")) loaded.reply_grid else 0;
         }
     };
     // text only on HIP (D13): the family hands no vision hook, so the server refuses image parts

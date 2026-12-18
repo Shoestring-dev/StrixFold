@@ -83,6 +83,8 @@ pub const Reuse = struct {
     at: u32 = 0,
     marks: []const u32 = &.{}, // ascending: the pass cuts a chunk at each and calls `hook` there
     hook: ?MarkHook = null,
+    reply_rows: u32 = 0, // > 0: states are kept inside the reply too, at multiples of it (`reply_hook`)
+    reply_hook: ?MarkHook = null,
 };
 
 /// Called between prompt chunks, the pass standing at `at` (the GPU done with the chunk that ends there).
@@ -198,6 +200,7 @@ pub const Stream = struct {
     cache_spans: []const image_key.KeySpan = &.{},
     structure: ?Structure = null,
     cached: u32 = 0, // prompt tokens the backend restored from `reuse` (its prompt pass started there)
+    reply_at: u64 = 0, // the last multiple of reuse.reply_rows the cache reached (at first the prompt's)
     reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
     context: std.ArrayList(u32) = .empty,
     pending: ?u32 = null,
@@ -257,8 +260,19 @@ pub const Stream = struct {
             .cache_spans = spec.cache_spans,
             .structure = spec.structure,
         };
+        if (s.reuse.reply_rows > 0) s.reply_at = s.prompt_len / s.reuse.reply_rows * s.reuse.reply_rows;
         try s.context.appendSlice(gpa, spec.prompt);
         return s;
+    }
+
+    /// The round reached a multiple of reply_rows: the reply hook, in that round only (DeepSeek's rings hold few rows).
+    pub fn replyMark(s: *Stream) void {
+        const hook = s.reuse.reply_hook orelse return;
+        if (s.reuse.reply_rows == 0) return;
+        const at = s.cache_len / s.reuse.reply_rows * s.reuse.reply_rows;
+        if (at <= s.reply_at) return;
+        s.reply_at = at;
+        hook.at(hook.ptr, s, @intCast(at));
     }
 
     pub fn deinit(s: *Stream, gpa: Allocator) void {

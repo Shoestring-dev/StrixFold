@@ -328,6 +328,14 @@ A new conversation that starts with the same system text and tools resumes that 
 2,048-token boundary. When the pair's context pool fills, the least recently used kept states give up their room first,
 and a conversation whose state went is read from the start.
 
+By default states are kept only while a prompt is read, so the next turn reads the previous reply again. `REPLY_STATES=1`
+in `serve.conf` (off as shipped; it needs `PROMPT_CACHE_GIB` above 0) also keeps states inside replies, every 128 tokens
+(a conversation holds its newest two and the ones at 2,048-token boundaries), so the next turn re-reads little of the
+previous reply. The client must send the reply back unchanged, its thinking and tool calls included: a state is used
+only when its tokens are an exact prefix of the new prompt. With thinking on and no tools in the request, the chat
+template leaves earlier thinking out, so such a chat gains nothing. It is not bit-exact: a reply can differ depending on
+whether its conversation resumed from such a state.
+
 The chat template (`tools/dsv41-hip/assets/chat_template.jinja`) writes the prompt in this order:
 
 1. the start token and the system marker;

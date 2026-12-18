@@ -276,6 +276,58 @@ test "eviction frees a conversation's superseded state first, then the oldest; a
     try std.testing.expectEqual(s.entries.items.len, f.live);
 }
 
+test "states inside a reply supersede only each other: the history that a turn without that reply resumes stays" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 330); // fake bytes: 100 + at; three states at most
+    defer s.deinit();
+    const other = [_]u32{ 5, 5, 5, 5 };
+    _ = f.pass(&s, &other, try s.begin(a, &other, 3, &.{}, &.{}, null));
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }; // a prompt of 6, then its reply
+    _ = f.pass(&s, ids[0..6], try s.begin(a, ids[0..6], 4, &.{}, &.{}, null));
+    for ([_]u32{ 8, 10, 12 }) |at| {
+        f.at = at; // the family's live state as the round that reached `at` leaves it
+        f.sum = 0;
+        for (ids[0..at]) |t| f.sum = f.sum *% 31 +% t;
+        try std.testing.expect(s.keepReply(ids[0..at], &.{}, null, &.{}, 2, 0));
+    }
+    // each took the room of the one before it: never the history's, nor the other conversation's
+    try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 2), s.counts.evicted);
+    try std.testing.expectEqual(@as(u32, 3), s.find(&other, &.{}).?.at);
+    try std.testing.expectEqual(@as(u32, 12), s.find(&(ids ++ .{13}), &.{}).?.at);
+    try std.testing.expectEqual(@as(u32, 4), s.find(&.{ 1, 2, 3, 4, 9, 9 }, &.{}).?.at); // the reply not sent back
+    try std.testing.expect(s.held <= s.budget);
+}
+
+test "a conversation holds its newest two reply states and those on the grid; another's and its history stay" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 1 << 20);
+    defer s.deinit();
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 };
+    _ = f.pass(&s, ids[0..6], try s.begin(a, ids[0..6], 5, &.{}, &.{}, null)); // the history, off the grid too
+    const other = [_]u32{ 1, 2, 3, 4, 5, 6, 9, 9, 9, 9 }; // it parts from this conversation inside its reply
+    for ([_][]const u32{ other[0..10], ids[0..8], ids[0..10], ids[0..12], ids[0..14], ids[0..16], ids[0..18], ids[0..20], ids[0..22] }) |key| {
+        f.at = @intCast(key.len);
+        f.sum = 0;
+        for (key) |t| f.sum = f.sum *% 31 +% t;
+        try std.testing.expect(s.keepReply(key, &.{}, null, &.{}, 2, 8));
+    }
+    const want = [_]u32{ 5, 10, 8, 16, 20, 22 };
+    try std.testing.expectEqual(want.len, s.entries.items.len);
+    for (want, s.entries.items) |at, e| try std.testing.expectEqual(at, e.at);
+    try std.testing.expectEqual(want.len, f.live); // the others' storage is free
+    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted); // (no budget made room)
+    try std.testing.expectEqual(@as(u32, 10), s.find(&(other ++ .{1}), &.{}).?.at);
+}
+
 test "a failed copy keeps nothing and a failed restore prefills from the start" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);

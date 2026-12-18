@@ -125,6 +125,30 @@ pub fn imageRowsFrom(v: ?[]const u8, hip: bool) error{ BadImageTokens, ImageToke
     return n;
 }
 
+/// The rows between states kept inside replies: the window, so a pass that resumes one begins with 128 rows at least.
+pub const reply_rows = 128;
+
+comptime {
+    std.debug.assert(chunk_rows % reply_rows == 0 and reply_rows % 4 == 0); // (4: the compressor's groups)
+}
+
+/// What TF_DS_REPLY_STATES takes, for a start that refuses its value (either rank).
+pub const reply_states_help = "TF_DS_REPLY_STATES: 0 or empty (prompt states only) or 1 (states inside replies too), the same on both ranks";
+
+/// Options.reply_states from TF_DS_REPLY_STATES: unset, empty or "0" off, "1" on.
+pub fn replyStatesFrom(v: ?[]const u8) error{BadReplyStates}!bool {
+    const t = v orelse return false;
+    if (t.len == 0 or std.mem.eql(u8, t, "0")) return false;
+    if (std.mem.eql(u8, t, "1")) return true;
+    return error.BadReplyStates;
+}
+
+test "TF_DS_REPLY_STATES: unset, empty and 0 are off, 1 is on, anything else is refused" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try replyStatesFrom(v));
+    try std.testing.expect(try replyStatesFrom("1"));
+    for ([_][]const u8{ "2", "on", " 1", "01" }) |v| try std.testing.expectError(error.BadReplyStates, replyStatesFrom(v));
+}
+
 test "TF_DS_IMAGE_TOKENS: 4096 unless set, 1024 .. 65536, and only on HIP" {
     try std.testing.expectEqual(@as(usize, 4096), try imageRowsFrom(null, true));
     try std.testing.expectEqual(@as(usize, 4096), try imageRowsFrom(null, false));
@@ -171,6 +195,7 @@ pub const Options = struct {
     open_coll: ?coll.Open = null, // the collectives' transport (HIP: w-link's TCP; null on CUDA: NCCL over the links)
     hip_kit: ?[]const u8 = null, // HIP: the AMD kit (manifest.json); null: kit_dir/hip
     disk: bool = false, // sf-disk on (disk.zig): the handshake's plan says " disk=1", so both ranks must agree
+    reply_states: bool = false, // prompt states kept inside replies too (TF_DS_REPLY_STATES; the plan's " reply_states=1")
 };
 
 pub const Model = struct {
@@ -283,6 +308,8 @@ pub const Model = struct {
     // the filling prompt's image spans and their rows (setImages; cleared by fillBegin)
     spans: std.ArrayList(prompt.Span) = .empty,
     img_buf: ?gpu.DeviceBuffer = null,
+    snap_spare: ?gpu.DeviceBuffer = null, // a dropped kept state's buffer for the next one (snapTake; reply states only)
+    snap_reuse: bool = false, // Options.reply_states
     image_rows: usize = image_rows_default, // Options.image_rows (imageRowsCap)
     // profiling (lanes' --profile): the last round's forward and absorb, synchronized apart (ns)
     prof: bool = false,
@@ -336,6 +363,7 @@ pub const Model = struct {
         m.amax_buf = null;
         m.ev_head = null;
         m.read_ready = .none;
+        m.snap_spare = null;
         m.host = std.heap.ArenaAllocator.init(gpa);
         errdefer m.host.deinit();
         const a = m.host.allocator();
@@ -401,6 +429,7 @@ pub const Model = struct {
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
         m.image_rows = o.image_rows;
+        m.snap_reuse = o.reply_states;
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
         m.window_l = null;
         m.window_g = null;
@@ -461,7 +490,7 @@ pub const Model = struct {
         m.fan = try fan_mod.Fan.open(io, o.master, o.port, o.rank, o.world);
         errdefer m.fan.close();
         if (o.open_coll) |open_coll| {
-            var plan: [512]u8 = undefined;
+            var plan: [plan_text_max]u8 = undefined;
             const id = try m.identity(o, &plan);
             m.plan_text = try a.dupe(u8, id.plan);
             m.coll = try open_coll(gpa, io, ctx, if (gpu.backend == .hip) m.kit else null, &m.fan, &id);
@@ -726,6 +755,7 @@ pub const Model = struct {
         if (m.amax_buf) |*b| b.free();
         if (m.logits_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
+        if (m.snap_spare) |*b| b.free();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
         m.spans.deinit(m.gpa);
@@ -823,6 +853,7 @@ pub const Model = struct {
             .index_rows = m.index_rows,
             .index_min_keys = m.index_min_keys,
             .engram_pipe = m.engram_pipe,
+            .reply_states = o.reply_states,
         });
         return id;
     }
@@ -852,12 +883,15 @@ pub const Model = struct {
         disk: bool, // sf-disk: " disk=1" at the end, only when on (the text is the stock one when off)
         edit: []const u8 = "", // TF_DS_EDIT's file by its hash: " edit=<16 hex>" at the end, only when set
         hc_inline: bool = false, // TF_DS_HC_INLINE (tri_hc.inline_mix): " hc_inline=1" after edit=, only when on
-        image_rows: usize = image_rows_default, // " image_tokens=N" last, only when not the default
+        image_rows: usize = image_rows_default, // " image_tokens=N" after hc_inline=, only when not the default
         index_rows: index_rows.Mode = .off,
         index_min_keys: usize = index_rows.default_min_keys,
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
+        reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" last, only when on
     };
+
+    pub const plan_text_max = 640; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -870,13 +904,14 @@ pub const Model = struct {
             try std.fmt.bufPrint(&mk_buf, " prefill_index_min_keys={d}", .{p.index_min_keys})
         else
             "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
+            if (p.reply_states) " reply_states=1" else "",
         });
     }
 
@@ -998,6 +1033,19 @@ pub const Model = struct {
             if (sc != 0) n += pb;
         }
         return n;
+    }
+
+    /// A kept state's buffer: with reply states the last dropped one (a free mid-decode waits for the device).
+    pub fn snapTake(m: *Model) !gpu.DeviceBuffer {
+        if (m.snap_spare) |b| {
+            m.snap_spare = null;
+            return b;
+        }
+        return gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
+    }
+
+    pub fn snapGive(m: *Model, b: *gpu.DeviceBuffer) void {
+        if (m.snap_reuse and m.snap_spare == null) m.snap_spare = b.* else b.free();
     }
 
     /// Slot `slot`'s own state into `buf` (save: true) or back from it, in the stream's order (no wait): with the
@@ -1908,6 +1956,20 @@ test "the handshake names what orders a prompt chunk's gathers: split, zip, chun
     for ([_][]const u8{ "0", "1024", "3072", "8192", "abc" }) |v| try std.testing.expectError(error.BadSetting, prefillChunkFrom(v));
 }
 
+test "with reply states a dropped kept state's buffer serves the next one; without them it is freed" {
+    var m: Model = undefined;
+    m.snap_spare = null;
+    m.snap_reuse = true;
+    var b: gpu.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 }; // (address 0: a free calls no driver)
+    m.snapGive(&b);
+    try std.testing.expect(m.snap_spare != null);
+    const again = try m.snapTake();
+    try std.testing.expect(again.len == 0 and m.snap_spare == null);
+    m.snap_reuse = false;
+    m.snapGive(&b);
+    try std.testing.expect(m.snap_spare == null);
+}
+
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
@@ -1940,7 +2002,47 @@ test "the handshake's plan text is the stock one with sf-disk off, and says disk
     p.disk = false;
     p.edit = "";
     try std.testing.expectEqualStrings(stock ++ " image_tokens=32768", try Model.planText(&buf, p));
+    // states kept inside replies come after it, only when on
+    p.reply_states = true;
+    try std.testing.expectEqualStrings(stock ++ " image_tokens=32768 reply_states=1", try Model.planText(&buf, p));
+    p.image_rows = image_rows_default;
+    try std.testing.expectEqualStrings(stock ++ " reply_states=1", try Model.planText(&buf, p));
+    p.reply_states = false;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
     try std.testing.expect(!@hasField(Options, "disk") or (Options{ .model_dir = "", .cache_dir = "", .kit_dir = "", .rank = 0, .world = 2, .master = .{ 0, 0, 0, 0 }, .port = 0 }).disk == false);
+}
+
+test "the longest plan text, every optional setting in it, fits Model.open's buffer" {
+    var gb: [128]u8 = undefined;
+    const id16 = "0123456789abcdef";
+    var buf: [Model.plan_text_max]u8 = undefined;
+    const text = try Model.planText(&buf, .{
+        .drafts = false,
+        .engram = false,
+        .graphs = false,
+        .pool = 16777216,
+        .context = 10485760,
+        .streams = max_streams,
+        .round_rows = 48,
+        .replay_floor = false,
+        .aux = "index,hc,gate,idxw,rope", // (all six are "hip")
+        .gather = try Model.gatherOrder(&gb, chunk_rows, false, false),
+        .engram_rows = false,
+        .deploy = id16,
+        .bundle = id16,
+        .conf = id16,
+        .strict = false,
+        .disk = true,
+        .edit = id16,
+        .hc_inline = true,
+        .image_rows = image_rows_max,
+        .index_rows = .check,
+        .index_min_keys = 16777216,
+        .engram_pipe = true,
+        .moe_atomic = true,
+        .reply_states = true,
+    });
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

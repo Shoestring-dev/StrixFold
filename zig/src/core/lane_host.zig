@@ -42,6 +42,8 @@ pub const LaneHost = struct {
     lone_job: ?*Job = null, // the job that driver holds now
     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
     cache_lock: std.Io.Mutex = .init, // held by the engine thread's store changes and by a submit's look (resumeHint)
+    reply_rows: u32 = 0, // > 0: states are kept inside replies too, at multiples of it (0: prompts only)
+    reply_grid: u32 = 0, // > 0: of those a conversation holds the newest two and the multiples of this (0: all)
     cache_images: bool = false, // the backend keeps prompts with images, keyed by each picture (false: they skip the cache)
     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
@@ -126,6 +128,23 @@ pub const LaneHost = struct {
             job.host.cache_lock.lockUncancelable(job.host.io);
             defer job.host.cache_lock.unlock(job.host.io);
             _ = store.keepSealed(job.ids(), job.spans, at, s, job.request.chunks);
+        }
+
+        /// A round reached `at` inside the reply: the state there, under the prompt's ids and the reply's.
+        fn keptReply(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
+            const job: *Job = @ptrCast(@alignCast(ptr));
+            const h = job.host;
+            const store = h.cache orelse return;
+            if (!job.cacheable() or at <= s.prompt_len or at > s.context.items.len) return;
+            job.reported();
+            if (h.filling) |f| f.reported(); // the paused pass restored at its start: this keep may evict that entry
+            const key = h.gpa.alloc(u32, at) catch return;
+            defer h.gpa.free(key);
+            @memcpy(key[0..s.prompt_len], job.ids());
+            @memcpy(key[s.prompt_len..], s.context.items[s.prompt_len..at]);
+            h.cache_lock.lockUncancelable(h.io);
+            defer h.cache_lock.unlock(h.io);
+            _ = store.keepReply(key, job.spans, s, job.request.chunks, h.reply_rows, h.reply_grid);
         }
 
         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
@@ -531,6 +550,10 @@ pub const LaneHost = struct {
             job.kept0 = store.counts.kept;
             job.marks = l.marks;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
+            if (h.reply_rows > 0) {
+                reuse.reply_rows = h.reply_rows;
+                reuse.reply_hook = .{ .ptr = job, .at = Job.keptReply };
+            }
         } else |_| {};
         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
         job.stream = lanes.Stream.init(h.gpa, .{

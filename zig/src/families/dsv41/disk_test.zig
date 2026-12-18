@@ -84,6 +84,29 @@ test "the identity: every input on its own line; the plan's conf= and disk= toke
     try std.testing.expectEqualStrings(text, t3);
 }
 
+test "reply states have a disk directory and a prompt chain of their own" {
+    const a = std.testing.allocator;
+    const Model = @import("model.zig").Model;
+    var plan: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 2097152, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = "frames=7", .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = false, .disk = true };
+    var bufs: [2][512]u8 = undefined;
+    const ids: [2 * block_tokens]u32 = @splat(7);
+    var names: [2][16]u8 = undefined;
+    var keys: [2][2]Key = undefined;
+    for ([_]bool{ false, true }, 0..) |on, i| {
+        plan.reply_states = on;
+        const parts: Parts = .{ .rank = 0, .world = 2, .deploy = "70cfb8c", .bundle = "c178a012", .kit_sha256 = "abcd", .hip_runtime = 1, .arch = "gfx1151", .plan = try Model.planText(&bufs[i], plan), .engram = "none", .token_map = "none", .ds_kit = "dk", .window = 128, .snap_bytes = 1, .planes = "" };
+        const text = try identityText(a, parts);
+        defer a.free(text);
+        const seed = try seedText(a, parts);
+        defer a.free(seed);
+        for ([_][]const u8{ text, seed }) |t| try std.testing.expectEqual(on, std.mem.indexOf(u8, t, "\nplan.reply_states=1\n") != null);
+        names[i] = pd.namespaceOf(text);
+        pd.chain(pd.seed(seed), std.mem.sliceAsBytes(&ids), block_tokens * 4, &keys[i]);
+    }
+    try std.testing.expect(!std.mem.eql(u8, &names[0], &names[1]));
+    for (keys[0], keys[1]) |off, on| try std.testing.expect(!std.mem.eql(u8, &off, &on));
+}
+
 test "a block's key holds the whole digest of each picture that meets it, so key ids alike cannot resume it" {
     var ids: [3 * block_tokens]u32 = undefined;
     for (&ids, 0..) |*x, i| x.* = @intCast(i * 7 % 1000);

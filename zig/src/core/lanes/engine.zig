@@ -194,6 +194,7 @@ pub const Engine = struct {
         try trail.resolve(e);
         var kept: usize = 0;
         for (e.live.items) |s| {
+            s.replyMark();
             if (s.finished) {
                 try trail.finish(e, s);
                 e.release(s);

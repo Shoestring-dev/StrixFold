@@ -37,6 +37,7 @@ pub const Fake = struct {
     max_draft_depth: u32 = 0,
     max_verify_streams: usize = 0,
     max_verify_rows: usize = 0,
+    released_rows: usize = 0, // the cache rows of the last stream released
     cycle_after: ?usize = null,
     probe_prompt: usize = 0,
     pattern: []const u32 = &.{ 11, 12, 13 },
@@ -159,13 +160,14 @@ pub const Fake = struct {
         return true;
     }
 
-    /// A copy of the stream's cache at `at` tokens (the prompt pass stands there), for core/prompt_cache.zig.
+    /// The stream's cache at `at` tokens, copied: a prompt pass stands exactly there, a reply's round maybe past it.
     pub fn save(x: *Fake, s: *Stream, at: u32) !*anyopaque {
-        const l = x.lane(s);
-        if (l.history.items.len != at) return error.NotAtMark;
+        const rows = x.lane(s).history.items;
+        if (rows.len < at or (rows.len > at and at < s.prompt_len)) return error.NotAtMark;
         const kept = try x.gpa.create(std.ArrayList(u32));
+        errdefer x.gpa.destroy(kept);
         kept.* = .empty;
-        try kept.appendSlice(x.gpa, l.history.items);
+        try kept.appendSlice(x.gpa, rows[0..at]);
         return kept;
     }
 
@@ -265,6 +267,7 @@ pub const Fake = struct {
         const x = self(ptr);
         if (x.lanes.fetchRemove(s)) |kv| {
             var l = kv.value;
+            x.released_rows = l.history.items.len;
             freeLane(x.gpa, &l);
         }
     }

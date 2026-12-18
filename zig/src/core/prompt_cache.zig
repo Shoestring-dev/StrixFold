@@ -70,6 +70,7 @@ pub const Entry = struct {
     born: u32, // the length of the prompt that kept it: a later turn's is longer
     used: u64, // the store's clock at its last keep or resume
     last: []u32, // the last prompt that kept or resumed it
+    reply: bool = false, // kept inside a reply: a later turn may not send that reply back, so it supersedes only its like
     shared: bool = false, // kept at a shared system block's cut: other conversations resume it, so its own never supersedes it
     seal: Digest = @splat(0), // the whole digests of the pictures its tokens hold (image_key.sealOf; zero: none)
 };
@@ -314,6 +315,23 @@ pub const Store = struct {
 
     /// keep for a prompt with pictures `spans`: the state is sealed with the whole digests of those it holds.
     pub fn keepSealed(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32) bool {
+        return s.keepState(prompt, spans, at, owner, starts, false);
+    }
+
+    /// keepSealed inside a reply, at the end of `key` (the prompt's ids and the reply's), every `step` rows.
+    pub fn keepReply(s: *Store, key: []const u32, spans: []const KeySpan, owner: ?*anyopaque, starts: []const u32, step: u32, grid: u32) bool {
+        // of those off `grid` the newest two stay (a short next message has the newest inside its prompt's tail)
+        var i = s.entries.items.len;
+        while (grid > 0 and i > 0) {
+            i -= 1;
+            const e = s.entries.items[i];
+            if (!e.reply or e.shared or e.at % grid == 0 or e.at + step >= key.len) continue;
+            if (std.mem.eql(u32, e.tokens, key[0..e.tokens.len])) s.remove(i);
+        }
+        return s.keepState(key, spans, @intCast(key.len), owner, starts, true);
+    }
+
+    fn keepState(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, reply: bool) bool {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
         s.clock += 1;
@@ -322,6 +340,7 @@ pub const Store = struct {
         for (s.entries.items) |e| if (e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and std.mem.eql(u8, &e.seal, &seal)) {
             e.used = s.clock; // the same state again: no copy
             e.shared = e.shared or shared;
+            e.reply = e.reply and reply;
             return true;
         };
         const bytes = s.family.vtable.bytes(s.family.ptr, at);
@@ -338,7 +357,7 @@ pub const Store = struct {
                 if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| bytes); // spare that cannot take this state goes before any state
                 if (s.spare() < free_) continue;
             }
-            s.remove(s.victimBut(null, prompt).?); // its storage may come back spare and take this state
+            s.remove(s.victimOf(null, prompt, reply).?); // its storage may come back spare and take this state
             s.counts.evicted += 1;
         }
         if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| bytes);
@@ -359,7 +378,7 @@ pub const Store = struct {
             return s.fail(at, err);
         };
         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
-        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .seal = seal };
+        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .reply = reply, .shared = shared, .seal = seal };
         s.entries.append(s.gpa, e) catch {
             s.free(e);
             return s.fail(at, error.OutOfMemory);
@@ -441,12 +460,17 @@ pub const Store = struct {
 
     /// The entry to free first, never `skip` (a pass's resume): one a later prompt extends (never a shared cut), oldest first; else the oldest.
     fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32) ?usize {
+        return s.victimOf(skip, prompt, false);
+    }
+
+    /// victimBut for a keep inside a reply (`reply`): such a state makes only others like it superseded.
+    fn victimOf(s: *const Store, skip: ?*Entry, prompt: []const u32, reply: bool) ?usize {
         var best: ?usize = null;
         for (s.entries.items, 0..) |e, i| {
             if (e.shared or e == skip) continue; // a shared cut is evicted only as the least recently used
-            const now = prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
+            const now = (e.reply or !reply) and prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
             const moved_on = now or for (s.entries.items) |o| {
-                if (o != e and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
+                if (o != e and (e.reply or !o.reply) and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
             } else false;
             if (moved_on and (best == null or e.used < s.entries.items[best.?].used)) best = i;
         }
