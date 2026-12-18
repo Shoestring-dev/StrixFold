@@ -93,10 +93,12 @@ serve_load() {
   [[ $FILL_CUT_IN =~ ^[0-9]{1,7}$ ]] || die "FILL_CUT_IN must be a whole number of prompt tokens up to 9999999 (0: no cut-ins)"
   FILL_ROUNDS=${FILL_ROUNDS:-1}
   FILL_ROUNDS_AUTO=${FILL_ROUNDS_AUTO:-0}
+  FILL_ROUNDS_STREAM=${FILL_ROUNDS_STREAM:-2}
   [[ $FILL_ROUNDS =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || die "FILL_ROUNDS must be a whole number of decode rounds from 1 to 64 (1: a round a slice)"
   FILL_CUT_IN=$((10#$FILL_CUT_IN)) FILL_SLICE_MS=$((10#$FILL_SLICE_MS)) FILL_ROUNDS=$((10#$FILL_ROUNDS))
   [ "$FILL_CUT_IN" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_CUT_IN needs FILL_SLICE_MS above 0: a request cuts in between a prompt's slices"
   [ "$FILL_ROUNDS" = 1 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_ROUNDS above 1 needs FILL_SLICE_MS above 0: rounds run between a prompt's slices"
+  [[ $FILL_ROUNDS_STREAM =~ ^[1-8]$ ]] || die "FILL_ROUNDS_STREAM must be 1..8, not $FILL_ROUNDS_STREAM"
   # the image keys (rank 0; unset, empty or 0: off, the engine and server as before; none enters the plan text)
   IMAGE_ROWS_CACHE_MIB=${IMAGE_ROWS_CACHE_MIB:-0} IMAGE_MEMO=${IMAGE_MEMO:-0} FILL_IMAGES=${FILL_IMAGES:-0} TOWER_SLICE_MS=${TOWER_SLICE_MS:-0}
   IMAGE_ROWS_BUDGET_MIB=${IMAGE_ROWS_BUDGET_MIB:-0}
@@ -292,7 +294,7 @@ serve_env() {
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")
-  [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS_AUTO="$FILL_ROUNDS_AUTO")
+  [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS_AUTO="$FILL_ROUNDS_AUTO" TF_FILL_ROUNDS_STREAM="$FILL_ROUNDS_STREAM")
   [ -n "${QUEUE_MAX:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MAX="$QUEUE_MAX")
   [ -n "${QUEUE_MIB:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_MIB="$QUEUE_MIB")
   [ -n "${QUEUE_RETRY_S:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_QUEUE_RETRY_S="$QUEUE_RETRY_S")
