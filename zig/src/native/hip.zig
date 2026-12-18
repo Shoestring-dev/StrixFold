@@ -32,7 +32,7 @@ const gib: f64 = 1 << 30;
 /// TENSORFOLD_HIP_MEMORY_LIMIT_GB unset (w-link's allocgate on both Strix Halo boxes, 2026-10-19).
 const default_limit: u64 = 110 << 30;
 
-/// The chip class gate entries name ("amd-gfx1151" for a Strix Halo) of the device TF_HIP_DEVICE picks; null without one.
+/// Chip class gate entry for TF_HIP_DEVICE, or null when unset.
 pub fn chip(a: Allocator) ?[]const u8 {
     const ordinal = envNumber(getenv("TF_HIP_DEVICE")) catch return null;
     var driver = gpu.Driver.open() catch return null;
@@ -200,6 +200,8 @@ const Host = struct {
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
+        // TF_FILL_ROUNDS=N: the other streams decode N rounds between two slices of a prompt pass (1: a round a slice)
+        if (getenv("TF_FILL_ROUNDS")) |v| served.fill_rounds = try std.fmt.parseInt(u32, v, 10);
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
