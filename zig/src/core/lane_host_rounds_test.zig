@@ -111,6 +111,10 @@ const Rig = struct {
     stopped: bool = false,
 
     fn start(r: *Rig, rounds: u32, cut_in: u32) !void {
+        return r.startAuto(rounds, cut_in, false);
+    }
+
+    fn startAuto(r: *Rig, rounds: u32, cut_in: u32, auto: bool) !void {
         const gpa = std.testing.allocator;
         r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
         r.target = .{ .gpa = gpa, .prefill_chunks = chunks, .slice_chunks = 1 };
@@ -119,7 +123,7 @@ const Rig = struct {
         r.seen = .{ .target = &r.target };
         r.target.prefill_hook = Seen.hook;
         r.target.prefill_hook_ctx = &r.seen;
-        r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in, .fill_rounds = rounds });
+        r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in, .fill_rounds = rounds, .fill_rounds_auto = auto });
         r.stopped = false;
         try r.host.start();
         r.seen.e = r.host.engine();
@@ -172,6 +176,18 @@ test "fill_rounds: N decode rounds run between two slices of a paused pass" {
         try r.finish();
         try expectReply(&decoder, r.seen.tokens[1].items);
     }
+}
+
+test "fill_rounds_auto: a round a decoding stream between two slices, up to 8" {
+    var r: Rig = undefined;
+    try r.startAuto(1, 0, true);
+    defer r.deinit();
+    try r.begin(400, 3); // one decoder: auto leaves the 1-round cadence
+    try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(2));
+    try expectReply(&long, r.seen.tokens[2].items);
+    for (1..chunks) |i| try std.testing.expectEqual(@as(usize, 1), r.seen.long_decoded[i] - r.seen.long_decoded[i - 1]);
+    try r.finish();
+    try expectReply(&decoder, r.seen.tokens[1].items);
 }
 
 test "a paused pass cancelled between rounds frees its lane; the decoder goes on" {

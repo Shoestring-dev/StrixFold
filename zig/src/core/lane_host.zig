@@ -848,7 +848,12 @@ pub const LaneHost = struct {
                 continue;
             };
             if (stepped) rounds += 1;
-            if (stepped and rounds < h.info_.fill_rounds) continue;
+            // fill_rounds_auto: a round a decoding stream between slices (up to 8), so several chats keep their speed
+            const target: u32 = if (h.info_.fill_rounds_auto)
+                @max(h.info_.fill_rounds, @min(8, @as(u32, @intCast(h.core.activeCount()))))
+            else
+                h.info_.fill_rounds;
+            if (stepped and rounds < target) continue;
             rounds = 0;
             h.fillMore(job);
         }
