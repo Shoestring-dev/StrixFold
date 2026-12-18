@@ -115,6 +115,8 @@ serve_load() {
   case "$PREFILL_GEMM_BATCH" in ""|0|1) ;; *) die "PREFILL_GEMM_BATCH must be empty, 0 or 1";; esac
   EXPERTS_FUSED=${EXPERTS_FUSED:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
+  LOAD_RING=${LOAD_RING:-}
+  case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
@@ -306,6 +308,8 @@ serve_env() {
   [ -n "${PREFILL_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_INDEX_ROWS="$PREFILL_INDEX_ROWS")
   [ -n "${PREFILL_MOE_ATOMIC:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_MOE_ATOMIC="$PREFILL_MOE_ATOMIC")
   [ -n "${PREFILL_GEMM_BATCH:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_GEMM_BATCH="$PREFILL_GEMM_BATCH")
+  # the experts pinned-ring load, each rank its own (bit-exact); nothing at all when empty (the engine default: on)
+  [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
