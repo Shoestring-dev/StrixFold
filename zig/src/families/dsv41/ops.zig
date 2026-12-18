@@ -304,9 +304,7 @@ pub const Ops = struct {
         try go(o.argmax_rows, s, rows, 1024, &a);
     }
 
-    /// TF_DS_HEAD_ARGMAX: each row's argmax over this rank's half (the same choice as argmaxRows) as an 8-byte
-    /// (value f32, local id u32) pair into out [rows]; `first` marks the half that holds vocabulary index 0 (rank 0),
-    /// whose row[0]-is-NaN rows report a NaN value (headMerge's token then is 0).
+    /// TF_DS_HEAD_ARGMAX: the rank's half argmax as an 8-byte (value f32, local id u32) pair a row into out [rows];
     pub fn argmaxHalf(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, out: u64, first: bool) !void {
         if (rows == 0 or n == 0) return;
         var a: gpu.Args = .{};
@@ -318,9 +316,7 @@ pub const Ops = struct {
         try go(o.argmax_half orelse return error.NoHeadArgmaxKernel, s, rows, 1024, &a);
     }
 
-    /// TF_DS_HEAD_ARGMAX's merge: pairs [world, rows] (rank order) of each rank's half (value, local id) into out
-    /// [rows] u32, the global token argmaxRows takes over [rank 0 half | rank 1 half] (the larger value, the lower id
-    /// on a tie, NaN never larger, 0 when rank 0's row[0] was NaN).
+    /// TF_DS_HEAD_ARGMAX's merge: the ranks' half pairs [world, rows] into out [rows] u32 -- argmaxRows' choice.
     pub fn headMerge(o: *const Ops, s: gpu.Stream, pairs: u64, rows: usize, world: usize, half: usize, out: u64) !void {
         if (rows == 0) return;
         var a: gpu.Args = .{};

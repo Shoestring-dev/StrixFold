@@ -65,9 +65,9 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
-/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
-/// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
-pub const frame_protocol = 7;
+/// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 fill_chunk's read-ahead plan;
+/// 3 pass draft keys; 5 a pass may pause; 6 fill_begin's pictures; 7 fill_resume; 8 verify's head mode.
+pub const frame_protocol = 8;
 
 /// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
@@ -86,6 +86,17 @@ pub fn prefillChunkFrom(v: ?[]const u8) error{BadSetting}!usize {
     const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
     if (n != 2048 and n != 4096) return error.BadSetting;
     return n;
+}
+
+/// TF_DS_HEAD_ARGMAX: 1/unset = greedy rounds exchange half argmaxes; 0 = full gather; check = both and compare.
+pub const HeadArgmax = enum { on, off, check };
+
+pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
+    const s = v orelse return .on;
+    if (s.len == 0 or std.mem.eql(u8, s, "1")) return .on;
+    if (std.mem.eql(u8, s, "0")) return .off;
+    if (std.mem.eql(u8, s, "check")) return .check;
+    return error.BadSetting;
 }
 
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
@@ -254,6 +265,7 @@ pub const Model = struct {
     index_min_keys: usize = index_rows.default_min_keys,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
+    head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -284,6 +296,9 @@ pub const Model = struct {
     logits_buf: ?gpu.HostBuffer = null, // pinned host logits buffer for async D2H overlapped with absorbMany
     amax: u64, // u32 [round.max_rows]: device address of mapped amax_buf (roundArgmax)
     amax_buf: ?gpu.HostBuffer = null, // mapped (HIP: coherent) host buffer written directly by argmaxRows
+    // TF_DS_HEAD_ARGMAX=check: argmaxRows on the full logits, compared with the halves' merge each round
+    amax_ref: u64 = 0,
+    amax_ref_buf: ?gpu.HostBuffer = null,
     ev_head: ?gpu.Event = null, // recorded after round.forward + readback, before absorbMany
     read_ready: VerifyRead = .none, // set by verify when ev_head completed argmax or logits readback
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -361,6 +376,8 @@ pub const Model = struct {
         m.img_buf = null;
         m.logits_buf = null;
         m.amax_buf = null;
+        m.amax_ref = 0;
+        m.amax_ref_buf = null;
         m.ev_head = null;
         m.read_ready = .none;
         m.snap_spare = null;
@@ -425,6 +442,15 @@ pub const Model = struct {
         m.engram_pipe = if (std.c.getenv("TF_DS_ENGRAM_PIPE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip and o.world == 2);
         if (m.engram_pipe and (gpu.backend != .hip or o.world != 2)) m.engram_pipe = false;
         m.engram_prefetch = if (std.c.getenv("TF_DS_ENGRAM_PREFETCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip);
+        // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2; elsewhere the full gather is the only path)
+        m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
+        if (gpu.backend != .hip or o.world != 2) {
+            if (m.head_argmax == .check) {
+                std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check needs a TP2 HIP build", .{});
+                return error.BadSetting;
+            }
+            m.head_argmax = .off;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -638,7 +664,7 @@ pub const Model = struct {
         const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
-        // the second half shares every step-local scratch buffer with the first (the halves run sequentially on one stream)
+        // the second half shares step-local scratch with the first (halves run sequentially on one stream)
         if (caps[1] > 0) m.ch2 = try prompt.Chunk.initSharing(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
@@ -732,6 +758,17 @@ pub const Model = struct {
             m.amax_buf = null;
         };
         m.amax = try m.amax_buf.?.device();
+        if (m.head_argmax == .check) {
+            m.amax_ref_buf = if (comptime gpu.backend == .hip)
+                try gpu.HostBuffer.allocFlags(d, round.max_rows * 4, .{ .mapped = true, .coherent = true })
+            else
+                try gpu.HostBuffer.allocMapped(d, round.max_rows * 4);
+            m.amax_ref = try m.amax_ref_buf.?.device();
+            errdefer if (m.amax_ref_buf) |*b| {
+                b.free();
+                m.amax_ref_buf = null;
+            };
+        }
         m.ev_head = try gpu.Event.init(d, false);
         errdefer if (m.ev_head) |*ev| {
             ev.deinit();
@@ -753,6 +790,7 @@ pub const Model = struct {
         m.coll.releaseDevices(); // QPs/MRs must stop before any device allocation can be freed.
         if (m.ev_head) |*ev| ev.deinit();
         if (m.amax_buf) |*b| b.free();
+        if (m.amax_ref_buf) |*b| b.free();
         if (m.logits_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
         if (m.snap_spare) |*b| b.free();
@@ -854,6 +892,7 @@ pub const Model = struct {
             .index_min_keys = m.index_min_keys,
             .engram_pipe = m.engram_pipe,
             .reply_states = o.reply_states,
+            .head_argmax = m.head_argmax,
         });
         return id;
     }
@@ -888,7 +927,8 @@ pub const Model = struct {
         index_min_keys: usize = index_rows.default_min_keys,
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
-        reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" last, only when on
+        reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
+        head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
     };
 
     pub const plan_text_max = 640; // the longest planText, every optional setting in it
@@ -904,7 +944,12 @@ pub const Model = struct {
             try std.fmt.bufPrint(&mk_buf, " prefill_index_min_keys={d}", .{p.index_min_keys})
         else
             "";
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const ha = switch (p.head_argmax) {
+            .on => "",
+            .off => " head_argmax=0",
+            .check => " head_argmax=check",
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -912,6 +957,7 @@ pub const Model = struct {
             img,
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
             if (p.reply_states) " reply_states=1" else "",
+            ha,
         });
     }
 
@@ -1769,14 +1815,19 @@ pub const Model = struct {
     /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
-    /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped argmax/logits readback.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead) !void {
+    /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped readback; `head`: round.HeadMode.
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
+        // TF_DS_HEAD_ARGMAX: off forces the full gather; check runs it beside the halves' merge when argmax was asked
+        m.rd.head = if (m.head_argmax == .off) .full else if (m.head_argmax == .check and head == .argmax) .check else head;
+        m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
+        if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1800,7 +1851,7 @@ pub const Model = struct {
         if (overlap) {
             switch (read) {
                 .none => unreachable,
-                .argmax => try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax),
+                .argmax => if (m.rd.head == .full) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax), // (else the round's head wrote it)
                 .logits => {
                     const bytes = R * m.vocab * @sizeOf(f32);
                     const dev: gpu.DeviceBuffer = .{ .d = m.ctx.d, .ptr = m.rd.logits, .len = bytes };
@@ -1829,8 +1880,20 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
+        if (m.rd.head == .check) try m.checkHeadArgmax(R);
         if (overlap) m.read_ready = read;
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    /// TF_DS_HEAD_ARGMAX=check: the halves' merged tokens against argmaxRows' on the full logits; a difference fatal.
+    fn checkHeadArgmax(m: *Model, R: usize) !void {
+        const got = m.amax_buf.?.slice(u32)[0..R];
+        const want = m.amax_ref_buf.?.slice(u32)[0..R];
+        for (got, want, 0..) |g, w, r| {
+            if (g == w) continue;
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: row {d}: the halves' merge gives {d}, argmaxRows on the full logits {d}", .{ r, g, w });
+            return error.HeadArgmaxMismatch;
+        }
     }
 
     /// The scheduler's cost profile (lane admission and draft depth): the measured one when TF_DS_ROUND_MS /
@@ -1874,12 +1937,17 @@ pub const Model = struct {
             m.read_ready = .none;
             return m.amax_buf.?.slice(u32)[0..R];
         }
+        if (m.rd.head != .full) { // TF_DS_HEAD_ARGMAX: the round's head merged the halves' argmax into amax
+            try m.stream.synchronize();
+            return m.amax_buf.?.slice(u32)[0..R];
+        }
         try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
         try m.stream.synchronize();
         return m.amax_buf.?.slice(u32)[0..R];
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+        if (m.rd.head != .full) return error.NoFullLogits; // (a greedy round nothing else reads took the halves' argmax)
         if (m.read_ready == .logits) {
             m.read_ready = .none;
             return m.logits[0 .. R * m.vocab];
@@ -1892,6 +1960,7 @@ pub const Model = struct {
 
     /// Row `r` of the round's logits on the host (after verify): a constrained greedy row whose argmax its grammar refused.
     pub fn roundLogitsRow(m: *Model, r: usize) ![]const f32 {
+        if (m.rd.head != .full) return error.NoFullLogits;
         const d = m.ctx.d;
         try m.stream.synchronize();
         const V = m.vocab;
@@ -1970,6 +2039,28 @@ test "with reply states a dropped kept state's buffer serves the next one; witho
     try std.testing.expect(m.snap_spare == null);
 }
 
+test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(null));
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(""));
+    try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom("1"));
+    try std.testing.expectEqual(HeadArgmax.off, try headArgmaxFrom("0"));
+    try std.testing.expectEqual(HeadArgmax.check, try headArgmaxFrom("check"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("2"));
+    try std.testing.expectError(error.BadSetting, headArgmaxFrom("on"));
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++
+        std.fmt.comptimePrint("{d}", .{frame_protocol}) ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p)); // the default: today's text, byte for byte
+    p.head_argmax = .off;
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=0", try Model.planText(&buf, p));
+    p.head_argmax = .check;
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=check", try Model.planText(&buf, p));
+}
+
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
     var gb: [128]u8 = undefined;
     const gather = try Model.gatherOrder(&gb, 256, true, false);
@@ -2041,8 +2132,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .engram_pipe = true,
         .moe_atomic = true,
         .reply_states = true,
+        .head_argmax = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
