@@ -59,13 +59,17 @@ pub const chunk_rows = 2048;
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume.
 pub const frame_protocol = 7;
 
-/// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
-pub fn chunkCaps(split_min: usize) [2]usize {
-    return if (split_min > 0) .{ chunk_rows / 2, chunk_rows / 2 } else .{ chunk_rows, 0 };
+/// The prompt chunk buffers' rows: one of `prefill_chunk`, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
+pub fn chunkCapsFor(split_min: usize, prefill_chunk: usize) [2]usize {
+    return if (split_min > 0) .{ prefill_chunk / 2, prefill_chunk / 2 } else .{ prefill_chunk, 0 };
 }
 
-/// Active prefill width (TF_DS_PREFILL_CHUNK_ROWS): 2048 or 4096; an explicit setting changes the Engram prefetch
-/// ring's slots without changing the persisted block granularity.
+/// The prompt chunk buffers' rows at default chunk_rows (2048).
+pub fn chunkCaps(split_min: usize) [2]usize {
+    return chunkCapsFor(split_min, chunk_rows);
+}
+
+/// Active prefill width (TF_DS_PREFILL_CHUNK_ROWS): 2048 (default) or 4096 (two 2048-row split halves).
 pub fn prefillChunkFrom(v: ?[]const u8) error{BadSetting}!usize {
     const s = v orelse return chunk_rows;
     if (s.len == 0) return chunk_rows;
@@ -210,7 +214,7 @@ pub const Model = struct {
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
-    prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 or 4096 (HIP default)
+    prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -542,7 +546,7 @@ pub const Model = struct {
         // round over NCCL world 4)
         errdefer if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*x| x.close(gpa);
         if (gpu.features.world4 and sp.pair != null) {
-            m.two = try prompt2d.Two.init(c, &m.w, &m.arena, sp, chunk_rows);
+            m.two = try prompt2d.Two.init(c, &m.w, &m.arena, sp, m.prefill_chunk);
             if (o.rdma_devices) |devs| {
                 const image: []const u8 = if (o.rdma_kernels) |path|
                     try std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 26), .@"16", null)
@@ -567,10 +571,10 @@ pub const Model = struct {
             if (m.two != null) return error.SplitNeedsTp2;
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
-        const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
+        const caps = chunkCapsFor(m.split_min, m.prefill_chunk); // (the handshake's chunk_caps)
         // a chunk's compressed keys are its stream's (to the context); the caches hold every stream's extent (the pool)
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, caps[0], m.context_cap);
-        // the second half borrows the first's indexer scratch: the halves' steps run on one stream, A's then B's
+        // the second half shares every step-local scratch buffer with the first (the halves run sequentially on one stream)
         if (caps[1] > 0) m.ch2 = try prompt.Chunk.initSharing(&m.eng, &m.arena, caps[1], m.context_cap, &m.ch);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try blas.Blas.open(m.stream, m.ch.blas_ws);
@@ -614,9 +618,9 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.prefill_chunk);
             if (try rowCacheMib()) |mib| {
-                m.ecache = try engramCache(gpa, io, &m.tables.?, c, mib, chunk_rows * (m.eh.?.hi - m.eh.?.lo));
+                m.ecache = try engramCache(gpa, io, &m.tables.?, c, mib, m.prefill_chunk * (m.eh.?.hi - m.eh.?.lo));
                 std.log.info("engram row cache: {d} MiB, {d} rows of {d} bytes", .{ mib, m.ecache.?.sets * 8, m.ecache.?.slot });
             }
             m.eh.?.rcache = m.ecache;
@@ -647,8 +651,8 @@ pub const Model = struct {
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
-        m.host_pos = try a.alloc(i64, chunk_rows);
-        m.ids64 = try a.alloc(i64, chunk_rows);
+        m.host_pos = try a.alloc(i64, m.prefill_chunk);
+        m.ids64 = try a.alloc(i64, m.prefill_chunk);
         m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         return m;
@@ -741,7 +745,7 @@ pub const Model = struct {
             .round_rows = o.round_rows,
             .replay_floor = prompt.replay_floor,
             .aux = m.aux_which.name(&nb),
-            .gather = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer),
+            .gather = try gatherOrderFor(&ob, m.split_min, m.split_zip, m.phase_timer, m.prefill_chunk),
             .engram_rows = m.engram_rows,
             .deploy = launchId("TF_DS_DEPLOY"),
             .bundle = launchId("TF_DS_BUNDLE"),
@@ -816,9 +820,13 @@ pub const Model = struct {
     /// would issue the same gathers in different orders, which the wire sees as a stall or a Mismatch only later): the
     /// split, the zip, the chunk buffers' rows, the phase timer (a timed chunk runs its halves apart) and the frames'
     /// protocol.
-    pub fn gatherOrder(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool) ![]u8 {
-        const caps = chunkCaps(split_min);
+    pub fn gatherOrderFor(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool, prefill_chunk: usize) ![]u8 {
+        const caps = chunkCapsFor(split_min, prefill_chunk);
         return std.fmt.bufPrint(buf, "prefill_split={d} prefill_zip={} chunk_caps={d}/{d} phase_timer={} frames={d}", .{ split_min, split_zip, caps[0], caps[1], phase_timer, frame_protocol });
+    }
+
+    pub fn gatherOrder(buf: []u8, split_min: usize, split_zip: bool, phase_timer: bool) ![]u8 {
+        return gatherOrderFor(buf, split_min, split_zip, phase_timer, chunk_rows);
     }
 
     /// The KV caches' formats (fixed in this build): the window rings bf16 after an FP8 quant-dequant, the compressed
@@ -1043,7 +1051,7 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
-        if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         try m.coll.configureProducerPoll(n);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
@@ -1801,6 +1809,12 @@ test "the handshake names what orders a prompt chunk's gathers: split, zip, chun
     const frames = std.fmt.comptimePrint("{d}", .{frame_protocol});
     try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=1024/1024 phase_timer=false frames=" ++ frames, try Model.gatherOrder(&b, 256, true, false));
     try std.testing.expectEqualStrings("prefill_split=0 prefill_zip=true chunk_caps=2048/0 phase_timer=true frames=" ++ frames, try Model.gatherOrder(&b, 0, true, true));
+    try std.testing.expectEqualStrings("prefill_split=256 prefill_zip=true chunk_caps=2048/2048 phase_timer=false frames=" ++ frames, try Model.gatherOrderFor(&b, 256, true, false, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom(null));
+    try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom(""));
+    try std.testing.expectEqual(@as(usize, 2048), try prefillChunkFrom("2048"));
+    try std.testing.expectEqual(@as(usize, 4096), try prefillChunkFrom("4096"));
+    for ([_][]const u8{ "0", "1024", "3072", "8192", "abc" }) |v| try std.testing.expectError(error.BadSetting, prefillChunkFrom(v));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
