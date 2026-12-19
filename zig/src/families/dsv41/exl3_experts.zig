@@ -236,17 +236,21 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
         .nm = if (nm == 128) 1 else 0,
         .grids = .{ 1, (e + 7) / 8, p, @min((r * (d / 4) + 255) / 256, 8192) },
     };
+    // count_body buckets jobs by even K2 4..12 only: with any other K2 present every launch covers all maxjobs jobs
+    const bounded = if (ex.k2_counts) |cnts| for (0..17) |k| {
+        if ((k & 1 == 1 or k < 4 or k > 12) and (cnts[0][k] != 0 or cnts[1][k] != 0)) break false;
+    } else true else false;
     for (0..17) |k2| {
         if (masks[0] >> @intCast(k2) & 1 != 0) {
             if (plan.n_gu == plan.k2_gu.len) return null;
             plan.k2_gu[plan.n_gu] = @intCast(k2);
-            plan.gu_jobs[plan.n_gu] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs;
+            plan.gu_jobs[plan.n_gu] = if (bounded) pfK2JobsBound(maxjobs, p, r, nm, ex.k2_counts.?[0][k2]) else maxjobs;
             plan.n_gu += 1;
         }
         if (masks[1] >> @intCast(k2) & 1 != 0) {
             if (plan.n_d == plan.k2_d.len) return null;
             plan.k2_d[plan.n_d] = @intCast(k2);
-            plan.d_jobs[plan.n_d] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs;
+            plan.d_jobs[plan.n_d] = if (bounded) pfK2JobsBound(maxjobs, p, r, nm, ex.k2_counts.?[1][k2]) else maxjobs;
             plan.n_d += 1;
         }
     }
@@ -753,6 +757,27 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
+    // per-K2 job grids follow each K2's expert count when every K2 is one count_body buckets
+    var cnt: [2][17]u16 = .{ @splat(0), @splat(0) };
+    cnt[0][6] = 300;
+    cnt[0][8] = 85;
+    cnt[1][6] = 300;
+    cnt[1][10] = 85;
+    ex.k2_counts = cnt;
+    const even = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?;
+    try std.testing.expectEqual(@as(usize, (14336 + 85 * 63) / 64), even.gu_jobs[1]);
+    try std.testing.expectEqual(@as(usize, (14336 + 85 * 63) / 64), even.d_jobs[1]);
+    // an odd K2 (2.5 bpw) is not bucketed: every K2's launch covers maxjobs
+    ex.k2_masks = .{ 1 << 5 | 1 << 8, 1 << 5 | 1 << 10 };
+    cnt[0][6] = 0;
+    cnt[0][5] = 300;
+    cnt[1][6] = 0;
+    cnt[1][5] = 300;
+    ex.k2_counts = cnt;
+    const odd = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?;
+    try std.testing.expectEqualSlices(u32, &.{ 5, 8 }, odd.k2_gu[0..odd.n_gu]);
+    for (odd.gu_jobs[0..odd.n_gu]) |j| try std.testing.expectEqual(@as(usize, odd.args.maxjobs), j);
+    for (odd.d_jobs[0..odd.n_d]) |j| try std.testing.expectEqual(@as(usize, odd.args.maxjobs), j);
     // a 2D node's halves stay on exl3_experts2d
     ex.width = 640;
     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);

@@ -312,6 +312,11 @@ const Coverage = struct {
     }
 
     fn experts(c: *Coverage, ex: weights.Experts) void {
+        // prompt chunks take exl3.pf_experts by {k2, nm}: a missing one is named here, not mid-request in promptPf
+        if (c.xk.pf) |pfk| if (ex.k2_masks) |m| for (0..17) |k2| for (0..2) |nm| {
+            if (m[0] >> @intCast(k2) & 1 != 0 and pfk.gu[nm][k2] == null) c.miss(0x7000 | @as(u32, @intCast(k2)) << 4 | @as(u32, @intCast(nm)), "exl3.pf_experts.gu {{k2 {d}, nm {d}}}", .{ k2, @as(usize, 64) << @intCast(nm) });
+            if (m[1] >> @intCast(k2) & 1 != 0 and pfk.down[nm][k2] == null) c.miss(0x7800 | @as(u32, @intCast(k2)) << 4 | @as(u32, @intCast(nm)), "exl3.pf_experts.down {{k2 {d}, nm {d}}}", .{ k2, @as(usize, 64) << @intCast(nm) });
+        };
         const gu = exl3_experts.range(ex.k2_gu[0], ex.k2_gu[1]);
         const d = exl3_experts.range(ex.k2_d[0], ex.k2_d[1]);
         if (c.xk.mma[gu] == null) c.miss(0x3000 | @as(u32, @intCast(gu)), "exl3.experts.grouped_mma for K2 {d}..{d}", .{ ex.k2_gu[0], ex.k2_gu[1] });
@@ -770,5 +775,29 @@ test "coverage names each missing specialization the weights reach, once" {
     blocks[0].wq_a = lin(6);
     w.dspark = .{ .blocks = &blocks, .main_proj = lin(8), .main_norm = 0, .norm = 0, .markov_embed = 0, .markov_head = 0, .conf = 0 };
     lg.glinear[6][cb] = .{ fake(&n), fake(&n) };
+    try coverage(&w, &pf, &lg, &xk);
+    // an expert K2 without exl3.pf_experts at either job size is named at open, for the target's and drafter's layers
+    var pfk: exl3_experts.Pf = .{ .count = fake(&n), .place = fake(&n), .rot = fake(&n), .combine = fake(&n) };
+    for ([_]usize{ 4, 6 }) |k2| for (0..2) |nm| {
+        pfk.gu[nm][k2] = fake(&n);
+        pfk.down[nm][k2] = fake(&n);
+    };
+    xk.pf = pfk;
+    layers[0].experts.k2_masks = .{ 1 << 4 | 1 << 6, 1 << 4 | 1 << 6 };
+    blocks[0].experts.k2_masks = .{ 1 << 6, 1 << 6 };
+    try coverage(&w, &pf, &lg, &xk);
+    layers[0].experts.k2_masks = .{ 1 << 5, 1 << 5 };
+    c = scan(&w, &pf, &lg, &xk, false);
+    try std.testing.expectEqual(@as(usize, 4), c.missing); // gu and down at nm 64 and 128
+    layers[0].experts.k2_masks = .{ 1 << 4, 1 << 4 };
+    xk.pf.?.down[1][6] = null; // the drafter's down at 128-row jobs
+    c = scan(&w, &pf, &lg, &xk, false);
+    try std.testing.expectEqual(@as(usize, 1), c.missing);
+    xk.pf.?.gu[0][5] = fake(&n);
+    xk.pf.?.gu[1][5] = fake(&n);
+    xk.pf.?.down[0][5] = fake(&n);
+    xk.pf.?.down[1][5] = fake(&n);
+    xk.pf.?.down[1][6] = fake(&n);
+    layers[0].experts.k2_masks = .{ 1 << 5, 1 << 5 };
     try coverage(&w, &pf, &lg, &xk);
 }
