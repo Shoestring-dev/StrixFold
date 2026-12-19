@@ -73,7 +73,7 @@ fn nowNs() u64 {
 
 fn fixtureDir(a: std.mem.Allocator) ![]const u8 {
     if (std.c.getenv("TF_DS_LOOP_TEST_FIXTURES")) |value| return a.dupe(u8, std.mem.span(value));
-    return "../../r5a-loop-port/fixtures/kalibrated-loop";
+    return "loop-fixtures";
 }
 
 /// Whether the generated fixture manifests are readable (absent fixtures: skip fixture-backed cases).

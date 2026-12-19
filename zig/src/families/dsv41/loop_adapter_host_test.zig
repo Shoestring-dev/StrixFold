@@ -400,7 +400,7 @@ test "every malformed toy export is refused" {
 }
 
 fn fixturePath(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-    const dir = if (std.c.getenv("TF_DS_LOOP_TEST_FIXTURES")) |value| std.mem.span(value) else "../../r5a-loop-port/fixtures/kalibrated-loop";
+    const dir = if (std.c.getenv("TF_DS_LOOP_TEST_FIXTURES")) |value| std.mem.span(value) else "loop-fixtures";
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
 }
 
