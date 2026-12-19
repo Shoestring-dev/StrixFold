@@ -595,7 +595,13 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeS
 /// shared_id past the table and pass add = the shared expert's output and store_y = false (an unrouted slot adds zero).
 /// Stock (add 0, store_y true) takes decode's fused pair when available; otherwise decodeLaunchesOpts' three launches.
 pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !void {
-    if (add == 0 and store_y) return decode(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
+    const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
+    if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
+        var pair = try decodeFusedLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, add, store_y);
+        try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
+        try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
+        return;
+    };
     var ls = try decodeLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, add, store_y);
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
@@ -608,6 +614,12 @@ pub fn decodeOpts(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Dec
 
 /// decode's persistent fused two-launch pair (decode_prep + grouped_cp_fused).
 pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
+    const p = try decodeFusedLaunchesOpts(ex, sc, x, x_stride, pick, wts, out, r, limit, 0, true);
+    return .{ .prep = p.prep, .fused = p.fused };
+}
+
+/// decodeFusedLaunches with the down combine's `add` and `store_y` (decodeOpts' loop visits).
+pub fn decodeFusedLaunchesOpts(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, add: u64, store_y: bool) !struct { prep: DecodeLaunch, fused: FusedDecodeLaunch } {
     const d: usize = ex.dims;
     const i: usize = ex.width;
     const e: usize = ex.count;
@@ -628,8 +640,8 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
     for ([_]usize{ d, slots, e, r }) |v| i32a(&prep, v);
     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
     i32a(&prep, r);
-    for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v);
-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v);
+    for ([_]u64{ wts, sc.y, add, out }) |v| prep.add(v);
+    for ([_]usize{ d, @intFromBool(store_y) }) |v| i32a(&prep, v);
     prep.add(sc.epoch);
     const prep_warps = prep_threads / 32;
     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
@@ -651,7 +663,9 @@ pub fn decodeFusedLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_str
         .svh_d = ex.svh_d,
         .y = sc.y,
         .wts = wts,
+        .add = add,
         .out = out,
+        .store_y = @intFromBool(store_y),
         .cnt = sc.cnt_gu,
         .ready = sc.ready,
         .ready_cnt = sc.ready_cnt,
