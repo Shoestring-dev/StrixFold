@@ -631,6 +631,7 @@ pub const Snap = struct {
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
+    reply: bool = false, // kept inside a reply (snapSave past the prompt)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
     has_pass1: bool = false, // its pass-1 core rings are valid for a T=2 resume (a looped request saved it); a stock request refuses it for stock exactness
 };
@@ -644,9 +645,15 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
 
 /// A kept state's key ids and its pictures' whole digests hashed: a longer state on a resume's path is its prompt's.
 fn pathKey(key: []const u32, spans: []const image_key.KeySpan) u64 {
+    return pathKeyPast(key, &.{}, spans);
+}
+
+/// pathKey of `key` with a reply's ids `past` after it.
+fn pathKeyPast(key: []const u32, past: []const u32, spans: []const image_key.KeySpan) u64 {
     var h = std.hash.Wyhash.init(0);
     h.update(std.mem.sliceAsBytes(key));
-    const seal = image_key.sealOf(spans, key.len);
+    h.update(std.mem.sliceAsBytes(past));
+    const seal = image_key.sealOf(spans, key.len + past.len);
     if (!std.mem.allEqual(u8, &seal, 0)) h.update(&seal);
     return h.final();
 }
@@ -662,7 +669,7 @@ const Refusal = enum {
     dropped, // the prompt cache freed it
     stale, // a stream wrote over its rows
     short, // the prompt ends at or before it
-    off_chunk, // it is not at a chunk end
+    off_chunk, // it is not at a chunk end (inside a reply: at a multiple of model.reply_rows)
     near_end, // the prompt ends within the window past it: its replay starts before the state
     images, // the prompt has images but no cache key: it runs whole and keeps nothing
     stock_state, // it was kept by a stock (T=1) request: no pass-1 rings for a looped (T=2) resume
@@ -694,6 +701,11 @@ fn keptModeRefusal(loop_capable: bool, want_pass1: bool, sn: *const Snap) ?Refus
 fn cutInAbort(refusing: ?Refusal, held: bool) bool {
     const r = refusing orelse return false;
     return held and r != .stock_state and r != .loop_state;
+}
+
+/// The rows between kept states: a prompt pass's stand at its chunk ends, a reply's closer.
+fn stepOf(reply: bool) usize {
+    return if (reply) model.reply_rows else model.chunk_rows;
 }
 
 /// Every kept state a prompt does not resume says why in the log (a dropped one is not read).
@@ -1229,7 +1241,21 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        // (a pass that resumed inside a reply: to the next multiple of chunk_rows first)
+        var n = @min(self.m.prefill_chunk - f.start % model.chunk_rows, f.len - f.start);
+        // prefill_chunk > chunk_rows: stop on disk / prefix-reuse checkpoints; fit a replay tail within the halves.
+        if (n > model.chunk_rows) {
+            if (f.last_end > f.start and f.last_end < f.start + n) n = f.last_end - f.start;
+            if (f.keyed) {
+                for (f.s.reuse.marks) |w| {
+                    const at = w / model.chunk_rows * model.chunk_rows;
+                    if (at > f.start and at < f.start + n) n = at - f.start;
+                }
+            }
+            if (self.m.ch2) |ch2| {
+                if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
+            }
+        }
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = f.s.wantsLoop() };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -1345,9 +1371,6 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len], loop_on);
-        const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
         for (windows) |w| {
@@ -1355,6 +1378,9 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        try m.verify(rows, self.built.absorb[0..windows.len], if (greedy) .argmax else .logits, loop_on);
+        const t2 = m.now();
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
         const traced: []const f32 = switch (tracedSource(greedy)) {
@@ -1521,7 +1547,7 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
+        if (sn.at % stepOf(sn.reply) != 0) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -1624,7 +1650,8 @@ pub const Lanes = struct {
     /// Whether a kept state besides `except` has rows in [lo, hi): another extent's, or one off the path of `key`.
     fn keptOver(self: *const Lanes, lo: usize, hi: usize, except: *const Snap, key: []const u32, spans: []const image_key.KeySpan) bool {
         for (self.snaps.items) |sn| if (sn != except and !sn.stale and sn.base < hi and lo < sn.base + sn.at) {
-            const own = sn.base == except.base and sn.at <= key.len and sn.path == pathKey(key[0..sn.at], spans);
+            // (a reply's state whose reply the prompt did not bring back is no reason to move: it goes stale)
+            const own = sn.base == except.base and (sn.reply or (sn.at <= key.len and sn.path == pathKey(key[0..sn.at], spans)));
             if (!own) return true;
         };
         return false;
@@ -1663,11 +1690,15 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        // inside the reply only as the round that reached `at` ends: the rings then still hold the window before it
+        const reply = at > s.prompt_len;
+        if (at == 0 or at % stepOf(reply) != 0) return error.NotAChunkEnd;
+        if (if (reply) at > s.cache_len or s.cache_len - at >= window_rows else at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
+        const path = pathKeyPast(key[0..@min(at, key.len)], if (reply) s.context.items[s.prompt_len..at] else &.{}, s.cache_spans);
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = pathKey(key[0..at], s.cache_spans), .has_pass1 = s.wantsLoop() or self.m.loop_resident == null, .buf = try gpu.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()) };
+        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .path = path, .reply = reply, .has_pass1 = s.wantsLoop() or self.m.loop_resident == null, .buf = try self.m.snapTake() };
         errdefer sn.buf.free();
         try self.snaps.append(self.gpa, sn);
         errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
@@ -1682,9 +1713,9 @@ pub const Lanes = struct {
             self.sendDrop(sn.id) catch {};
             return err;
         };
-        // sf-disk: the kept state to disk too (its blocks mostly streamed already); never this keep's failure. On a
-        // loop-capable model a stock snapshot has no pass-1 rings, so only looped states go to the shared disk tier.
-        if (self.passDisk()) |d| if (s.wantsLoop() or self.m.loop_resident == null) self.diskSave(d, sn, l.slot, at) catch |err| {
+        // sf-disk: a prompt state goes to disk too, never failing this keep; a reply's does not (the chain is a pass's).
+        // On a loop-capable model a stock snapshot has no pass-1 rings, so only looped states go to the shared disk tier.
+        if (!reply) if (self.passDisk()) |d| if (s.wantsLoop() or self.m.loop_resident == null) self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
@@ -1899,7 +1930,7 @@ pub const Lanes = struct {
             std.log.warn("dsv41: rank 1 keeps a dropped prompt state: {s}", .{@errorName(err)});
             ended(err); // a lost link is the pair's failure; the rank-1 copy of a state never sent is only memory
         };
-        sn.buf.free();
+        self.m.snapGive(&sn.buf);
         self.gpa.destroy(sn);
     }
 
@@ -2244,7 +2275,7 @@ fn Held(comptime Buffer: type, comptime Tier: type) type {
             try h.healthy(m);
             if (h.kept.fetchRemove(id)) |kv| {
                 var b = kv.value;
-                b.free();
+                if (Buffer == gpu.DeviceBuffer) m.snapGive(&b) else b.free();
             }
         }
 
@@ -2589,7 +2620,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
                 try r.end();
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw], loop_on) catch |err| try refused(m, err);
+                m.verify(rows, built.absorb[0..nw], .none, loop_on) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -2615,7 +2646,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                var b = try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
+                var b = try m.snapTake();
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
                     b.free();
@@ -2967,6 +2998,81 @@ test "two prompts alike but for a same-size picture are on different paths: neit
     // moved: the copy goes clear of both states, and neither goes stale
     try std.testing.expectEqual(@as(usize, 8 * c), try ln.placeKept(&.{}, 8 * c, &cut));
     try std.testing.expect(!cut.stale and !history.stale);
+}
+
+test "a state inside a reply: on the next turn's path by its ids; a turn without that reply resumes before it in place" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 32 * c;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    const turn = try gpa.alloc(u32, 6 * c); // the prompt (2.5 chunks, a picture in it), its reply, a new message
+    defer gpa.free(turn);
+    for (turn, 0..) |*t, i| t.* = @intCast(i % 1000);
+    const len = 2 * c + c / 2;
+    const spans = [_]image_key.KeySpan{.{ .at = 100, .len = 300, .digest = image_key.imageDigest("picture") }};
+    const path = pathKeyPast(turn[0..len], turn[len .. 4 * c], &spans);
+    try std.testing.expectEqual(pathKey(turn[0 .. 4 * c], &spans), path);
+    var history: Snap = .{ .id = 1, .at = 2 * c, .base = 0, .end = 5 * c, .path = pathKey(turn[0 .. 2 * c], &spans), .buf = undefined };
+    var reply: Snap = .{ .id = 2, .at = 4 * c, .base = 0, .end = 5 * c, .path = path, .reply = true, .buf = undefined };
+    for ([_]*Snap{ &history, &reply }) |sn| try ln.snaps.append(gpa, sn);
+    // the next turn resumes it in place, and the history's state stays
+    const on = try ln.placeResume(&.{}, 8 * c, &reply, turn, &spans);
+    try std.testing.expect(!on.moved and on.base == 0 and !reply.stale and !history.stale);
+    // a new try without the reply resumes the history in place: no copy, the reply's state stale
+    const retry = try gpa.dupe(u32, turn);
+    defer gpa.free(retry);
+    for (retry[len..]) |*t| t.* +%= 7;
+    const off = try ln.placeResume(&.{}, 8 * c, &history, retry, &spans);
+    try std.testing.expect(!off.moved and off.base == 0 and !history.stale and reply.stale);
+}
+
+test "a state inside a reply resumes at any multiple of 128 before the replay, a prompt's at its chunk ends only" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.cfg.window = 128;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    var sn: Snap = .{ .id = 1, .at = 2 * c + 1920, .base = 0, .end = 6 * c, .reply = true, .buf = undefined };
+    try ln.snaps.append(gpa, &sn);
+    try std.testing.expectEqual(@as(?Refusal, null), ln.refusal(&sn, 4 * c));
+    try std.testing.expectEqual(@as(?Refusal, null), ln.refusal(&sn, sn.at + 128)); // the replay begins at it
+    try std.testing.expectEqual(@as(?Refusal, .near_end), ln.refusal(&sn, sn.at + 127)); // (the one 128 before it then)
+    sn.at -= 4;
+    try std.testing.expectEqual(@as(?Refusal, .off_chunk), ln.refusal(&sn, 4 * c));
+    sn.at = 2 * c + 1920;
+    sn.reply = false;
+    try std.testing.expectEqual(@as(?Refusal, .off_chunk), ln.refusal(&sn, 4 * c));
+}
+
+test "a pass from inside a chunk runs to that chunk's end first, then whole chunks" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var cfg: std.meta.Child(@TypeOf(@as(Model, undefined).eng.c)) = undefined;
+    var w: std.meta.Child(@TypeOf(@as(Model, undefined).eng.w)) = undefined;
+    var rings = [_]u64{ 1 << 20, 1 << 30 };
+    var view: [2]u64 = undefined;
+    var m: Model = undefined;
+    passModel(&m, &cfg, &w, &rings, &view);
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    var s: lanes.Stream = undefined;
+    const Case = struct { start: usize, len: usize, rows: []const usize };
+    for ([_]Case{
+        .{ .start = 0, .len = 2 * c + 300, .rows = &.{ c, c, 300 } },
+        .{ .start = c + 1920, .len = 3 * c + 300, .rows = &.{ 128, c, 300 } },
+        .{ .start = c + 128, .len = 2 * c, .rows = &.{1920} },
+        .{ .start = 2 * c + 640, .len = 2 * c + 900, .rows = &.{260} }, // past last_end: it keeps nothing
+    }) |x| {
+        ln.fill = .{ .s = &s, .slot = 0, .base = 0, .len = x.len, .replay = x.len - 128, .last_end = (x.len - 128) / c * c, .start = x.start, .keyed = true };
+        for (x.rows) |n| {
+            const cf = try ln.chunkBegin();
+            try std.testing.expectEqual([2]usize{ ln.fill.?.start, n }, [2]usize{ cf.start, cf.n });
+            ln.fill.?.start += n;
+        }
+        try std.testing.expectEqual(x.len, ln.fill.?.start);
+    }
 }
 
 test "a resume whose move cannot fit beside its own rows runs in place and stales only the sibling past it (a near-1M layout)" {
@@ -3333,6 +3439,8 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.eprefetch = null;
     m.eh = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
+    m.prefill_chunk = model.chunk_rows; // (chunkBegin's chunk; Model.open sets it from TF_DS_PREFILL_CHUNK_ROWS)
+    m.ch2 = null;
     m.gpa = std.testing.allocator; // (setSpans; a test with pictures frees m.spans)
     m.cfg.hidden = 8; // (a picture row: 16 bytes)
     m.image_rows = 1 << 16;

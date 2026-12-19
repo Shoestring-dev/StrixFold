@@ -16,7 +16,7 @@ const log_time = @import("log_time");
 
 pub const std_options: std.Options = .{ .logFn = log_time.logFn };
 
-const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--fix-k K] [--round-rows R] [--round-ms MS,...] [--draft-ms MS] [--streams S] [--modalities text|text_image] [--image-tokens N] [--hip-kit DIR] [--aio 0|1] [--side 0|1] [--logits-sha 0|1] [--logits-dump DIR]\n";
+const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--context C] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--fix-k K] [--round-rows R] [--round-ms MS,...] [--draft-ms MS] [--streams S] [--modalities text|text_image] [--image-tokens N] [--hip-kit DIR] [--aio 0|1] [--side 0|1] [--attn-side 0|1] [--logits-sha 0|1] [--logits-dump DIR]\n";
 
 const Request = struct {
     name: []const u8 = "",
@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
         .port = try std.fmt.parseInt(u16, args[6], 10),
         .kit_dir = args[7],
         .open_coll = if (gpu.backend == .hip) dsv41.tcp_coll.open else null,
+        .attn_side = gpu.backend == .hip, // --attn-side 0: off (rank 0: TF_DS_ATTN_SIDE)
     };
     var requests_file: ?[]const u8 = null;
     var parallel: ?usize = null; // default: every stream of the pool
@@ -112,6 +113,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.prefetch = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--side")) {
             o.side = !std.mem.eql(u8, val, "0");
+        } else if (std.mem.eql(u8, key, "--attn-side")) {
+            o.attn_side = gpu.backend == .hip and !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--graphs")) {
             o.graphs = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--serial")) {
@@ -151,6 +154,11 @@ pub fn main(init: std.process.Init) !u8 {
     o.loop = try dsv41.loop_adapter.Options.fromEnv();
     const loop_env_world = if (std.c.getenv("TF_TP_WORLD")) |v| std.mem.span(v) else null;
     try dsv41.loop_adapter.validateTopology(o.loop.?, o.rank, o.world, loop_env_world);
+    // states kept inside replies (both ranks alike, as the server's rank 0 in native.zig: the handshake checks it)
+    o.reply_states = dsv41.model.replyStatesFrom(if (std.c.getenv("TF_DS_REPLY_STATES")) |v| std.mem.span(v) else null) catch |err| {
+        log_time.print("tf-dsv41-lanes: {s}\n", .{dsv41.model.reply_states_help});
+        return err;
+    };
 
     var out_buf: [1 << 14]u8 = undefined;
     var out = std.Io.File.stdout().writer(io, &out_buf);

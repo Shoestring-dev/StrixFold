@@ -87,6 +87,10 @@ pub const Loaded = struct {
     snaps: ?Snaps = null,
     /// The prompt pass resumes and keeps prompts with images (lanes.zig keys their states by each picture's digest).
     cache_images: bool = false,
+    /// The row step at which states are kept inside replies too (TF_DS_REPLY_STATES; 0: prompt states only).
+    reply_rows: u32 = 0,
+    /// Of those a conversation holds its newest two and the multiples of this.
+    reply_grid: u32 = model.chunk_rows,
     /// Images in requests (the server renders their placeholders; the tower runs on this rank).
     vision: ?lanes.stream.Vision = null,
     /// Structured output and required calls (the tokenizer's vocabulary read at open).
@@ -189,6 +193,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     const draft_cost = if (getenv("TF_DS_DRAFT_MS")) |v| draft_mod.scheduler_costs.parseDraft(v) catch return error.BadDraftMs else draft_mod.draft_ms;
     const mods = try modalities(o);
     const image_rows = try model.imageRowsFrom(nonEmpty(getenv("TF_DS_IMAGE_TOKENS")), gpu.backend == .hip);
+    // TF_DS_REPLY_STATES=1 (both ranks; rank 1 reads it in lanes_main): prompt states kept inside replies too
+    const reply_states = try model.replyStatesFrom(getenv("TF_DS_REPLY_STATES"));
     const st = try gpa.create(State);
     errdefer gpa.destroy(st);
     st.gpa = gpa;
@@ -209,6 +215,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
+        .attn_side = gpu.backend == .hip and if (getenv("TF_DS_ATTN_SIDE")) |v| !std.mem.eql(u8, v, "0") else true,
         .engram_aio = if (getenv("TF_DS_ENGRAM_AIO")) |v| !std.mem.eql(u8, v, "0") else false,
         .pool = poolOf(o.context) catch |err| return if (err == error.PoolNeedsHip) err else error.BadPool,
         .context = o.context,
@@ -224,6 +231,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .open_coll = if (gpu.backend == .hip) @import("tcp_coll.zig").open else null,
         .disk = @import("disk.zig").wanted(world), // TF_DS_PROMPT_DISK_*: kept prompt states on disk (disk.zig)
         .loop = loop_cfg,
+        .reply_states = reply_states,
     });
     errdefer st.m.close();
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
@@ -274,7 +282,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     // the pool is the model's (preallocated): a stream takes no device memory of its own
     const L = lanes_mod.Lanes;
     const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .mode = L.snapModeFn, .tail = @intCast(st.m.cfg.window) };
-    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
+    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .reply_rows = if (reply_states) model.reply_rows else 0, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
 }
 
 /// TF_DS_FILL_IMAGES: unset, empty or "0" off, "1" on.
@@ -352,6 +360,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",
         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
         error.BadFillImages => "TF_DS_FILL_IMAGES: 0 (prompt passes with images read whole) or 1 (in slices, as TF_FILL_SLICE_MS)",
+        error.BadReplyStates => model.reply_states_help,
         error.BadImageRowsCache => "TF_DS_IMAGE_ROWS_CACHE_MIB: the encoded pictures' rows kept on rank 0, in MiB (empty or 0: none)",
         error.BadImageRowsBudget => "TF_DS_IMAGE_ROWS_BUDGET_MIB: the rows rank 0's encoder jobs may hold together, in MiB (empty or 0: no budget)",
         error.BadRoundMs => "TF_DS_ROUND_MS: a round's cost in ms by its rows from 1, comma separated, each finite and above 0 (at most 48)",

@@ -4,7 +4,7 @@
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
 
 TensorFold for AMD Strix Halo: DeepSeek-V4.1-Flash on two Strix Halo boxes, split across both over plain USB4
-networking.
+networking or RDMA.
 
 This is a fork of [TensorFold](https://github.com/ashhart/TensorFold) by way of
 [Bertholomus AI's DeepSeek fork](https://github.com/bertholomus/TensorFold). It adds an AMD HIP backend, kernels
@@ -17,13 +17,39 @@ machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX
 
 ![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
 
+## Since October
+
+This page first went up on 28 October: one pair of AMD Ryzen AI Halo boxes, DeepSeek's 1017 release, text only, one
+contributor. Since then:
+
+- **DeepSeek's December release, 1214,** runs beside 1017, from either published EXL3 pack:
+  [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md).
+- **RDMA between the boxes,** through network cards such as ConnectX, or over the USB4 cables themselves:
+  [docs/TUNING.md](docs/TUNING.md).
+- **Images,** read on the GPU with `MODALITIES=text_image`, or through a small local vision model:
+  [docs/LOOK-AT-IMAGE.md](docs/LOOK-AT-IMAGE.md).
+- **Kept prompt states on disk** (`PROMPT_DISK_GIB`), so a long conversation resumes after a restart without being
+  read again, and, opt-in, inside replies (`REPLY_STATES=1`), so a chat's next turn starts sooner.
+- **For agent harnesses,** a guard that ends thinking loops, and a guide to tool calls and repeat loops:
+  [docs/AGENTS.md](docs/AGENTS.md).
+- **Seven kinds of Strix Halo box,** on Debian, Ubuntu, Fedora and Void Linux: [docs/HARDWARE.md](docs/HARDWARE.md).
+- **Setup help:** a step-by-step guide from new boxes to a first answer
+  ([docs/GETTING-STARTED.md](docs/GETTING-STARTED.md)), a checker for your downloads (`tools/strixfold/doctor.py`),
+  and a guide for setting up with an AI coding tool ([docs/AI-SETUP.md](docs/AI-SETUP.md)).
+- **86 merged pull requests from 10 contributors,** and results from eight owners' pairs in
+  [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md).
+
+Engine pull requests merge after a two-box run shows that the default settings still give main's logits and replies,
+on both releases. The speed tables below are still the 20 October run; on owners' pairs since then, one chat writes
+63-74 tok/s on the benchmark's code case and 40-42 on prose.
+
 ## Results
 
 | | One chat | Prompt reading | Eight chats at once |
 |---|---:|---:|---:|
 | DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
 | This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
-| This port now | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
+| This port, two-cable build (20 Oct) | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
 | 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
 
 - One chat is 72.3% of two DGX Sparks; prompt reading is 70.8%.
@@ -37,8 +63,8 @@ machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX
 - Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
-has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
-fresh pair. Tell us where it gets stuck.
+has the lines to give the tool. It has been tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a fresh
+pair. Tell us where it gets stuck.
 
 New boxes? [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step from two AMD Ryzen AI Halo boxes
 or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Framework Desktops, Minisforum MS-S1 Maxes,
@@ -52,7 +78,7 @@ it as a worked example rather than a supported platform.
 
 | | |
 |---|---|
-| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each |
+| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each: AMD Ryzen AI Halo boxes for the published numbers, a pair of Bosgame M5s since November |
 | Link | two USB4 cables (thunderbolt_net), MTU 1500 on both |
 | GPU stack | ROCm 10.0.0-4 (HIP 7.15, clang 23), Linux kernel 7.2.7 |
 | Toolchain | Zig 0.17.0, Python 3.13 |
@@ -67,13 +93,16 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
 
 - An AMD HIP backend for the DeepSeek-V4.1 family. The branch this fork started from had no HIP code; TensorFold's main
   line has its own HIP backend, and the DeepSeek and two-box USB4 changes are being moved onto it as small pull requests
-  ([#2065](https://github.com/ashhart/TensorFold/issues/2065), [#2066](https://github.com/ashhart/TensorFold/issues/2066)).
+  ([#2065](https://github.com/ashhart/TensorFold/issues/2065), [#2066](https://github.com/ashhart/TensorFold/issues/2066));
+  five are merged so far.
 - Strix Halo kernels for the EXL3 weights, sparse attention, top-k and the routed experts.
 - Tensor parallel across two boxes over plain USB4 networking, with prompt reading running while data moves between
-  them, and the traffic split over both cables.
+  them, and the traffic split over both cables. RDMA too, over the USB4 cables or through network cards.
 - Drafting that gives exactly the same text with drafts on or off, and switches itself off when six or more chats are
   running.
 - Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
+- Kept prompt states, in memory and on disk, so a returning conversation skips re-reading what it already sent.
+- Both DeepSeek-V4.1-Flash releases (1017 and 1214) and image input.
 - Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
 
 The full list, file by file, is in [CHANGES.md](CHANGES.md).
