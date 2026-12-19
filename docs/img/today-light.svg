@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="899" height="299" rx="16" fill="#ffffff" stroke="#d8dee4"/>
+<rect x="0.5" y="0.5" width="899" height="64" rx="16" fill="#fbf6f2"/>
+<rect x="0.5" y="48" width="899" height="17" fill="#fbf6f2"/>
+<line x1="0.5" x2="899.5" y1="64.5" y2="64.5" stroke="#d8dee4"/>
+<circle cx="38" cy="32" r="6" fill="#b4632c"/>
+<text x="54" y="38" font-size="16" font-weight="600" fill="#1f2328">DeepSeek-V4.1-Flash on two AMD Strix Halo boxes</text>
+<text x="868" y="38" font-size="14" fill="#59636e" text-anchor="end">December 2026</text>
+<text x="60.0" y="128" font-size="15" font-weight="600" fill="#59636e" letter-spacing="0.4">ONE CHAT</text>
+<text x="60.0" y="190" font-size="56" font-weight="700" fill="#b4632c" letter-spacing="-1">77.1<tspan font-size="20" font-weight="600" fill="#1f2328" dx="8">tok/s</tspan></text>
+<text x="60.0" y="222" font-size="14" fill="#59636e">writing code, drafts on*</text>
+<line x1="310.7" x2="310.7" y1="96" y2="232" stroke="#e6e9ec"/>
+<text x="338.7" y="128" font-size="15" font-weight="600" fill="#59636e" letter-spacing="0.4">PROMPT READING</text>
+<text x="338.7" y="190" font-size="56" font-weight="700" fill="#b4632c" letter-spacing="-1">1,524<tspan font-size="20" font-weight="600" fill="#1f2328" dx="8">tok/s</tspan></text>
+<text x="338.7" y="222" font-size="14" fill="#59636e">a 64K-token prompt, cold*</text>
+<line x1="589.3" x2="589.3" y1="96" y2="232" stroke="#e6e9ec"/>
+<text x="617.3" y="128" font-size="15" font-weight="600" fill="#59636e" letter-spacing="0.4">EIGHT CHATS AT ONCE</text>
+<text x="617.3" y="190" font-size="56" font-weight="700" fill="#b4632c" letter-spacing="-1">104<tspan font-size="20" font-weight="600" fill="#1f2328" dx="8">tok/s</tspan></text>
+<text x="617.3" y="222" font-size="14" fill="#59636e">all eight together, drafts on</text>
+<text x="32" y="274" font-size="13" fill="#59636e">*Measured by our contributor twotwenty. Two boxes, two USB4 cables.</text>
+</svg>
