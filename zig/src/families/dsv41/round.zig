@@ -235,9 +235,6 @@ pub const Round = struct {
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
     cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
-    sside: ?gpu.Stream = null,
-    sfork: ?gpu.Event = null,
-    sjoin: ?gpu.Event = null,
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -422,9 +419,6 @@ pub const Round = struct {
         rd.cside = null;
         rd.cfork = null;
         rd.cjoin = null;
-        rd.sside = null;
-        rd.sfork = null;
-        rd.sjoin = null;
         rd.timer = null;
         return rd;
     }
@@ -949,8 +943,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lo: ?*const lo
     try rd.mark(e, .m_rt);
     if (lo) |l| {
         // the shared expert with its LoRA into the loop's sh_out; the routed combine adds it and skips the unrouted
-        // shared slot (store_y false). With SHARED_OVERLAP=1 (rd.sside) and decode rows (< fused_min_rows, so no
-        // hipBLAS handle is touched on the side stream), run loopSharedTotal beside the routed experts and add after.
+        // shared slot (store_y false).
         if (two2d(e) != null) return error.LoopNeedsTp2;
         const lp = loop orelse return error.NoLoop;
         const lx = loop_resident.CtxOf(lp);
@@ -1281,7 +1274,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                         try loop_ops.entry(&lp.k, e.s, lp.anchor_h, h, ew, lp.e_mid, lp.e_stat, spare, R, c.hc, d);
                         // Entry has consumed the prelude anchor. Reuse anchor_h for LoopCD's reference:
                         // h is pass 0's core output s0 here. Depth 2's `first` and `prev` are both s0.
-                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, h, lp.anchor_h, hb);
+                        if (cd_on) try gpu.copyD2DAsync(dd, e.s.handle, lp.anchor_h, h, hb);
                         std.mem.swap(u64, &h, &spare);
                     },
                     .stock => return error.NoLoop,
