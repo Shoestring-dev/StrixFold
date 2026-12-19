@@ -1,8 +1,4 @@
-//! R5-A loop-adapter GPU launchers and the host references that replay their exact reduction order (PR 3/PR 7).
-//! hip_load.zig binds the six loop.* kernels from the native kit; the kernels themselves are loop.hip. The
-//! references here are deliberately separate from loop_reference.zig's serial oracle math: they model the GPU's
-//! 256-lane partials, xor trees, wave-order sums, and increasing-input-order FMA so a GPU test can compare bits,
-//! while the serial references keep checking independently generated fixtures.
+//! R5-A loop-adapter GPU kernel launchers and host reduction-order references for loop.hip.
 const std = @import("std");
 const gpu = @import("gpu");
 const lr = @import("loop_reference.zig");

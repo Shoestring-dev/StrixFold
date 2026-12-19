@@ -756,8 +756,7 @@ fn readBack(gpa: std.mem.Allocator, d: *const gpu.Driver, ptr: u64, len: usize) 
     return out;
 }
 
-/// PR 4's resident upload against the real adapter, on each TP rank. Enabled by TF_DS_LOOP_TEST_ADAPTER and
-/// TF_DS_LOOP_TEST_MODEL so the ordinary PR 3 fixture run stays self-contained.
+/// Resident upload check against a real adapter on each TP rank (opt-in via TF_DS_LOOP_TEST_ADAPTER/MODEL).
 fn checkResident(r: *Receipt, e: *const Env, c: Case) !void {
     const gpa = e.gpa;
     const adapter = std.mem.span(std.c.getenv("TF_DS_LOOP_TEST_ADAPTER") orelse return error.MissingLoopAdapter);

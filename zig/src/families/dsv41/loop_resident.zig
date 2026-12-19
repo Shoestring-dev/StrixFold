@@ -1,6 +1,4 @@
-//! R5-A resident device state (PR 4): this rank's adapter slices, the core's pass-1 SWA rings, the loop-turn
-//! workspace, and the admission arithmetic that places them in the model's arena. Depth-2 execution is PR 5/6;
-//! Model.open admits the state and depth-1 remains byte-identical.
+//! R5-A resident device state: adapter slices, pass-1 SWA rings, loop-turn scratch, and arena layout.
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
@@ -218,8 +216,7 @@ pub fn plan(mode: Mode, d: Dims, world: usize, core: [2]u32, coda: [2]u32, strea
     const core_len = core[1] - core[0];
     const lora_layers = core_len + (coda[1] - coda[0]);
     if (mode == .r5a) {
-        // fused: both operand sets are uploaded. Prompt chunks use the transposed bf16 hipBLAS GEMMs; decode keeps
-        // the fp32 operands/kernels because the adapter files are F32 (bf16-rounded decode lost Agentic19 quality).
+        // fused uploads both fp32 decode operands and transposed bf16 prompt GEMM operands.
         p.weights = lora_layers * p.layer + p.entry + (if (fused) lora_layers * p.bf16 else 0);
         p.shared = shared_bytes;
     }

@@ -1,8 +1,5 @@
-/* R5-A's loop-adapter kernels on gfx1151 (PR 3, ADAPTER.md section 6): the entry anchor/prior transform and the
- * projection LoRA deltas. The entry geometry and reduction order are Kalibrated-Loop's dsv41_loop.cu (pinned
- * 68179767eee7f6a32ffd9c116a86dbd5b761965c), with the PR contract's explicit FMA: each product is fused into its
- * accumulator in increasing input order (-ffp-contract=off makes fmaf the only fused operation). FP32 accumulators
- * throughout; the only narrowings are the documented BF16 boundaries.
+/* R5-A loop-adapter kernels on gfx1151: entry transform, projection LoRA deltas, row-local reduction, and LoopCD.
+ * Explicit FP32 FMA accumulation in increasing input order (-ffp-contract=off) with BF16 boundaries.
  *
  * loop.lora_a: t[g][r][c] = sum_k f32(x[r, g*x_gstride + k]) * A[g][k][c] for c < C (16 or 32). A tile is four rows,
  * 256 threads: lane t accumulates k = t, t + 256, ... in order with fmaf, the 32 lanes reduce by xor shuffles
@@ -32,7 +29,7 @@
  * delta = sum_{c<128} fmaf(mid[c], B[c][n]) in c order and s_hat = (s/rs)*q. Grid (rows*hc, ceil(D/256)), 256
  * threads; out never aliases anchor or s.
  *
- * loop.cd: LoopCD-Hidden (PR 7), one 128-thread block per row-stream. pushed = fmaf(omega, final - ref, final);
+ * loop.cd: LoopCD-Hidden, one 128-thread block per row-stream. pushed = fmaf(omega, final - ref, final);
  * scale = rms(final)/rms(pushed); out = bf16(pushed * scale). The two sums use the entry kernel's 128-thread
  * xor/wave order. out may alias final; ref must stay separate.
  */

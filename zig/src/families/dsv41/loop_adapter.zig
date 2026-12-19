@@ -1,6 +1,4 @@
-//! R5-A loop-adapter admission (PR 1: configuration; PR 2: host loader and reference math; PR 4: resident state).
-//! Depth 1 is the stock path and adds nothing to the plan identity. PR 4 admits depth 2 through Model.open and
-//! loads its resident weights/rings. PR 5 adds depth-2 prefill and PR 6 depth-2 decode/verify.
+//! R5-A loop-adapter configuration, validation, and plan identity (depth 1 is stock).
 const std = @import("std");
 
 pub const host = @import("loop_adapter_host.zig");
@@ -22,7 +20,7 @@ pub const Options = struct {
     cd_omega: f32 = 0,
     cd_ref: CdRef = .prev,
     cd_ref_set: bool = false, // an explicit LOOP_CD_REF is a LoopCD request even with omega 0
-    resolved_digest: ?u64 = null, // the opened adapter's content digest (PR 4); null before admission
+    resolved_digest: ?u64 = null, // opened adapter content digest; null before admission
 
     /// The environment, with LOOP_* taking precedence over the Kalibrated/vLLM aliases.
     pub fn fromEnv() !Options {

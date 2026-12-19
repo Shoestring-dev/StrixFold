@@ -1,5 +1,4 @@
-//! The resident LoRA view shared by prompt execution and loop_resident.zig (PR 5). The types live here so prompt.zig
-//! never imports the resident allocator; loop_resident.zig re-exports them and fills them from the adapter.
+//! Resident LoRA view types shared between prompt execution and loop_resident.zig.
 const std = @import("std");
 const loop_ops = @import("loop_ops.zig");
 const weights = @import("weights.zig");
@@ -23,8 +22,7 @@ pub const Fused = struct {
     w2: Pair = .{ .a = 0, .b = 0, .k = 0, .n = 0 },
 };
 
-/// Rows from which the fused BF16 GEMMs beat the fp32 loop kernels on gfx1151 (measured): decode windows (<= 16 rows)
-/// run the fp32 kernels (6-8% faster there), prompt chunks (>= 64 rows) the hipBLAS GEMMs (+6% prefill).
+/// Minimum row count to dispatch LoRA projections to fused BF16 hipBLAS GEMMs instead of loop kernels.
 pub const fused_min_rows: usize = 64;
 
 /// One core/coda layer's resident adapter. wq_a and wkv share one packed lora_a; so do shared w1 and w3.
@@ -84,9 +82,7 @@ pub fn fusedFromEnv() bool {
     return !(std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true"));
 }
 
-/// TF_DS_LORA_DECODE_BF16: "1"/"true" lets decode windows read the fused transposed bf16 operands too. Default off:
-/// the 1214-loop adapter files are F32, and rounding them to bf16 for decode dropped Agentic19 at serving params
-/// from 17/19 (fp32 decode) to 13/19; prompt chunks still use the fused BF16 GEMMs when fusedFromEnv().
+/// TF_DS_LORA_DECODE_BF16: "1"/"true" enables bf16_t decode LoRA kernels (default off: fp32_t decode).
 pub fn decodeBf16FromEnv() bool {
     const v = std.c.getenv("TF_DS_LORA_DECODE_BF16") orelse return false;
     const s = std.mem.span(v);

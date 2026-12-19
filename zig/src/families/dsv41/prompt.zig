@@ -1844,9 +1844,7 @@ fn moeLo(e: *const Engine, ch: *Chunk, li: usize, l: *const loop_lora.Layer, lx:
     xs.slots = rslots;
     const shared_add = try loopSharedTotal(e, ch, ch.x, n, l, lx);
     const add = shared_add;
-    // the routed experts over the routed slots alone (sl - 1), then the loop's shared contribution added in the
-    // combine (add = sh_out, store_y false: no unrouted slot adds anything). PR96's decode path carries both args
-    // (decodeOpts); the old padded promptAdd path assumed ch.pa was a buffer, which on HIP it is not (in_place_hip: 0).
+    // Routed experts over routed slots (sl - 1) with the loop shared output added in combine (store_y false).
     var xsd = ch.xsd;
     xsd.slots = sl - 1;
     if (n >= exl3_experts.exact_rows) {

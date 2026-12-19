@@ -463,7 +463,7 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
-        // PR 4 admission: validate the recurrent core and open/verify the adapter before any model allocation that
+        // Validate the recurrent core and open/verify the adapter before allocating model buffers.
         // depends on it. The digest, not the export path, is what peers and sf-disk compare.
         const loop_dims = loop_resident.dimsOf(c);
         if (loop_mode == .zero) try loop_resident.validateCoreShape(c, loop_resident.default_core);
