@@ -1992,7 +1992,7 @@ pub const Model = struct {
                     try loop_ops.loopCd(&lp.k, e.s, ch.h, lp.anchor_h, ch.h, lp.cd_omega, ch.n * c.hc, c.hidden);
                 }
                 try prompt.attnMixes(e, ch, li);
-                if (taps and v.pass == 0) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
                 const ring = if (v.pass == 0) m.ring_view[li] else (lp.passRing(li) orelse return error.LoopNoPassRing) + m.fill_slot * e.ringBytes();
                 try prompt.attentionLo(e, ch, &m.view, &sh[1], li, ring, replay, li == cut, v.lora, &lx);
                 if (ch.attn_world != 1) try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
