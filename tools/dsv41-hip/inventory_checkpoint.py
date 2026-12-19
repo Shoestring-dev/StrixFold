@@ -241,7 +241,7 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
         entries.append([f"{prefix}|{str(cols)}|{str(rows)}|dense", "bfloat16", shape, offset, size])
         offset += size
 
-    # checkpoint.denseOf: a `.weight` in place of the trellis (the 1214 pack keeps these two at 16 bits)
+    # checkpoint.denseOf: a `.weight` in place of the trellis (a projection a pack keeps at 16 bits)
     is_dense = lambda prefix: prefix + ".weight" in tensors and prefix + ".trellis" not in tensors
     span = lambda per: (rank * per, (rank + 1) * per)
     def block(prefix, layer, expert_count):
@@ -260,12 +260,19 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
             exl3(f"{prefix}.attn.wo_a.slice.{g}", k=heads // groups * hd, n=olora)
         exl3(prefix + ".attn.wo_b", rows=span(groups // world * olora), n=d)
         if layer in kv:
-            exl3(prefix + ".attn.compressor.wkv", k=d)
+            # the compressor's projections, whole on every rank, may be kept at 16 bits
+            if is_dense(prefix + ".attn.compressor.wkv"):
+                dense(prefix + ".attn.compressor.wkv", k=d)
+            else:
+                exl3(prefix + ".attn.compressor.wkv", k=d)
             plain(prefix + ".attn.compressor.norm.weight")
             if layer >= len(ratios):
                 raise InputError("missing compression ratio")
             if ratios[layer] > 1:
-                exl3(prefix + ".attn.compressor.wgate", k=d)
+                if is_dense(prefix + ".attn.compressor.wgate"):
+                    dense(prefix + ".attn.compressor.wgate", k=d)
+                else:
+                    exl3(prefix + ".attn.compressor.wgate", k=d)
         if layer in ix:
             exl3(prefix + ".attn.indexer.wq_b", k=qlora)
             plain(prefix + ".attn.indexer.weights_proj.weight", "F32")

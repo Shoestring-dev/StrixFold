@@ -766,9 +766,15 @@ const Loader = struct {
             lay.wo_b.plan_n = @intCast(c.hidden);
         }
         if (c.kv_sources.has(i)) {
-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
+            // the compressor's projections may be kept at 16 bits (plan.Dense comp_wkv / comp_wgate)
+            var cb: [256]u8 = undefined;
+            const cw = try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p});
+            lay.comp_wkv = if (L.has(try plan.partKey(&cb, cw, null, null, "dense"))) try L.dense(cw, null, null) else try L.linear(cw, null, null);
             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
+            if (c.ratios[i] > 1) {
+                const cg = try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p});
+                lay.comp_wgate = if (L.has(try plan.partKey(&cb, cg, null, null, "dense"))) try L.dense(cg, null, null) else try L.linear(cg, null, null);
+            }
         }
         if (c.index_sources.has(i)) {
             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);

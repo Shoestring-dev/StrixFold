@@ -69,8 +69,8 @@ pub const Shards = struct {
     }
 };
 
-/// The blocks whose wo_b, shared expert's w2, indexer wk and Engram wkv the shards hold dense (`.weight` in place of
-/// `.trellis`; plan.Dense), the target layers' and, with `dspark`, the DSpark stages'.
+/// The blocks whose wo_b, shared w2, indexer wk, Engram wkv and compressor wkv / wgate the shards hold dense (`.weight`
+/// in place of `.trellis`; plan.Dense), the target layers' and, with `dspark`, the DSpark stages'.
 pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
     var dn: plan.Dense = .{};
     const blocks = c.layers + if (dspark and c.dspark_block > 0) c.draft_layers else 0;
@@ -84,6 +84,8 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk.weight", .{p})) != null) dn.idx_wk |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.engram.wkv.weight", .{p})) != null) dn.engram_wkv |= bit;
+        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv.weight", .{p})) != null) dn.comp_wkv |= bit;
+        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate.weight", .{p})) != null) dn.comp_wgate |= bit;
     }
     return dn;
 }
@@ -406,20 +408,26 @@ test "denseOf: the blocks whose indexer wk and Engram wkv are `.weight` tensors,
     const json = "{\"layers.2.attn.indexer.wk.weight\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[0,4]}," ++
         "\"layers.14.engram.wkv.weight\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[4,8]}," ++
         "\"layers.8.attn.indexer.wk.trellis\":{\"dtype\":\"I16\",\"shape\":[1,2],\"data_offsets\":[8,12]}," ++
-        "\"layers.1.engram.wkv.trellis\":{\"dtype\":\"I16\",\"shape\":[1,2],\"data_offsets\":[12,16]}}";
+        "\"layers.1.engram.wkv.trellis\":{\"dtype\":\"I16\",\"shape\":[1,2],\"data_offsets\":[12,16]}," ++
+        "\"layers.8.attn.compressor.wkv.weight\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[16,20]}," ++
+        "\"layers.8.attn.compressor.wgate.weight\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[20,24]}," ++
+        "\"layers.2.attn.compressor.wkv.trellis\":{\"dtype\":\"I16\",\"shape\":[1,2],\"data_offsets\":[24,28]}}";
     var file: std.ArrayList(u8) = .empty;
     defer file.deinit(a);
     var len: [8]u8 = undefined;
     std.mem.writeInt(u64, &len, json.len, .little);
     try file.appendSlice(a, &len);
     try file.appendSlice(a, json);
-    try file.appendSlice(a, &@as([16]u8, @splat(0)));
+    try file.appendSlice(a, &@as([28]u8, @splat(0)));
     try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
     const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer a.free(dir);
     var sh = try Shards.open(a, io, dir);
     defer sh.close(io);
     const dn = try denseOf(&sh, c, false);
+    // layer 8's compressor wkv and wgate dense, layer 2's wkv EXL3
+    try std.testing.expectEqual(@as(u64, 1 << 8), dn.comp_wkv);
+    try std.testing.expectEqual(@as(u64, 1 << 8), dn.comp_wgate);
     try std.testing.expectEqual(@as(u64, 1 << 2), dn.idx_wk);
     try std.testing.expectEqual(@as(u64, 1 << 14), dn.engram_wkv);
     try std.testing.expectEqual(@as(u64, 0), dn.wo_b | dn.shared_w2);

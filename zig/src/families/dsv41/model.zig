@@ -563,7 +563,8 @@ pub const Model = struct {
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2, the 1214 pack's indexer wk /
         // Engram wkv) needs dense.hip's kernels: refused here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0) or
-            (lay.idx_wk != null and lay.idx_wk.?.dense != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.dense != 0)) and m.dk == null)
+            (lay.idx_wk != null and lay.idx_wk.?.dense != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.dense != 0) or
+            (lay.comp_wkv != null and lay.comp_wkv.?.dense != 0) or (lay.comp_wgate != null and lay.comp_wgate.?.dense != 0)) and m.dk == null)
         {
             std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
             return error.MissingKernel;

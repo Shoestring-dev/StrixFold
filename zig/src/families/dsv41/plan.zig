@@ -93,14 +93,16 @@ pub const Split = struct {
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
 /// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
-/// in place of the EXL3 parts: a dense pack's layers 10-36), and whose attn.indexer.wk and engram.wkv it does (the
-/// 1214 pack's, kept at 16 bits): bit i for block i (a DSpark stage j is block layers + j). checkpoint.denseOf reads
-/// it off the shards; the 1017 EXL3 pack has none.
+/// in place of the EXL3 parts: a dense pack's layers 10-36), and whose attn.indexer.wk, engram.wkv and compressor wkv
+/// / wgate it does (kept at 16 bits): bit i for block i (a DSpark stage j is block layers + j). checkpoint.denseOf
+/// reads it off the shards; the 1017 EXL3 pack has none.
 pub const Dense = struct {
     wo_b: u64 = 0,
     shared_w2: u64 = 0,
     idx_wk: u64 = 0,
     engram_wkv: u64 = 0,
+    comp_wkv: u64 = 0,
+    comp_wgate: u64 = 0,
 
     pub fn has(set: u64, i: usize) bool {
         return i < 64 and (set >> @intCast(i)) & 1 != 0;
@@ -190,9 +192,16 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
     if (c.kv_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+        // the compressor's projections whole on every rank (replicated, as their EXL3 parts are)
+        if (Dense.has(dn.comp_wkv, i)) {
+            try b.dense(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null);
+        } else try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        if (c.ratios[i] > 1) {
+            if (Dense.has(dn.comp_wgate, i)) {
+                try b.dense(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null);
+            } else try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        }
     }
     if (c.index_sources.has(i)) {
         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
@@ -395,4 +404,31 @@ test "1214 dense: the indexer's wk whole and Engram wkv by the rank's input rows
         other_ekv = other_ekv or std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|tr");
     }
     try std.testing.expect(other_wk and other_ekv);
+}
+
+test "dense compressor: wkv and wgate whole on each rank, one bf16 slice each, in place of their parts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+    // a kv-source layer with a gate (ratio > 1)
+    var li: usize = 0;
+    while (li < c.layers and !(c.kv_sources.has(li) and c.ratios[li] > 1)) li += 1;
+    try std.testing.expect(li < c.layers);
+    const plain = try wants(a, c, .{ .rank = 0, .world = 2 }, true, .{});
+    const dn: Dense = .{ .comp_wkv = @as(u64, 1) << @intCast(li), .comp_wgate = @as(u64, 1) << @intCast(li) };
+    const w = try wants(a, c, .{ .rank = 0, .world = 2 }, true, dn);
+    try std.testing.expectEqual(plain.len - 2 * 2, w.len);
+    var kb: [96]u8 = undefined;
+    var gb: [96]u8 = undefined;
+    const kv = try std.fmt.bufPrint(&kb, "layers.{d}.attn.compressor.wkv|None|None|dense", .{li});
+    const gate = try std.fmt.bufPrint(&gb, "layers.{d}.attn.compressor.wgate|None|None|dense", .{li});
+    var seen: usize = 0;
+    for (w) |x| {
+        if (std.mem.eql(u8, x.key, kv) or std.mem.eql(u8, x.key, gate)) seen += @intFromBool(x.dtype.? == .bf16 and x.k16 == null);
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, kv[0 .. kv.len - "dense".len]) or std.mem.endsWith(u8, x.key, "|dense"));
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, gate[0 .. gate.len - "dense".len]) or std.mem.endsWith(u8, x.key, "|dense"));
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
 }
