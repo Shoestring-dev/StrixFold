@@ -1256,7 +1256,7 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = f.s.wantsLoop() };
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = self.m.loop_resident != null and f.s.wantsLoop() };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
