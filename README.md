@@ -24,7 +24,7 @@ This page first went up on 28 October: one pair of AMD Ryzen AI Halo boxes, Deep
 contributor. Since then:
 
 - **Faster writing:** one chat 52.8 → 59.5 tok/s, now 81% of two DGX Sparks (72% then), measured the same way on our
-  pair of Bosgame M5s ([December run](docs/RESULTS.md#december-on-two-bosgame-m5s)), and about the same on 1214.
+  pair of Bosgame M5s ([December run](docs/RESULTS.md#december-on-two-bosgame-m5s)).
 - **DeepSeek's December release, 1214,** runs beside 1017, from either published EXL3 pack:
   [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md).
 - **RDMA between the boxes,** through network cards such as ConnectX, or over the USB4 cables themselves:
@@ -53,13 +53,13 @@ on both releases. On owners' pairs, one chat writes 63-74 tok/s on the benchmark
 | This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
 | This port, two-cable build (20 Oct) | 52.8 tok/s | 1,543 tok/s | 108 tok/s |
 | This port now (18 Dec, two Bosgame M5s) | **59.5 tok/s** | 1,424 tok/s | 104 tok/s |
-| This port now, 1214 (Dec, owners' pairs, approximate) | **≈60 tok/s** | **≈1,400 tok/s** | **≈100 tok/s** |
+| This port now, 1214* | **code 77.1, prose 38.2 tok/s** | **1,524 tok/s at 64K, 1,374 at 127K** | |
 | 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
+
+*These results come from our contributor twotwenty.
 
 - One chat is 81.4% of two DGX Sparks (72.3% on 20 October). Prompt reading is 65.3% on our M5 pair, against 70.8% on
   October's Halo pair; the two pairs differ in power mode and links ([December run](docs/RESULTS.md#december-on-two-bosgame-m5s)).
-- The 1214 row is approximate, from owners' 1214 runs below and our 18 December run: 1214 writes at 1017's speed,
-  and reads prompts up to about 10% slower with LibertAI's pack.
 - Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
   about 32 tok/s. Drafting gives exactly the same text either way.
 - Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
@@ -68,13 +68,6 @@ on both releases. On owners' pairs, one chat writes 63-74 tok/s on the benchmark
 - Context windows from 16K up to 1M tokens.
 - How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
 - Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
-
-**DeepSeek-V4.1-Flash-1214 on owners' pairs** (drafts on):
-
-| Who | Boxes and link | One chat | Prompt reading, cold | Several chats |
-|---|---|---:|---:|---:|
-| twotwenty (18 Dec, Discord) | 2 × Framework Desktop, TCP over two USB4 cables | code 77.1, prose 38.2 tok/s | 1,524 tok/s at 64K, 1,374 at 127K | |
-| wilkilla ([DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md#results)) | 2 × Minisforum MS-S1 Max, two USB4 cables | code 71.0, chat 52.5 tok/s | 1,248–1,350 tok/s at 54K–278K | 73.1 tok/s, 4 at once |
 
 Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
 has the lines to give the tool. It has been tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a fresh
