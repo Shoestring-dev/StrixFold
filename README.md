@@ -5,8 +5,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 **Run DeepSeek-V4.1-Flash on two AMD Strix Halo mini PCs.** StrixFold splits the model across both boxes over plain
-USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix Halo (gfx1151). No NVIDIA hardware, no
-CUDA, no cloud.
+USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix Halo (gfx1151).
 
 <p align="center">
   <picture>
