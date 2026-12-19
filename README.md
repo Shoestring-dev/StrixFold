@@ -40,7 +40,7 @@ USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix H
 | | Tokens per second |
 |---|---:|
 | One chat, writing code* | **77.1** |
-| Prompt reading, a 64K-token prompt, cold* | **1,524** (1,374 at 127K) |
+| Prompt reading, a 64K-token prompt, cold* | **1,524** |
 | Eight chats at once, in total | **104** |
 
 *Measured by our contributor twotwenty.
