@@ -1,6 +1,7 @@
 # Results
 
-Measured on the two boxes described in the README, 18–22 October 2026. Nothing here is projected.
+Measured on the two boxes described in the README, 18–22 October 2026, and again on 18 December 2026 on our current
+pair ([December, on two Bosgame M5s](#december-on-two-bosgame-m5s)). Nothing here is projected.
 
 ## How we measure
 
@@ -23,7 +24,8 @@ Measured on the two boxes described in the README, 18–22 October 2026. Nothing
 |---|---|---:|---:|
 | DwarfStar (kyuz0's ROCm port of ds4), Q2 GGUF | 18 Oct | 13.3 | |
 | This port, first working run | 19 Oct | 20.6 | |
-| This port, two-cable build | 20 Oct | **52.84** | **72.3%** |
+| This port, two-cable build | 20 Oct | 52.84 | 72.3% |
+| This port, main, two Bosgame M5s | 18 Dec | **59.53** | **81.4%** |
 
 DwarfStar reaches 14.7 tok/s with the CPU set to its performance setting. The boxes serve at the default balanced
 power setting.
@@ -36,8 +38,10 @@ power setting.
 |---|---:|---:|---:|
 | DwarfStar | 8,159 tokens | ~268–285 | |
 | This port, first run | 8,165 tokens | 829 | |
-| This port now | 2,952 tokens | 1,413.8 | 73.6% (Spark 1,921.6) |
-| This port now | 11,594 tokens | **1,543.4** | **70.8%** (Spark 2,180.2) |
+| This port, 20 Oct | 2,952 tokens | 1,413.8 | 73.6% (Spark 1,921.6) |
+| This port, 20 Oct | 11,594 tokens | **1,543.4** | **70.8%** (Spark 2,180.2) |
+| This port, 18 Dec, two Bosgame M5s | 2,952 tokens | 1,262.1 | 65.7% (Spark 1,921.6) |
+| This port, 18 Dec, two Bosgame M5s | 11,594 tokens | 1,424.1 | 65.3% (Spark 2,180.2) |
 
 ## Several chats at once
 
@@ -45,10 +49,11 @@ power setting.
 
 | Chats at once | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Total tokens per second | 52.84 | 72.26 | 84.15 | 88.51 | 91.04 | 95.07 | 101.01 | 107.96 |
+| 20 Oct, total tokens per second | 52.84 | 72.26 | 84.15 | 88.51 | 91.04 | 95.07 | 101.01 | 107.96 |
+| 18 Dec, total tokens per second | 59.53 | | | | | | | 104.13 |
 
 Drafting is on. From six chats at once, the drafting switch stops drafting, which gives the 7- and 8-chat numbers
-their lift (+5.5% and +10.4%). Spark's published run has single batches for 1–4 chats and no data for 5–8, so we only
+their lift (+5.5% and +10.4% in October). December measured 1 and 8 chats only. Spark's published run has single batches for 1–4 chats and no data for 5–8, so we only
 compare one chat and prompt reading against it.
 
 ## Quality
@@ -56,6 +61,30 @@ compare one chat and prompt reading against it.
 The same weights give the same quality as the Spark build: MMLU-Pro 84.8% and HumanEval+ 92%. The output checks
 (`tools/dsv41-hip/gates.json`, `qualify.sh`) hold the logits hashes and decode receipts each build must match.
 Drafts on gives exactly the same text as drafts off.
+
+## December, on two Bosgame M5s
+
+Measured 18 December 2026 on main at `18c8ed2ad0`, with the October method above: the Spark run's prompt set v1,
+temperature 0, thinking off, every prompt cold, five repetitions, drafts on. The settings are the shipped `serve.conf`
+with `CONTEXT=16384` (October's window; the prompt split stays on) and `STREAMS=8`; one chat and prompt reading ran
+with `PARALLEL=1`, eight chats with `PARALLEL=8` and `POOL=131072`. The boxes are two Bosgame M5s (the same chip and
+memory as the Ryzen AI Halo pair) in their stock power mode, Debian 13, kernel 7.2.7, ROCm 10.0.0-4, two USB4 cables at
+20 Gb/s per lane with MTU 1500, and without the M5s' optional host-to-host setting
+([BOSGAME-M5.md](BOSGAME-M5.md#the-usb4-links)).
+
+One chat, median of five, tokens per second:
+
+| coding | json | narrative | prose | math | reasoning | summary | format | 8-category mean |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 81.18 | 56.50 | 40.04 | 44.46 | 69.14 | 61.75 | 42.41 | 80.73 | **59.53** |
+
+- One chat writes 12.7% faster than on 20 October, at 81.4% of two DGX Sparks (72.3% then).
+- Eight chats at once give 104.13 tok/s in total, each batch's reply tokens over its wall time (107.96 in October), and
+  each chat writes 15.4 tok/s.
+- Prompt reading is 1,262 tok/s at 2,952 tokens and 1,424 at 11,594, below the Halo pair's October 1,414 and 1,543. The
+  two pairs differ in power mode and links, so this row compares the pairs as well as the builds; the M5 pairs read
+  prompts more slowly than the Halo pair in November's agent work too ([Real agent work](#real-agent-work)).
+- Raw data: node1 `~/tfp/pr18/out/readme-dec18*` (each run's `bench.json` and report).
 
 ## Speed at long context
 

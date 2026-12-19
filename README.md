@@ -9,19 +9,22 @@ networking or RDMA.
 This is a fork of [TensorFold](https://github.com/ashhart/TensorFold) by way of
 [Bertholomus AI's DeepSeek fork](https://github.com/bertholomus/TensorFold). It adds an AMD HIP backend, kernels
 written for Strix Halo (gfx1151), and tensor parallel across two boxes over their USB4 ports. On two Ryzen AI Max+ 395
-machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX Sparks, with the same output quality.
+machines it runs DeepSeek-V4.1-Flash at about 81% of the speed of two NVIDIA DGX Sparks in one chat, with the same output
+quality.
 
-![One chat: 52.8 tokens per second, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
+![One chat: 59.5 tokens per second on 18 December, against 52.8 on 20 October, 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
 
-![Prompt reading: 1,543 tokens per second, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
+![Prompt reading: 1,424 tokens per second on 18 December on two Bosgame M5s, against 1,543 on 20 October on two Ryzen AI Halo boxes, about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
 
-![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
+![Several chats at once: 59.5 tokens per second for one chat and 104 for eight on 18 December, against 52.8 to 108 on 20 October](docs/img/several-chats.svg)
 
 ## Since October
 
 This page first went up on 28 October: one pair of AMD Ryzen AI Halo boxes, DeepSeek's 1017 release, text only, one
 contributor. Since then:
 
+- **Faster writing:** one chat 52.8 → 59.5 tok/s, now 81% of two DGX Sparks (72% then), measured the same way on our
+  pair of Bosgame M5s ([December run](docs/RESULTS.md#december-on-two-bosgame-m5s)).
 - **DeepSeek's December release, 1214,** runs beside 1017, from either published EXL3 pack:
   [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md).
 - **RDMA between the boxes,** through network cards such as ConnectX, or over the USB4 cables themselves:
@@ -36,12 +39,11 @@ contributor. Since then:
 - **Setup help:** a step-by-step guide from new boxes to a first answer
   ([docs/GETTING-STARTED.md](docs/GETTING-STARTED.md)), a checker for your downloads (`tools/strixfold/doctor.py`),
   and a guide for setting up with an AI coding tool ([docs/AI-SETUP.md](docs/AI-SETUP.md)).
-- **86 merged pull requests from 10 contributors,** and results from eight owners' pairs in
+- **87 merged pull requests from 10 contributors,** and results from eight owners' pairs in
   [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md).
 
 Engine pull requests merge after a two-box run shows that the default settings still give main's logits and replies,
-on both releases. The speed tables below are still the 20 October run; on owners' pairs since then, one chat writes
-63-74 tok/s on the benchmark's code case and 40-42 on prose.
+on both releases. On owners' pairs, one chat writes 63-74 tok/s on the benchmark's code case and 40-42 on prose.
 
 ## Results
 
@@ -49,10 +51,12 @@ on both releases. The speed tables below are still the 20 October run; on owners
 |---|---:|---:|---:|
 | DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
 | This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
-| This port, two-cable build (20 Oct) | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
+| This port, two-cable build (20 Oct) | 52.8 tok/s | 1,543 tok/s | 108 tok/s |
+| This port now (18 Dec, two Bosgame M5s) | **59.5 tok/s** | 1,424 tok/s | 104 tok/s |
 | 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
 
-- One chat is 72.3% of two DGX Sparks; prompt reading is 70.8%.
+- One chat is 81.4% of two DGX Sparks (72.3% on 20 October). Prompt reading is 65.3% on our M5 pair, against 70.8% on
+  October's Halo pair; the two pairs differ in power mode and links ([December run](docs/RESULTS.md#december-on-two-bosgame-m5s)).
 - Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
   about 32 tok/s. Drafting gives exactly the same text either way.
 - Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
@@ -78,8 +82,8 @@ it as a worked example rather than a supported platform.
 
 | | |
 |---|---|
-| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each: AMD Ryzen AI Halo boxes for the published numbers, a pair of Bosgame M5s since November |
-| Link | two USB4 cables (thunderbolt_net), MTU 1500 on both |
+| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each: AMD Ryzen AI Halo boxes for the October numbers, two Bosgame M5s in their stock power mode for December's |
+| Link | two USB4 cables (thunderbolt_net), MTU 1500 on both; the M5s at 20 Gb/s per lane, without their optional host-to-host setting |
 | GPU stack | ROCm 10.0.0-4 (HIP 7.15, clang 23), Linux kernel 7.2.7 |
 | Toolchain | Zig 0.17.0, Python 3.13 |
 | Model | DeepSeek-V4.1-Flash-1017 as an EXL3 2.9 bpw pack (211 GB), plus its Engram shards (203 GB). Not included: download them yourself. 1214 runs too: [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md). |
