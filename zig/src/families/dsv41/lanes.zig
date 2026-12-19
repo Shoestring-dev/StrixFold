@@ -1256,7 +1256,7 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = self.m.loop_resident != null and f.s.wantsLoop() };
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .loop = f.s.wantsLoop() };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
@@ -3058,6 +3058,7 @@ test "a pass from inside a chunk runs to that chunk's end first, then whole chun
     passModel(&m, &cfg, &w, &rings, &view);
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
     var s: lanes.Stream = undefined;
+    s.loop_policy = .always;
     const Case = struct { start: usize, len: usize, rows: []const usize };
     for ([_]Case{
         .{ .start = 0, .len = 2 * c + 300, .rows = &.{ c, c, 300 } },
