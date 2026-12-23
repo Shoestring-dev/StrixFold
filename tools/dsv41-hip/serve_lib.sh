@@ -137,6 +137,8 @@ serve_load() {
   case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
   COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-}
   case "$COLL_FOLD_HCPRE2" in ""|0|1) ;; *) die "COLL_FOLD_HCPRE2 must be empty, 0 or 1, not $COLL_FOLD_HCPRE2";; esac
+  ROUND_INDEX_ROWS=${ROUND_INDEX_ROWS:-}
+  case "$ROUND_INDEX_ROWS" in ""|0|1|check) ;; *) die "ROUND_INDEX_ROWS must be empty, 0, 1, or check, not $ROUND_INDEX_ROWS";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -358,6 +360,7 @@ serve_env() {
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
   [ -n "${COLL_FOLD_HCPRE2:-}" ] && SERVE_ENV+=(TF_DS_COLL_FOLD_HCPRE2="$COLL_FOLD_HCPRE2")
+  [ -n "${ROUND_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_INDEX_ROWS="$ROUND_INDEX_ROWS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's
