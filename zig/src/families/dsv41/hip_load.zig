@@ -69,6 +69,7 @@ pub const params = struct {
     // exl3_linear.zig: one by-value struct each (RArgs 392 B, GArgs 1,424 B)
     pub const Exl3RotMany = extern struct { a: exl3_linear.RArgs };
     pub const Exl3GLinear = extern struct { a: exl3_linear.GArgs };
+    pub const Exl3GLinearPair = extern struct { a: exl3_linear.GArgs, ctl: u64 };
     // exl3_experts.zig (a/b: gate and up, or down twice)
     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
     // dense.zig (p-par, dense.hip)
@@ -278,6 +279,22 @@ pub fn coverage(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: 
     if (scan(w, pf, lg, xk, true).missing > 0) return error.MissingKernel;
 }
 
+/// TF_DS_DENSE_FUSE: a layer (the drafter's too) one launch can run must have its kernel; the others keep two launches.
+pub fn densePairs(w: *const weights.Weights, lg: *const exl3_linear.Kernels) !void {
+    var n: usize = 0;
+    var two: usize = 0;
+    for ([_][]const weights.Layer{ w.layers, if (w.dspark) |ds| ds.blocks else &.{} }) |ls| for (ls) |*lay| {
+        const group = lay.wo_a[0..lay.groups];
+        if (!exl3_linear.pairShape(group, lay.wo_b)) {
+            two += 1;
+        } else if (exl3_linear.pairOf(lg, group, lay.wo_b) == null) {
+            std.log.err("dsv41: TF_DS_DENSE_FUSE: the kit has no exl3.glinear_pair for layer {d}'s K2 {d}", .{ lay.idx, lay.wo_b.k2 });
+            return error.MissingKernel;
+        } else n += 1;
+    };
+    std.log.info("dsv41: TF_DS_DENSE_FUSE: wo_a and wo_b of {d} layers in one launch, up to {d} rows ({d} layers keep two)", .{ n, exl3_linear.pair_rows, two });
+}
+
 fn scan(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels, log: bool) Coverage {
     var c: Coverage = .{ .pf = pf, .lg = lg, .xk = xk, .log = log };
     for (w.layers) |*lay| c.layer(lay, true);
@@ -402,13 +419,16 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     return k;
 }
 
-/// The dense decode path: exl3.rot_many, and exl3.glinear by {k2, cb, warps 4 | 8}.
+/// The dense decode path: exl3.rot_many, exl3.glinear by {k2, cb, warps 4 | 8}, exl3.glinear_pair (if any) by k2.
 pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
     var k: exl3_linear.Kernels = .{ .module = undefined, .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
     for (kit.entries, 0..) |*e, i| if (std.mem.eql(u8, e.k.id, "exl3.glinear")) {
         const warps = try specValue(e, "warps", 8);
         if (warps != 4 and warps != 8) return error.KitManifest;
         k.glinear[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)][if (warps == 8) 1 else 0] = try bindAt(kit, i, "exl3.glinear", params.Exl3GLinear);
+    } else if (std.mem.eql(u8, e.k.id, "exl3.glinear_pair")) {
+        if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1 or try specValue(e, "warps", 4) != 4) return error.KitManifest;
+        k.glinear_pair[try specValue(e, "k2", 16)] = try bindAt(kit, i, "exl3.glinear_pair", params.Exl3GLinearPair);
     };
     return k;
 }
@@ -673,6 +693,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try std.testing.expect(seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][0].?.handle) or seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][1].?.handle));
     try expectLaunch(0, p.Exl3GLinear, .{ .d = &fake_driver, .handle = @ptrFromInt(seen.launches[0].handle) });
     seen.n = 0;
+    lg.glinear_pair[6] = fake(&n);
+    try expectPacked(exl3_linear.glinearPair(lg.glinear_pair[6].?, s, &.{call}, call, 4, 0x5000, 0x6000), .{.{ lg.glinear_pair[6].?, p.Exl3GLinearPair }});
 
     var xk: exl3_experts.Kernels = .{
         .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),

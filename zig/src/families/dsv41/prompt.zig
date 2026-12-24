@@ -158,6 +158,7 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
+    dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
@@ -315,6 +316,7 @@ pub const Chunk = struct {
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
+    pair_ctl: u64 = 0, // TF_DS_DENSE_FUSE: exl3.glinear_pair's int32 [16] zeros
     counters: [640]Counter = undefined,
     n_counters: usize = 0,
     // a dense projection with bf16 out (the 1214 pack's indexer wk): its fp32 rows before their rounding
@@ -564,6 +566,7 @@ pub const Chunk = struct {
             ch.taps = o.taps;
             ch.gxh = o.gxh;
             ch.gz = o.gz;
+            ch.pair_ctl = o.pair_ctl;
             ch.dense_y = o.dense_y;
             ch.dense_y_bytes = o.dense_y_bytes;
             return ch;
@@ -663,6 +666,10 @@ pub const Chunk = struct {
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
+        if (e.dense_fuse != .off) {
+            ch.pair_ctl = try a.take(exl3_linear.pair_ctl_bytes);
+            try fill(e, ch.pair_ctl, 0, exl3_linear.pair_ctl_bytes);
+        }
         {
             // a dense indexer wk or compressor wkv rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
             var dense_n: usize = 0;
@@ -841,6 +848,23 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
     for (calls) |*c| c.counters = try counterOf(ch, c.layer);
     try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
+}
+
+/// groupedRotated of `calls`, then of `last`, which reads their rows: TF_DS_DENSE_FUSE=1 joins them where it can.
+pub fn groupedPair(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call, last: exl3_linear.Call) !void {
+    var l = [_]exl3_linear.Call{last};
+    if (e.dense_fuse == .split) if (exl3_linear.pairKernel(e.lin, calls, last, m)) |f| return fusedPair(e, ch, f, m, calls, last);
+    try groupedRotated(e, ch, m, calls);
+    try groupedRotated(e, ch, m, &l);
+}
+
+/// The one launch of pairKernel's f (pair_rows rows of both groups' partials fit ch.gz, sized for either at 128).
+pub fn fusedPair(e: *const Engine, ch: *const Chunk, f: gpu.Function, m: usize, calls: []exl3_linear.Call, last: exl3_linear.Call) !void {
+    if (ch.pair_ctl == 0) return error.NoPairCtl;
+    var l = last;
+    for (calls) |*c| c.counters = try counterOf(ch, c.layer);
+    l.counters = try counterOf(ch, last.layer);
+    try exl3_linear.glinearPair(f, e.s, calls, l, m, ch.gz, ch.pair_ctl);
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the
@@ -2264,4 +2288,100 @@ test "partitioning keeps the original Triton path when native row-invariant scor
     ch.spans = &.{};
     // The eligibility check must stop before touching any layer or GPU pointer on the Triton-only path.
     try std.testing.expect((try indexRowPlan(&e, &ch, 0)) == null);
+}
+
+test "TF_DS_DENSE_FUSE: wo_a and wo_b in one launch, each layer's fields and programs as in the two; else those two" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const G = exl3_linear.GArgs;
+    const F = struct {
+        const L = struct { f: usize, x: u32, bx: u32, shared: u32, a: G, ctl: ?u64 };
+        var l: [4]L = undefined;
+        var n: usize = 0;
+        var driver: gpu.Driver = undefined;
+        fn before(f: gpu.Function, cfg: gpu.Config, args: *const gpu.Args) gpu.Error!void {
+            l[n] = .{ .f = @intFromPtr(f.handle), .x = cfg.grid.x, .bx = cfg.block.x, .shared = cfg.shared, .a = std.mem.bytesToValue(G, args.storage[0..@sizeOf(G)]), .ctl = args.integer(1) };
+            n += 1;
+        }
+        fn accept(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            return 0;
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = F.before;
+    F.driver.api.hipModuleLaunchKernel = F.accept;
+    const d = &F.driver;
+    const cb = exl3_linear.codebook_mul1;
+    var lin: exl3_linear.Kernels = .{ .module = undefined, .rot_many = undefined, .kit_owned = true };
+    for ([_]usize{ 10, 12 }) |k2| {
+        lin.glinear[k2][cb][0] = .{ .d = d, .handle = @ptrFromInt(0x100 + k2) };
+        lin.glinear_pair[k2] = .{ .d = d, .handle = @ptrFromInt(0x200 + k2) };
+    }
+    var e: Engine = undefined;
+    e.lin = &lin;
+    e.s = .{ .d = d, .handle = @ptrFromInt(0x20) };
+    var ch: Chunk = undefined;
+    ch.gz = 0x1000000;
+    ch.pair_ctl = 0x9000;
+    ch.n_counters = 5;
+    // the served shapes: a rank's four groups of 4,096 x 1,024, then 4,096 x 5,120
+    const wo_b: weights.Linear = .{ .words = 0x5000, .suh = 0x5100, .svh = 0x5200, .k = 4096, .n = 5120, .k2 = 10 };
+    var calls: [4]exl3_linear.Call = undefined;
+    var last: exl3_linear.Call = undefined;
+    for ([_]u32{ 10, 12 }) |k2| for ([_]usize{ 1, 5, 8, 16, 17 }) |m| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| {
+        for (&calls, 0..) |*c, g| {
+            const w = 0x1000 * (g + 1);
+            ch.counters[g] = .{ .words = w, .ptr = w + 0x800 };
+            c.* = .{ .layer = .{ .words = w, .suh = w + 0x100, .svh = w + 0x200, .k = 4096, .n = 1024, .k2 = k2 }, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = 0x100000 + g * m * 4096 * 2, .y = 0x200000 + g * 2048, .ldy = 4096, .y_dtype = .bf16, .counters = 0, .rot = .{ .suh = wo_b.suh, .xh = 0x300000, .ldr = 4096, .off = @intCast(g * 1024) } };
+        }
+        ch.counters[4] = .{ .words = wo_b.words, .ptr = 0x5800 };
+        last = .{ .layer = wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = 0x300000, .y = 0x400000, .ldy = 5120, .y_dtype = .f32, .counters = 0 };
+        last.layer.k2 = k2;
+        // the two launches, then what the setting gives
+        e.dense_fuse = .off;
+        F.n = 0;
+        try groupedPair(&e, &ch, m, &calls, last);
+        try std.testing.expectEqual(@as(usize, 2), F.n);
+        const two = F.l;
+        e.dense_fuse = mode;
+        F.n = 0;
+        try groupedPair(&e, &ch, m, &calls, last);
+        if (mode != .split or m > 16) {
+            try std.testing.expectEqual(@as(usize, 2), F.n);
+            for (two[0..2], F.l[0..2]) |a, b| try std.testing.expectEqualDeep(a, b);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), F.n);
+        const one = F.l[0];
+        try std.testing.expectEqual(@as(usize, 0x200 + k2), one.f);
+        try std.testing.expectEqual(two[0].x + two[1].x, one.x);
+        try std.testing.expectEqual(@as(u32, 256 + 320), one.x);
+        try std.testing.expectEqual([2]u32{ two[0].bx, two[0].shared }, [2]u32{ one.bx, one.shared });
+        try std.testing.expectEqual(ch.pair_ctl, one.ctl.?);
+        try std.testing.expectEqual([3]c_int{ 5, @intCast(m), 1 }, [3]c_int{ one.a.n, one.a.M, one.a.discard });
+        for (two[0].a.l[0..4], one.a.l[0..4]) |a, b| try std.testing.expectEqualDeep(a, b);
+        var b = one.a.l[4];
+        try std.testing.expectEqual(@as(c_int, 256), b.first);
+        // wo_b's partials start where wo_a's end
+        try std.testing.expectEqual(ch.gz + 8 * m * 4 * 1024 * 4, b.Z);
+        b.first = 0;
+        b.Z = ch.gz;
+        try std.testing.expectEqualDeep(two[1].a.l[0], b);
+        // both launches' partials fit what the buffer is sized for (either group at 128 rows)
+        try std.testing.expect(8 * m * (4 * 1024 + 5120) <= exl3_linear.zFloats(&.{wo_b}, 128));
+    };
+    // what no single launch can run keeps the two: another K2, rows that are not the ones wo_b reads, no kernel
+    try std.testing.expect(exl3_linear.pairKernel(&lin, &calls, last, 5) != null);
+    var bad = calls;
+    bad[2].layer.k2 = 10;
+    try std.testing.expect(exl3_linear.pairKernel(&lin, &bad, last, 5) == null);
+    bad = calls;
+    bad[3].rot.?.off = 0;
+    try std.testing.expect(exl3_linear.pairKernel(&lin, &bad, last, 5) == null);
+    bad = calls;
+    bad[0].rot = null;
+    try std.testing.expect(exl3_linear.pairKernel(&lin, &bad, last, 5) == null);
+    try std.testing.expect(exl3_linear.pairKernel(&lin, calls[0..3], last, 5) == null);
+    lin.glinear_pair[12] = null;
+    try std.testing.expect(exl3_linear.pairKernel(&lin, &calls, last, 5) == null);
 }
