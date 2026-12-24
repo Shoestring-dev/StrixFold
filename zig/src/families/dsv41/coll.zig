@@ -78,6 +78,8 @@ pub const Phase = enum(u16) {
     prompt_index, // opt-in query-row partition: selected int64 indices, always DMA-BUF
     round_head_cand, // TF_DS_HEAD_ARGMAX sampled rows: each rank's half's top candidates, a fixed stride a row
     round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
+    round_engram_rows, // TF_DS_ROUND_ENGRAM_ROWS: the ranks' Engram input rows, bf16 [R, engram_wkv.k]
+    round_engram_sums, // TF_DS_ROUND_ENGRAM_ROWS: each rank's column half of the projections' sum, bf16 [R, engram_wkv.n / 2]
     test_only = 0xffff,
 };
 
