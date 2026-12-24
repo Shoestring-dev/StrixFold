@@ -515,10 +515,7 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
         @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
-        t.w.close(std.time.ns_per_s);
-        if (t.w2) |*w2| w2.close(std.time.ns_per_s);
-        if (t.thread) |th| th.join();
-        if (t.thread2) |th| th.join();
+        endWires(&t.w, if (t.w2) |*w2| w2 else null, &.{ t.thread, t.thread2 });
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
         t.slab.free();
@@ -527,6 +524,15 @@ pub const TcpProxy = struct {
         gpa.destroy(t);
     }
 };
+
+/// Ends both wires' calls, joins the threads that make them, then closes the sockets: none is left open or used after.
+fn endWires(w: *wire.Wire, w2: ?*wire.Wire, threads: []const ?std.Thread) void {
+    w.shutdown();
+    if (w2) |x| x.shutdown();
+    for (threads) |th| if (th) |t| t.join();
+    w.close(std.time.ns_per_s);
+    if (w2) |x| x.close(std.time.ns_per_s);
+}
 
 /// The device waits' deadline in wall-clock ticks (u128: 600 s at 100 MHz is past u64 as a product of nanoseconds).
 pub fn deadlineTicks(wall_clock_hz: u64, wait_ns: u64) u64 {
@@ -775,6 +781,26 @@ fn slabRun(stripe_min: ?u64) !void {
         try testing.expectEqual(split, rk[0].w2.?.seq);
         try testing.expectEqual(split, rk[1].w2.?.seq);
     }
+}
+
+test "endWires: threads waiting in an exchange on both cables end, and no socket stays open" {
+    const gpa = testing.allocator;
+    const rk = try rankPair(gpa, 8192);
+    defer for (rk) |r| {
+        r.close();
+        gpa.destroy(r);
+    };
+    // rank 0 stages a gather split over both cables; rank 1 never does
+    rk[0].shared.slot[1].bytes = 16384;
+    @atomicStore(u64, &rk[0].shared.slot[1].ready, 1, .release);
+    const fds = [2]c.fd_t{ rk[0].w.fds[0], rk[0].w2.?.fds[0] };
+    const t0 = try std.Thread.spawn(.{}, Rank.runCore, .{rk[0]});
+    const t1 = try std.Thread.spawn(.{}, Rank.runSecond, .{rk[0]});
+    sleepNs(50 * std.time.ns_per_ms); // (into the exchange; the same holds before it)
+    rk[0].stop.store(1, .release);
+    endWires(&rk[0].w, &rk[0].w2.?, &.{ t0, t1 });
+    try testing.expectEqual([2]c.fd_t{ -1, -1 }, .{ rk[0].w.fds[0], rk[0].w2.?.fds[0] });
+    for (fds) |fd| try testing.expect(c.fcntl(fd, c.F.GETFD) < 0);
 }
 
 test "a slot is not reused before it was consumed: a stalled collect stops the stage, not the data" {
