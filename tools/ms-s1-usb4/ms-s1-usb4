@@ -1,0 +1,139 @@
+#!/bin/bash
+# ms-s1-usb4: AMD's USB4 host-to-host setting for the front USB4 ports of a pair of Minisforum MS-S1 MAX (board SHWSA).
+# Run as root, installed root-owned at /usr/local/sbin/ms-s1-usb4; it refuses any other board. See README.md.
+#   ms-s1-usb4 status   each front cable's partner and trained speed; whether the setting was applied since the start
+#   ms-s1-usb4 awake    keep the two front controllers out of runtime sleep
+#   ms-s1-usb4 test     send only the SMU's test message
+#   ms-s1-usb4 on|off   apply the setting, or the BIOS's "Disabled". On both boxes at once, with the model stopped: the
+#                       driver is unloaded and both routers reset, so all USB4 links of the box drop for ~10-20 s
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+MOD=/usr/local/lib/ms-s1-usb4/bos_usb4h2h.ko
+SHA=  # the sha256sum of YOUR bos_usb4h2h.ko (README.md); test, on and off refuse to run while this is empty
+NHIS="0000:bf:00.5 0000:bf:00.6"          # the front ports' AMD routers; never the rear ports' Intel controller
+STATE=/run/ms-s1-usb4
+BIOSES="1.13"  # the BIOS versions the module's router numbers were tried on; MS_S1_USB4_ANY_BIOS=1 skips this check
+die() { echo "ms-s1-usb4: $*" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die "run as root"
+exec 8> /run/ms-s1-usb4.lock; flock -n 8 || die "already running"
+[ "$(cat /sys/class/dmi/id/board_name)" = SHWSA ] || die "not an MS-S1 MAX (SHWSA) board"
+for p in $NHIS; do
+  [ "$(cat /sys/bus/pci/devices/$p/vendor)" = 0x1022 ] && grep -qE '^0x158[de]$' /sys/bus/pci/devices/$p/device || die "$p is not the AMD USB4 router"
+  grep -qw acpi /sys/bus/pci/devices/$p/reset_method || die "$p has no ACPI reset"
+done
+awake() { for p in $NHIS; do echo on > /sys/bus/pci/devices/$p/power/control; done; }
+partner() {  # the sysfs folder of the box on the other end of a router's cable; empty when none is
+  local d
+  for d in "/sys/bus/pci/devices/$1"/domain*/*-0/*-[1-9a-f]; do
+    grep -qsx DEVTYPE=thunderbolt_xdomain "$d/uevent" && { echo "$d"; break; }
+  done
+  return 0
+}
+plugged() {  # a disk or dock on any USB4 port, which unloading the driver would cut off
+  local d
+  for d in /sys/bus/thunderbolt/devices/*-[1-9a-f]*; do
+    grep -qsx DEVTYPE=thunderbolt_device "$d/uevent" && { cat "$d/device_name" 2>/dev/null || echo "a device"; break; }
+  done
+  return 0
+}
+net() { ls -d /sys/bus/pci/devices/$1/domain*/*/*/*/net/* 2>/dev/null | head -1; }  # the network interface of a router's cable
+status() {
+  echo "setting this boot: $(cat $STATE 2>/dev/null || echo 'not applied by this script')"
+  local p n d
+  for p in $NHIS; do
+    n=$(net $p) || true
+    if [ -n "$n" ] && d=$(readlink -e "$n/device/.."); then
+      echo "$p: $(basename "$n") to $(cat "$d/device_name") $(cat "$d/rx_speed") x$(cat "$d/rx_lanes") $(cat "$n/operstate"), power control $(cat /sys/bus/pci/devices/$p/power/control)"
+    else echo "$p: no partner"; fi
+  done
+}
+partners() { for p in $NHIS; do [ -n "$(partner $p)" ] || return 1; done; }
+linked() {  # both cables' interfaces are up and have an address
+  local p n a
+  for p in $NHIS; do
+    n=$(net $p) || true
+    [ -n "$n" ] && [ "$(cat "$n/operstate")" = up ] || return 1
+    a=$(ip -o addr show dev "$(basename "$n")" scope global -tentative -dadfailed) && [ -n "$a" ] || return 1
+  done
+}
+check_bios() {
+  local v; v=$(cat /sys/class/dmi/id/bios_version)
+  [[ " $BIOSES " == *" $v "* ]] || [ "${MS_S1_USB4_ANY_BIOS:-}" = 1 ] || die "BIOS $v was never tried (only $BIOSES): its router numbers may differ, and a wrong message can hang the box. README.md, The risk"
+}
+check_mod() {
+  [ -n "$SHA" ] || die "pin your module's SHA-256 in $0 first (SHA=)"
+  [ "$(stat -c %U:%a "$MOD")" = root:644 ] || die "$MOD is not root-owned 644"
+  [ "$(sha256sum "$MOD" | cut -d' ' -f1)" = "$SHA" ] || die "$MOD does not match the pinned SHA-256"
+  [ "$(modinfo -F vermagic "$MOD" | cut -d' ' -f1)" = "$(uname -r)" ] || die "$MOD is not built for this kernel, $(uname -r): build it again"
+}
+send() {  # send PARAM: load the module once, print only the lines after our own marker, unload it
+  local m="ms-s1-usb4 marker $$ $RANDOM$RANDOM" rc=0
+  echo "$m" > /dev/kmsg || return 1
+  insmod "$MOD" "$1" || rc=1
+  [ $rc = 1 ] || rmmod bos_usb4h2h || die "bos_usb4h2h does not unload"
+  dmesg | awk -v m="$m" 'f && /bos_usb4h2h/ { print } index($0, m) { f = 1 }' > /run/ms-s1-usb4.msg || die "cannot read the kernel log"
+  cat /run/ms-s1-usb4.msg
+  return $rc
+}
+smu_test() {  # the module loads (Secure Boot takes its signature) and the SMU answers; changes nothing
+  send test_only=1 || die "the module does not load: with Secure Boot on, sign it with a key this box trusts"
+  grep -q 'response 0x1, arg0 0x1234 -> 0x1235' /run/ms-s1-usb4.msg || die "unexpected SMU answer: stop here"
+}
+unused() {  # nothing on this box needs the links that are about to drop
+  local d rc=0
+  pgrep -x 'ds4|ds4-server|ds4-bench|tensorfold-nati|tf-dsv41-lanes|tf-dsv41-layer' > /dev/null || rc=$?
+  [ $rc != 0 ] || die "an engine is running: stop the pair first"
+  [ $rc = 1 ] || die "pgrep failed: cannot tell whether an engine is running"
+  d=$(plugged); [ -z "$d" ] || die "$d is plugged into a USB4 port and would be cut off: unplug it first"
+  [ -e /sys/module/thunderbolt/initstate ] || die "the USB4 driver is not a loaded module: it cannot be unloaded"
+  d=$(ls /sys/module/thunderbolt/holders) || die "cannot list what uses the USB4 driver"
+  d=$(grep -vx thunderbolt_net <<< "$d" || true)
+  [ -z "$d" ] || die "$d uses the USB4 driver: it cannot be unloaded"
+}
+RESETTING='' WAS=''
+restore() {  # however apply ends: the driver comes back, and a router's own reset method
+  [ -z "$RESETTING" ] || echo "$WAS" > "$RESETTING/reset_method" || true
+  modprobe thunderbolt || true; modprobe thunderbolt_net || true; awake || true
+}
+apply() {  # apply 1|0: everything that can be checked is checked before a link drops
+  local d p n=0
+  check_bios
+  check_mod
+  unused
+  if [ "$1" = 1 ]; then  # at a start the other box may still be on its way
+    for _ in $(seq 1 60); do partners && break; sleep 1; done
+    partners || die "no box on the other end of both front cables: nothing was changed"
+  fi
+  smu_test
+  unused  # again: the wait may have taken a minute
+  trap restore EXIT
+  modprobe -r thunderbolt_net
+  modprobe -r thunderbolt
+  [ ! -e /sys/module/thunderbolt ] || die "the USB4 driver did not unload"
+  echo unknown > $STATE
+  send "enable=$1"
+  [ "$(grep -c 'USB config update.*response 0x1,' /run/ms-s1-usb4.msg)" = 2 ] || die "a router did not accept the message"
+  for p in $NHIS; do
+    d=/sys/bus/pci/devices/$p; WAS=$(cat $d/reset_method); RESETTING=$d
+    echo acpi > $d/reset_method; echo 1 > $d/reset || die "$p: reset failed"
+    echo "$WAS" > $d/reset_method; RESETTING=''; echo "$p reset"
+  done
+  [ "$1" = 1 ] && echo on > $STATE || echo off > $STATE
+  modprobe thunderbolt; modprobe thunderbolt_net; awake
+  if [ "$1" = 0 ]; then status; return; fi  # undoing works with a cable out
+  for _ in $(seq 1 100); do  # up for 10 s on end: the other box may reset its side just after this one
+    if linked; then n=$((n + 1)); else n=0; fi
+    [ $n -lt 11 ] || break
+    sleep 1
+  done
+  status
+  [ $n -ge 11 ] && linked || die "a cable is not up with an address (is the other box done too?)"
+}
+case "${1:-status}" in
+  status) status ;;
+  awake) awake; echo "kept awake" ;;
+  test) check_bios; check_mod; smu_test ;;
+  on) apply 1 ;;
+  off) apply 0 ;;
+  *) die "unknown command (status, test, awake, on, off)" ;;
+esac

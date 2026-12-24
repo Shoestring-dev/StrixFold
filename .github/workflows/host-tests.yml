@@ -59,7 +59,7 @@ jobs:
         run: |
           shopt -s nullglob # a folder without a test yet is not a failure
           failed=()
-          for t in packaging/podman/test_*.sh tools/dsv41-hip/test_*.sh tools/m5-usb4/test_*.sh; do
+          for t in packaging/podman/test_*.sh tools/dsv41-hip/test_*.sh tools/m5-usb4/test_*.sh tools/ms-s1-usb4/test_*.sh; do
             echo "== $t"
             bash "$t" || failed+=("$t")
           done

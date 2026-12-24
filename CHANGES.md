@@ -79,6 +79,7 @@ This covers `main` up to 21 December 2026. Rows without a name are ours. "Off" m
 | `docs/GETTING-STARTED.md`, `docs/HARDWARE.md`, `docs/BOSGAME-M5.md`, `docs/FRAMEWORK-DESKTOP.md`, `docs/ACEMAGIC-F9A.md`, `docs/AGENTS.md` | Set-up guides, the list of boxes, and running agents |
 | `tools/m5-fans/` | A fan curve for the Bosgame M5 |
 | `tools/m5-usb4/` | The Bosgame M5's optional USB4 host-to-host setting: a kernel module (GPL-2.0, its text in `COPYING`), a script and a service |
+| `tools/ms-s1-usb4/` | The same setting for the front USB4 ports of a Minisforum MS-S1 MAX: a script and a service that use the `tools/m5-usb4/` module |
 | `README.md`, `CHANGES.md`, `CONTRIBUTING.md`, `docs/README.md` | This fork's README, this file, its contributor guide and the index of the documents |
 
 ## Modified upstream files
