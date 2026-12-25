@@ -43,6 +43,9 @@ jobs:
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: zig build test test-server
         run: zig build test test-server --summary all
+      - name: Server replies against the frozen ones
+        if: success() || failure()
+        run: zig build test-golden --summary all
 
   scripts:
     name: Shell and Python tests, lean check
