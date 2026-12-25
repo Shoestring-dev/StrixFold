@@ -588,7 +588,7 @@ pub const Round = struct {
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
     /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
-    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
+    pub fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
         if (rd.pf == null) return;
         var a: ops_mod.Prefetch = .{};
         var left = budget;
@@ -619,7 +619,7 @@ pub const Round = struct {
     }
 
     /// Begins a site's gather and forks any deferred prefetch behind its stage; a failed fork aborts the collectives.
-    fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+    pub fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
         const a = rd.pf_pending;
         rd.pf_pending = null;
         const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
@@ -632,18 +632,29 @@ pub const Round = struct {
     }
 
     /// A site's gather, a deferred prefetch forked between its stage and collect; a failed fork aborts the collectives.
-    fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+    pub fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
         if (rd.pf_pending == null) return e.gatherF32(src, dst, count, site);
         const p = try rd.gatherBeginPf(e, src, dst, count, site);
         try e.comm.gatherEnd(p, e.s);
     }
 
     /// The main stream waits for the prefetches forked so far (a stretch ends joined: its graph's every stream).
-    fn joinPrefetch(rd: *Round, e: *const Engine) !void {
+    pub fn joinPrefetch(rd: *Round, e: *const Engine) !void {
         if (rd.pf_pending != null) return error.PrefetchPending; // a deferred fork never met its gather
         if (!rd.pf_out) return;
         try e.s.wait(rd.pf_join.?);
         rd.pf_out = false;
+    }
+
+    /// After a failed pass: the waiting prefetch dropped, the prefetch stream joined to its tail, a failed fork's too.
+    pub fn abandonPrefetch(rd: *Round, e: *const Engine) void {
+        rd.pf_pending = null;
+        rd.pf_out = false;
+        const s = rd.pf orelse return;
+        // outside the main stream's capture: nothing of this pass is on it
+        if ((gpu.streamCapturing(e.s) catch return) != (gpu.streamCapturing(s) catch return)) return;
+        rd.pf_join.?.record(s) catch return;
+        e.s.wait(rd.pf_join.?) catch {};
     }
 
     pub const max_clocks = 512;
@@ -1046,17 +1057,17 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
 }
 
 /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
-fn linearBytes(l: weights.Linear) [2]u64 {
+pub fn linearBytes(l: weights.Linear) [2]u64 {
     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
 /// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
 /// layer).
-const prefetch_budget: u64 = 16 << 20;
+pub const prefetch_budget: u64 = 16 << 20;
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
-fn hcFnBytes(c: anytype) u64 {
+pub fn hcFnBytes(c: anytype) u64 {
     return 24 * @as(u64, c.hc) * c.hidden * 4;
 }
 
@@ -1663,7 +1674,9 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('W', h(st), h(ev));
             return 0;
         }
-        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        var mode: c_int = -1; // the last launch's Prefetch.mode, from its argument bytes
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            mode = @as(*const ops_mod.Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode;
             push('L', h(st), h(f));
             return 0;
         }
@@ -1724,12 +1737,15 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     // its gather: begin, the fork (main -> prefetch stream), the launch, the join recorded, end; then the join
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
     try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode); // plain loads
+    F.mode = -1;
     try rd.joinPrefetch(&e);
     try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
     try std.testing.expect(!rd.pf_out);
     // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
     try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode);
     try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
     try rd.joinPrefetch(&e);
     F.n = 0;

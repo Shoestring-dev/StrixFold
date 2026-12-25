@@ -122,6 +122,35 @@ it needs a free stream slot and room in the pool like any request. The others wa
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
+## The drafter pass
+
+Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. These settings make the pass
+cheaper. Each is off by default, and the replies stay the same.
+
+- **`DRAFT_CONF=1` computes the drafts' confidences in one kernel.** The confidence of a draft decides whether a round
+  verifies it. By default it is an hipBLAS product, with copies and conversions of the rows before it. The kernel adds up
+  the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
+  chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
+  boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
+  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
+  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
+  `check` is refused.
+- **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
+  weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
+  weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
+  drafts, once for the 16 or fewer it needs. We project 1.2–1.4 ms saved on each such pass, from the head's times by row
+  count on two MS-S1 MAXes; we have not timed the switch on against off. With one chat it saves nothing.
+  From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
+  `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
+  five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
+- **`DRAFT_PREFETCH=2` loads the pass's weights ahead of use.** `L2_PREFETCH=1` makes the decode rounds read the next
+  kernels' weights into the 32 MB memory-side cache while they wait for the other box. `DRAFT_PREFETCH` does the same in
+  the drafter pass: 1 under each stage's two exchanges, 2 also ahead of each stage's two output matrices. It needs
+  `L2_PREFETCH=1` and is refused without it. On two MS-S1 MAXes (1214 pack), going from 1 to 2 took a pass from 4.50 to
+  4.35 ms. That is 0.148 ms, from one start of each, so take it as a hint. The gain of 1 over 0 may be zero: we have no
+  figure for it. The prefetch only reads, so it can't change a result.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the
