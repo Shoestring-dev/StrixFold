@@ -266,7 +266,7 @@ pub const Model = struct {
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
-    dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
+    dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -454,7 +454,7 @@ pub const Model = struct {
             }
             m.head_argmax = .off;
         }
-        m.dense_fuse = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DENSE_FUSE")) |v| std.mem.span(v) else null);
+        m.dense_fuse = try exl3_linear.FuseMode.parse(if (std.c.getenv("TF_DS_DENSE_FUSE")) |v| std.mem.span(v) else null);
         if (m.dense_fuse != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
             return error.BadSetting;

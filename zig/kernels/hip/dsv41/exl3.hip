@@ -599,6 +599,9 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
     if (threadIdx.x == 0) counters[nb] = 0;                     // every program of the block has arrived
 }
 
+// glinear_body's PAIR: a wait's polls at most, each at least 128 clocks (s_sleep 2): 3 s or more at 2.9 GHz.
+constexpr int PAIR_POLLS = 1 << 26;
+
 // glinear for a block of any layer of the group (linear_grouped.cu glinear_kernel): blocks first_i ..
 // first_i + N_i / 128 * SK_i - 1 are layer i's, block b of them the 128-column block b % (N_i / 128) of K split
 // b / (N_i / 128); wave w of the WK takes k tiles split * per_warp * WK + w * per_warp .. + per_warp - 1. Rows run in
@@ -612,6 +615,8 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args, int32
     __shared__ int last_sh;
     const int M = args.M, RH = M < 8 ? M : 8;
     int task = (int)blockIdx.x;
+    if constexpr (PAIR)
+        if (M < 1 || M > 16) __builtin_trap();                  // one pass: a second would count its blocks twice
     // PAIR: tasks are tickets: a last-layer task waits only for tasks running blocks already hold, and those never wait
     if constexpr (PAIR) {
         if (threadIdx.x == 0) last_sh = atomicAdd(ctl, 1);
@@ -630,6 +635,8 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args, int32
     const int K = L.K, N = L.N, SK = L.SK;
     const int NB = N >> 7;
     const int b = task - L.first;
+    if constexpr (PAIR)
+        if (b < 0 || b >= NB * SK) __builtin_trap();            // tickets left by another launch
     const int nb = b % NB, split = b / NB;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int per_warp = (K >> 4) / SK / WK;
@@ -642,7 +649,13 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args, int32
         if (reader) {
             const int need = (K / SK) >> 7;                     // the column blocks its K range spans
             if (threadIdx.x == 0) {
-                while (__hip_atomic_load(ctl + 8 + split, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != need) __builtin_amdgcn_s_sleep(2);
+                // a ctl that was not zero, or a launch that cannot finish, traps after seconds instead of hanging the GPU
+                int got, polls = 0;
+                while ((got = __hip_atomic_load(ctl + 8 + split, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) < need) {
+                    if (++polls > PAIR_POLLS) __builtin_trap();
+                    __builtin_amdgcn_s_sleep(2);
+                }
+                if (got != need) __builtin_trap();
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
                 if (__hip_atomic_fetch_add(ctl + 1, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == NB * SK - 1) {
 #pragma unroll

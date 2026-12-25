@@ -234,14 +234,32 @@ pub const pair_rows = 16;
 /// glinear_pair's ctl: int32 [16], zeros, left zero.
 pub const pair_ctl_bytes = 64;
 
+/// The K2s exl3.glinear_pair is built for; a layer of any other keeps two launches.
+pub const pair_k2s = [_]u32{ 8, 10, 12 };
+
+/// TF_DS_DENSE_FUSE: off, one launch where pairShape allows, or both ways compared.
+pub const FuseMode = enum {
+    off,
+    on,
+    check,
+
+    pub fn parse(value: ?[]const u8) error{BadSetting}!FuseMode {
+        const v = value orelse return .off;
+        if (v.len == 0 or std.mem.eql(u8, v, "0")) return .off;
+        if (std.mem.eql(u8, v, "1")) return .on;
+        if (std.mem.eql(u8, v, "check")) return .check;
+        return error.BadSetting;
+    }
+};
+
 /// The kit's pair kernel of a group and the linear reading its outputs side by side; null: none, or not pairShape.
 pub fn pairOf(k: *const Kernels, group: []const weights.Linear, last: weights.Linear) ?gpu.Function {
     return if (pairShape(group, last)) k.glinear_pair[last.k2] else null;
 }
 
-/// Whether one launch can run them: one K2, 4 warps, split partials, and K splits of `last` on whole column blocks.
+/// Whether one launch can run them: a K2 of pair_k2s, 4 warps, split partials, splits of `last` on whole column blocks.
 pub fn pairShape(group: []const weights.Linear, last: weights.Linear) bool {
-    if (group.len == 0 or group.len >= gmax or last.dense != 0 or last.k2 > 16) return false;
+    if (group.len == 0 or group.len >= gmax or last.dense != 0 or std.mem.indexOfScalar(u32, &pair_k2s, last.k2) == null) return false;
     const pl = plan(last.k, planN(last));
     if (pl.wk != 4 or pl.sk < 2 or pl.sk > 8 or last.k % (@as(usize, pl.sk) * 128) != 0) return false;
     var cols: usize = 0;
@@ -288,6 +306,20 @@ pub fn zFloats(layers: []const weights.Linear, m: usize) usize {
         if (p.sk > 1) n += p.sk * m * l.n;
     }
     return n;
+}
+
+test "TF_DS_DENSE_FUSE's values, and the K2s one launch takes" {
+    try std.testing.expectEqual(FuseMode.off, try FuseMode.parse(null));
+    try std.testing.expectEqual(FuseMode.off, try FuseMode.parse(""));
+    try std.testing.expectEqual(FuseMode.off, try FuseMode.parse("0"));
+    try std.testing.expectEqual(FuseMode.on, try FuseMode.parse("1"));
+    try std.testing.expectEqual(FuseMode.check, try FuseMode.parse("check"));
+    try std.testing.expectError(error.BadSetting, FuseMode.parse("2"));
+    for (0..18) |k2| {
+        const a: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = @intCast(k2) };
+        const b: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = @intCast(k2) };
+        try std.testing.expectEqual(k2 == 8 or k2 == 10 or k2 == 12, pairShape(&.{ a, a, a, a }, b));
+    }
 }
 
 test "plans as linear.py makes them" {

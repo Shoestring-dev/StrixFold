@@ -60,6 +60,16 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+## Decode kernels
+
+- **`DENSE_FUSE=1` runs attention's two output projections in one launch** (off by default, both boxes, the same bits).
+  The second projection's workgroups wait only for the columns they read, not for the whole first launch. It covers
+  rounds and drafter passes of up to 16 rows, in layers of 4, 5 or 6 bits whose shapes fit; any other layer keeps two
+  launches, and a line at start counts both kinds. On an MS-S1 MAX with the 1214 pack a layer took 1.3–5.8 µs less
+  beside the weight prefetch, which projects to about +0.35% decode. The kit must have the kernel, so rebuild it first.
+  `DENSE_FUSE=check` runs each round of up to 16 rows both ways in the layers that fit and stops the pair at the first
+  differing bit. The drafter keeps two launches in that mode. It is slow, so never use it in a speed run.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the

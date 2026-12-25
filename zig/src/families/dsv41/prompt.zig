@@ -158,7 +158,7 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
-    dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch
+    dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
@@ -853,7 +853,7 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
 /// groupedRotated of `calls`, then of `last`, which reads their rows: TF_DS_DENSE_FUSE=1 joins them where it can.
 pub fn groupedPair(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call, last: exl3_linear.Call) !void {
     var l = [_]exl3_linear.Call{last};
-    if (e.dense_fuse == .split) if (exl3_linear.pairKernel(e.lin, calls, last, m)) |f| return fusedPair(e, ch, f, m, calls, last);
+    if (e.dense_fuse == .on) if (exl3_linear.pairKernel(e.lin, calls, last, m)) |f| return fusedPair(e, ch, f, m, calls, last);
     try groupedRotated(e, ch, m, calls);
     try groupedRotated(e, ch, m, &l);
 }
@@ -2328,7 +2328,7 @@ test "TF_DS_DENSE_FUSE: wo_a and wo_b in one launch, each layer's fields and pro
     const wo_b: weights.Linear = .{ .words = 0x5000, .suh = 0x5100, .svh = 0x5200, .k = 4096, .n = 5120, .k2 = 10 };
     var calls: [4]exl3_linear.Call = undefined;
     var last: exl3_linear.Call = undefined;
-    for ([_]u32{ 10, 12 }) |k2| for ([_]usize{ 1, 5, 8, 16, 17 }) |m| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| {
+    for ([_]u32{ 10, 12 }) |k2| for ([_]usize{ 1, 5, 8, 16, 17 }) |m| for ([_]exl3_linear.FuseMode{ .off, .on, .check }) |mode| {
         for (&calls, 0..) |*c, g| {
             const w = 0x1000 * (g + 1);
             ch.counters[g] = .{ .words = w, .ptr = w + 0x800 };
@@ -2346,7 +2346,7 @@ test "TF_DS_DENSE_FUSE: wo_a and wo_b in one launch, each layer's fields and pro
         e.dense_fuse = mode;
         F.n = 0;
         try groupedPair(&e, &ch, m, &calls, last);
-        if (mode != .split or m > 16) {
+        if (mode != .on or m > 16) {
             try std.testing.expectEqual(@as(usize, 2), F.n);
             for (two[0..2], F.l[0..2]) |a, b| try std.testing.expectEqualDeep(a, b);
             continue;
