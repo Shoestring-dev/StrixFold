@@ -84,6 +84,16 @@ are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
   the pair. It is slower, so never use it in a speed run. As with every key here, `serve.conf` must be the same file on
   both boxes.
 
+- **`EXPERTS_SPLIT_ROWS=L,D` splits the experts' launch again in wide rounds.** A decode round runs an expert layer's
+  gate, up and down products in one persistent launch (`EXPERTS_FUSED`). With few rows that is faster than two launches;
+  with many rows it isn't, in layers whose experts all have 3 bits or more. From L rows a round those layers go back to
+  two launches. From D rows a pass the drafter's stages do too, in passes of fewer than 64 rows; wider ones take the
+  prompt kernels either way. Each is 0 (never) to 63.
+
+  Measured on one box, `12,0` takes 11.2 µs less a layer at 12 rows and 12.3 µs less at 16. Rounds that wide come mostly
+  with several chats. No tok/s was measured for it alone. D has no measured value yet: leave it at 0. The key is
+  refused with `EXPERTS_FUSED=0`, which splits at every width, and without `WORLD=2`.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the

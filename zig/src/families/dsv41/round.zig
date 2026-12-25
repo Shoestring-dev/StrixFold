@@ -1084,6 +1084,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
+        xsd.split_rows = e.experts_split.layers;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
         try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
@@ -1093,7 +1094,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else {
+        var xsd = ch.xsd;
+        xsd.split_rows = e.experts_split.layers;
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -1884,4 +1889,46 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
+}
+
+test "a round's experts split from TF_DS_EXPERTS_SPLIT_ROWS's first number on, with the shared expert alone too" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var f: exl3_experts.FakeDecode = undefined;
+    f.init();
+    defer f.deinit();
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.experts = 384;
+    c.top_k = 6;
+    c.routed_scaling = 1;
+    c.swiglu_limit = 10;
+    var e: Engine = undefined;
+    f.engine(&e, &c, &log);
+    var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 1, .experts = exl3_experts.FakeDecode.table }};
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    e.w = &w;
+    var ch: Chunk = undefined;
+    ch.xsd = exl3_experts.FakeDecode.scratch;
+    var rd: Round = undefined;
+    rd.pf = null;
+    rd.clk = 0;
+    rd.timer = null;
+    inline for (.{ "x", "gl", "pick", "mw", "pick_r", "mw_r", "pm", "gm" }, 1..) |name, i| @field(rd, name) = i << 24;
+    w.head = .{ .words = 1, .suh = 1, .svh = 1, .k = 5120, .n = 1536, .k2 = 16 };
+    // the widths alternate on the one scratch; the drafter's number changes nothing here
+    for ([_]bool{ false, true }) |alone| {
+        layers[0].shared = if (alone) @as(weights.SharedFfn, undefined) else null;
+        for ([_]exl3_experts.SplitRows{ .{ .layers = 12, .drafter = 1 }, .{ .drafter = 1 } }) |split| {
+            e.experts_split = split;
+            for ([_]usize{ 11, 12, 3, 16, 11 }) |R| {
+                rd.r = R;
+                // (no dense kernels: a shared expert run alone stops the layer after its routed experts' launches)
+                if (alone) try std.testing.expectError(error.NoDenseKernels, moe(&e, &rd, &ch, 0)) else try moe(&e, &rd, &ch, 0);
+                try f.expect(split.layers != 0 and R >= split.layers);
+            }
+        }
+    }
 }

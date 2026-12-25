@@ -268,6 +268,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles by the top-k (HIP; same bits, not in the plan)
+    experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; same bits, not in the plan)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -451,6 +452,18 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT needs a HIP build", .{});
             return error.BadSetting;
         }
+        m.experts_split = exl3_experts.SplitRows.parse(if (std.c.getenv("TF_DS_EXPERTS_SPLIT_ROWS")) |v| std.mem.span(v) else null) catch {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS is 0 or L,D: the least rows of the 3-bit layers and of the drafter, each 0 (never) to {d}", .{exl3_experts.exact_rows - 1});
+            return error.BadSetting;
+        };
+        if (m.experts_split.on() and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
+        if (m.experts_split.idle(if (std.c.getenv("TF_DS_EXPERTS_FUSED")) |v| std.mem.span(v) else null)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_FUSED=0 splits the experts at every row count: TF_DS_EXPERTS_SPLIT_ROWS must be 0", .{});
+            return error.BadSetting;
+        }
         // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2; elsewhere the full gather is the only path)
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
         if (gpu.backend != .hip or o.world != 2) {
@@ -588,6 +601,7 @@ pub const Model = struct {
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
+            if (m.experts_split.on()) std.log.info("dsv41: TF_DS_EXPERTS_SPLIT_ROWS={d},{d}: gate / up and down in two launches from so many rows in the 3-bit layers, in the drafter (0: never)", .{ m.experts_split.layers, m.experts_split.drafter });
             if (m.tile_select != .off) std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT={s}: decode rounds pick {d} to {d} index tiles with aux.topk_i64", .{ if (m.tile_select == .check) "check" else "1", tri_index.tile_select_min, tri_index.topk_fused_max });
             m.dk = try hip_load.dense(m.kit);
         }
@@ -664,7 +678,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)

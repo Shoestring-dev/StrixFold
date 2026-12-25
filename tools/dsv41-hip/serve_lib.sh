@@ -133,6 +133,12 @@ serve_load() {
   case "$PREFILL_GEMM_BATCH" in ""|0|1) ;; *) die "PREFILL_GEMM_BATCH must be empty, 0 or 1";; esac
   EXPERTS_FUSED=${EXPERTS_FUSED:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
+  EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
+  [[ $EXPERTS_SPLIT_ROWS =~ ^(0|([0-9]|[1-5][0-9]|6[0-3]),([0-9]|[1-5][0-9]|6[0-3]))$ ]] ||
+    die "EXPERTS_SPLIT_ROWS must be 0 or L,D, each a whole number of rows from 0 to 63, not $EXPERTS_SPLIT_ROWS"
+  if [ "$EXPERTS_SPLIT_ROWS" = 0,0 ]; then EXPERTS_SPLIT_ROWS=0; fi # off, as the engine reads it
+  [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$EXPERTS_FUSED" != 0 ] || die "EXPERTS_FUSED=0 splits the experts at every row count: EXPERTS_SPLIT_ROWS must be 0"
+  [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$WORLD" = 2 ] || die "EXPERTS_SPLIT_ROWS runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
   LOAD_RING=${LOAD_RING:-}
   case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -313,6 +319,7 @@ serve_env() {
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
+  if [ "$EXPERTS_SPLIT_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_EXPERTS_SPLIT_ROWS="$EXPERTS_SPLIT_ROWS"); fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
