@@ -45,6 +45,9 @@ pub const Probe = struct {
 
 pub const Overhead = struct { streams: u32, ms: f64 };
 
+/// RATE_BLEND: what the drafted rounds of a stream count landed and took, older rounds fading.
+pub const Pace = struct { streams: u32, rounds: u64 = 0, tokens: f64 = 0, ms: f64 = 0 };
+
 pub const Rule = struct {
     gpa: Allocator,
     k: Constants = .{},
@@ -59,8 +62,14 @@ pub const Rule = struct {
     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
     keep_drafts: bool = false, // KEEP_DRAFTS: a shared round's streams keep every step their batch computes
+    pace: std.ArrayList(Pace) = .empty, // RATE_BLEND: the long-run tokens and ms, by streams
+
+    pub const pace_keep = 0.995; // an older round's weight against the next one's: a memory of about 200 rounds
+    pub const pace_warm = 64; // rounds a count needs before its rate is used
+    pub const pace_stall = 2.0; // a round past this many times its rows' configured ms is a stall (that ms can include the drafter's pass)
 
     pub fn deinit(r: *Rule) void {
+        r.pace.deinit(r.gpa);
         r.round_ms.deinit(r.gpa);
         r.overhead.deinit(r.gpa);
     }
@@ -258,6 +267,29 @@ pub const Rule = struct {
         }
         try r.overhead.append(r.gpa, .{ .streams = streams, .ms = extra });
     }
+
+    /// The tokens a ms this many streams' drafted rounds landed; null until pace_warm of them (never another count's).
+    pub fn longRun(r: *const Rule, streams: usize) ?f64 {
+        for (r.pace.items) |p| {
+            if (p.streams == streams) return if (p.rounds >= pace_warm) p.tokens / p.ms else null;
+        }
+        return null;
+    }
+
+    /// Adds a round to its count's pace, stalls left out (the round loop leaves out what is no drafted round).
+    pub fn observePace(r: *Rule, streams: u32, rows: u64, tokens: u64, ms: f64) void {
+        const forward = r.shared_costs.get(@intCast(rows)) orelse return;
+        if (!(ms > 0.0 and ms <= pace_stall * forward)) return; // (not the learned overhead: stalls raise that too)
+        const p = for (r.pace.items) |*p| {
+            if (p.streams == streams) break p;
+        } else new: {
+            r.pace.append(r.gpa, .{ .streams = streams }) catch return; // a sample lost, not the round
+            break :new &r.pace.items[r.pace.items.len - 1];
+        };
+        p.rounds += 1;
+        p.tokens = pace_keep * p.tokens + @as(f64, @floatFromInt(tokens));
+        p.ms = pace_keep * p.ms + ms;
+    }
 };
 
 fn distance(a: u32, b: usize) usize {
@@ -388,4 +420,43 @@ test "KEEP_DRAFTS: every drafting stream of a shared round keeps the steps the b
     try std.testing.expectEqualSlices(i64, &.{ 4, 4, 3, 0, 0, 0 }, &out);
     try std.testing.expectEqual(2 * asked, stubs[0].asked); // the proposer is asked as before
     try rule.budgets(&.{}, probe, &.{}); // a shared round whose requests all have drafts off
+}
+
+test "the long-run rate: none until its warm-up, one a stream count, a slow average" {
+    const gpa = std.testing.allocator;
+    const fc: Table = .{};
+    var shared: Table = .{};
+    defer shared.deinit(gpa);
+    var rule = try sharedRule(gpa, &fc, &shared);
+    defer rule.deinit();
+    for (0..Rule.pace_warm - 1) |_| rule.observePace(1, 4, 3, 50.0);
+    try std.testing.expectEqual(@as(?f64, null), rule.longRun(1));
+    rule.observePace(1, 4, 3, 50.0);
+    try std.testing.expectApproxEqRel(@as(f64, 0.06), rule.longRun(1).?, 1e-12);
+    // a second stream joins: its count starts on its own and leaves the first's alone, which is there when it ends
+    try std.testing.expectEqual(@as(?f64, null), rule.longRun(2));
+    for (0..Rule.pace_warm) |_| rule.observePace(2, 8, 6, 75.0);
+    try std.testing.expectApproxEqRel(@as(f64, 0.08), rule.longRun(2).?, 1e-12);
+    try std.testing.expectApproxEqRel(@as(f64, 0.06), rule.longRun(1).?, 1e-12);
+    try std.testing.expectEqual(@as(?f64, null), rule.longRun(3));
+    // one poor round moves it by a percent at most; 600 at a new speed bring it there
+    rule.observePace(1, 4, 1, 50.0);
+    try std.testing.expect(rule.longRun(1).? > 0.059 and rule.longRun(1).? < 0.06);
+    for (0..600) |_| rule.observePace(1, 4, 4, 50.0);
+    try std.testing.expectApproxEqRel(@as(f64, 0.08), rule.longRun(1).?, 0.02);
+}
+
+test "the long-run rate passes over stalled rounds and times that are none" {
+    const gpa = std.testing.allocator;
+    const fc: Table = .{};
+    var shared: Table = .{};
+    defer shared.deinit(gpa);
+    var rule = try sharedRule(gpa, &fc, &shared);
+    defer rule.deinit();
+    for (0..Rule.pace_warm) |_| rule.observePace(1, 4, 3, 50.0);
+    const before = rule.longRun(1).?;
+    for (0..20) |_| try rule.observeOverhead(1, 4, 5000.0); // the overhead learned from stalls admits none
+    for ([_]f64{ 5000.0, 101.0, 0.0, -1.0, std.math.nan(f64), std.math.inf(f64) }) |ms| rule.observePace(1, 4, 3, ms); // 4 rows: 50 ms
+    rule.observePace(1, 40, 3, 50.0); // no cost for these rows
+    try std.testing.expectEqual(before, rule.longRun(1).?);
 }

@@ -1,6 +1,6 @@
 #!/bin/bash
-# test_serve_draft_rules.sh: serve_lib.sh's keys for the drafts a round verifies. KEEP_DRAFTS (empty, 0 or 1):
-# TF_LANES_KEEP_DRAFTS=1 to rank 0 when on, nothing when off. Host only: serve.conf with its paths pointed at a scratch
+# test_serve_draft_rules.sh: serve_lib.sh's keys for the drafts a round verifies. KEEP_DRAFTS and RATE_BLEND (empty, 0 or
+# 1): TF_LANES_KEEP_DRAFTS=1 and TF_LANES_RATE_BLEND=1 to rank 0 when on, nothing when off. Host only: serve.conf with its paths pointed at a scratch
 # deploy (DEPLOY.json and sparse RoPE tables), resolved by serve_load + serve_env (+ rank 1's argv) in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_rules.sh (exit 0 when every case passes).
 set -u
@@ -48,7 +48,7 @@ check() {
   fi
 }
 
-for key in KEEP_DRAFTS; do
+for key in KEEP_DRAFTS RATE_BLEND; do
   check "$key off by default (rank 0)" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0
   check "a conf written before $key: off" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "unset $key"
   for v in "" 0; do check "$key=$v exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "$key=$v"; done
@@ -57,6 +57,8 @@ for key in KEEP_DRAFTS; do
   check "$key=2 refused" 1 ".*$key must be 0 or 1, not 2" 'ENV .*' 0 "$key=2"
   check "$key=yes refused" 1 ".*$key must be 0 or 1, not yes" 'ENV .*' 1 "$key=yes"
 done
+check "KEEP_DRAFTS=1 alone leaves RATE_BLEND off" 0 'ENV TF_LANES_KEEP_DRAFTS=1' 'ENV TF_LANES_RATE_BLEND.*' 0 KEEP_DRAFTS=1
+check "RATE_BLEND=1 alone leaves KEEP_DRAFTS off" 0 'ENV TF_LANES_RATE_BLEND=1' 'ENV TF_LANES_KEEP_DRAFTS.*' 0 RATE_BLEND=1
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

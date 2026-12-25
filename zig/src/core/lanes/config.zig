@@ -61,6 +61,7 @@ pub const Config = struct {
     // prices stay what the tables and defaults say, so a request's widths depend on its tokens only (repeatable runs)
     frozen_timing: bool = false,
     keep_drafts: bool = false, // KEEP_DRAFTS: a shared round's streams keep every draft their batch computed (depth.zig)
+    rate_blend: bool = false, // RATE_BLEND: rows priced half by the rounds' long-run tokens a ms (allocate.zig)
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
@@ -142,6 +143,12 @@ pub const Config = struct {
         return c.keep_drafts == on;
     }
 
+    /// RATE_BLEND, likewise.
+    pub fn setRateBlend(c: *Config, on: bool) bool {
+        c.rate_blend = on and c.batchedChances();
+        return c.rate_blend == on;
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -168,7 +175,7 @@ test "setup derives widths like Python" {
     try std.testing.expect(c.family_mtp and c.family_streams);
 }
 
-test "KEEP_DRAFTS: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {
+test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {
     try std.testing.expect(!try switchSetting(null));
     try std.testing.expect(!try switchSetting("0"));
     try std.testing.expect(try switchSetting("1"));
@@ -177,12 +184,15 @@ test "KEEP_DRAFTS: 0 and 1 only, unset off, and off where shared rounds do not d
     var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
     var c = try Config.init(gpa, m, 6, 5);
     defer c.deinit(gpa);
-    try std.testing.expect(!c.keep_drafts);
-    try std.testing.expect(c.setKeepDrafts(true) and c.keep_drafts);
+    try std.testing.expect(!c.keep_drafts and !c.rate_blend);
+    try std.testing.expect(c.setKeepDrafts(true) and c.keep_drafts and !c.rate_blend);
     try std.testing.expect(c.setKeepDrafts(false) and !c.keep_drafts);
+    try std.testing.expect(c.setRateBlend(true) and c.rate_blend and !c.keep_drafts);
+    try std.testing.expect(c.setRateBlend(false) and !c.rate_blend);
     m.mtp = false; // drafts off
     var plain = try Config.init(gpa, m, 6, 5);
     defer plain.deinit(gpa);
     try std.testing.expect(!plain.setKeepDrafts(true) and !plain.keep_drafts);
-    try std.testing.expect(plain.setKeepDrafts(false));
+    try std.testing.expect(!plain.setRateBlend(true) and !plain.rate_blend);
+    try std.testing.expect(plain.setKeepDrafts(false) and plain.setRateBlend(false));
 }

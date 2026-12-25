@@ -19,7 +19,7 @@ const f = ev.f;
 const str = trail.str;
 const int = trail.int;
 
-const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, follow: []const u32 };
+const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, short: bool, follow: []const u32 };
 const Result = struct { rows: u32, keep: u32, got: []const u32 };
 const Unread = struct { event: usize, handle: u64 };
 
@@ -248,6 +248,7 @@ pub const Engine = struct {
     /// One stream's round: verify pending and drafted tokens together, keep drafts to the first mismatch.
     fn familyRound(e: *Engine, s: *Stream, copied: ?[]const u32) !Result {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
@@ -290,6 +291,7 @@ pub const Engine = struct {
             // the pick that shaped this round, priced from its own measured rounds next time
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
+        e.observePace(&plans, &.{o}, rows, captured);
         if (plan.kind == .head) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
@@ -301,6 +303,7 @@ pub const Engine = struct {
     /// The stream windows of a shared round in one forward, then each verified, committed and drafted on its own.
     fn roundStreams(e: *Engine, entries: []*Stream) !void {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
         for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
@@ -361,9 +364,28 @@ pub const Engine = struct {
             for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
         }
         try e.backend.keep(windows, paths);
+        e.observePace(plans, outcomes, total, captured);
         const ms = e.clock.elapsedMs(.overhead);
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         if (!e.cfg.frozen_timing) try e.rule.observeOverhead(@intCast(plans.len), total, ms);
+    }
+
+    fn capturedGraphs(e: *Engine) u64 {
+        const count = e.backend.vtable.captured orelse return 0;
+        return if (e.cfg.rate_blend) count(e.backend.ptr) else 0;
+    }
+
+    /// RATE_BLEND: adds a round sized by the head's drafts to the long-run rate, unless it captured a graph.
+    fn observePace(e: *Engine, plans: []const Plan, outcomes: []const Outcome, rows: u64, captured: u64) void {
+        if (!e.cfg.rate_blend or e.cfg.frozen_timing or e.capturedGraphs() != captured) return;
+        if (e.cfg.draft_bypass_at != 0) return; // a round after a bypassed one can have no drafts at any stream count: the old rule stays
+        var landed: u64 = 0;
+        for (plans, outcomes) |p, o| {
+            // no forced, copied or cut window, no stream's first round or stream without drafts
+            if ((p.kind != .head and p.kind != .none) or o.cut != null or o.short or p.stream.rounds <= 1 or !p.stream.drafts) return;
+            landed += o.got.len;
+        }
+        e.rule.observePace(@intCast(plans.len), rows, landed, e.clock.elapsedMs(.overhead));
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.
@@ -443,7 +465,7 @@ pub const Engine = struct {
             f("path", .{ .u32s = path }),                             f("got", .{ .u32s = got }),
             f("cut", if (cut) |c| int(c) else .null),
         });
-        return .{ .got = got, .path = path, .cut = cut, .follow = committed.items[0..keep] };
+        return .{ .got = got, .path = path, .cut = cut, .short = landed < committed.items.len, .follow = committed.items[0..keep] };
     }
 
     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.

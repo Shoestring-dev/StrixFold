@@ -55,6 +55,10 @@ pub const Fake = struct {
     // with error.KeptStateLost (a cut-in whose state went at its placement; a family refuses it before any frame)
     slice_chunks: usize = 0, // prefill_slice reads this many chunks a call short of a whole pass (0: all)
     uneven_chances: bool = false, // the head gives its drafts' chances, uneven by position (false: it has none)
+    wrong_every: u64 = 0, // the head's drafts are wrong at multiples of this position only (0: one in five)
+    chance: ?*const fn (ctx: *anyopaque, s: *Stream, out: []f64) void = null, // the head's chances, a test's own
+    chance_ctx: ?*anyopaque = null,
+    capture_rounds: bool = false, // every round captures a graph
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
 
     pub fn deinit(x: *Fake) void {
@@ -71,7 +75,7 @@ pub const Fake = struct {
     }
 
     pub fn backend(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .release = release } };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .captured = captured, .release = release } };
     }
 
     fn self(ptr: *anyopaque) *Fake {
@@ -263,7 +267,8 @@ pub const Fake = struct {
             for (0..r.depth) |j| {
                 const at = r.position + j;
                 var t = x.targetNext(guess.items, r.stream.sampling, at);
-                if ((at *% 2654435761 + j) % 5 == 0) t = (t + 1) % vocab; // a wrong guess now and then
+                const wrong = if (x.wrong_every > 0) at % x.wrong_every == 0 else (at *% 2654435761 + j) % 5 == 0;
+                if (wrong) t = (t + 1) % vocab; // a wrong guess now and then
                 try l.held.append(x.gpa, t);
                 try guess.append(x.gpa, t);
             }
@@ -271,6 +276,10 @@ pub const Fake = struct {
     }
 
     fn probabilities(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+        if (self(ptr).chance) |f| {
+            f(self(ptr).chance_ctx.?, s, out);
+            return true;
+        }
         if (!self(ptr).uneven_chances) return false;
         var run: f64 = if (s.cache_len % 5 < 2) 0.35 else 0.98; // poor and good stretches
         for (out) |*o| {
@@ -278,6 +287,11 @@ pub const Fake = struct {
             run *= 0.95;
         }
         return true;
+    }
+
+    fn captured(ptr: *anyopaque) u64 {
+        const x = self(ptr);
+        return if (x.capture_rounds) x.rounds else 0;
     }
 
     fn release(ptr: *anyopaque, s: *Stream) void {

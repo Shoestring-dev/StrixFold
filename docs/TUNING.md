@@ -136,6 +136,15 @@ DeepSeek-V4.1-Flash-1214 pack.
   picks the likeliest. The pass costs the same. The gain is modelled, not measured: +0.15% tokens per second, replayed
   over recorded draft confidences on a mix of one and several chats. It has not been timed on its own on a pair. A pair
   that only ever has one chat answering is not affected.
+- `RATE_BLEND=1` changes how many drafts a round verifies. Off, a round takes the width with the most expected tokens
+  per millisecond of that round alone, which stops early in a good round and drafts on in a poor one. On, half the price
+  of a millisecond is the average of the rounds before it (one average for each number of chats answering, used after 64
+  rounds). It counts the rounds in which every chat drafts, also one where no draft was worth verifying. It leaves out a
+  chat's first round, a round that copied or that the end of a reply, the thinking budget or the loop guard cut short,
+  one that captured a graph, and one that took more than twice the time `ROUND_MS` gives its rows. Measured with one
+  chat: +0.24%, with an interval of -0.09% to +0.55% that includes zero, so not a clear gain; one start without it
+  against two with it. It has not been timed on its own with several chats. It does nothing with `FROZEN_TIMING=1`, or
+  where `DRAFT_BYPASS_AT` is in use (above 0 and no more than `STREAMS`).
 
 ## Prompt reading and the drive
 
