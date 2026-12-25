@@ -430,6 +430,8 @@ pub const Identity = struct {
     /// model.Modalities as its tag (text 0, text_image 1)
     modalities: u8,
     plan: []const u8,
+    /// draft.marginMode as this rank runs it; not in `plan`, the disk cache's namespace: kept states do not read it
+    draft_margin: bool = false,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are

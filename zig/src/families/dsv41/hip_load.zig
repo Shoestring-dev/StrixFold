@@ -58,6 +58,9 @@ pub const params = struct {
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxMarkovRaceParts = extern struct { a: tri_aux.MarkovRacePartsArgs };
+    pub const AuxMarkovRaceTop2 = extern struct { a: tri_aux.MarkovRaceTop2Args };
+    pub const AuxMarkovMargin = extern struct { a: tri_aux.MarkovMarginArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
 
     // EXL3: exl3_prefill.zig
@@ -114,6 +117,8 @@ comptime {
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
     sameLayout(tri_aux.TopkTilesArgs, C.tf_ds_aux_topk_tiles_args);
+    sameLayout(tri_aux.MarkovRaceTop2Args, C.tf_ds_aux_markov_race_top2_args);
+    sameLayout(tri_aux.MarkovMarginArgs, C.tf_ds_aux_markov_margin_args);
     sameLayout(exl3_prefill.PRotItem, C.tf_ds_exl3_prot_item);
     sameLayout(exl3_prefill.PRotArgs, C.tf_ds_exl3_prot_args);
     sameLayout(exl3_prefill.PGemmItem, C.tf_ds_exl3_pgemm_item);
@@ -209,6 +214,18 @@ pub fn exact(kit: *const gpu.Kit) !exact_mod.Exact {
     };
 }
 
+/// TF_DS_DRAFT_MARGIN's kernels, bound only when it is on; null: a kit without one of them, or without the race.
+pub fn marginKernels(kit: *const gpu.Kit) !?@import("tri_markov.zig").MarginKernels {
+    const p = params;
+    if (try optional(kit, "aux.markov_race", p.AuxMarkovRace) == null) return null;
+    return .{
+        .race = try optional(kit, "aux.markov_race_top2", p.AuxMarkovRace) orelse return null,
+        .part = try optional(kit, "aux.markov_race_part_top2", p.AuxMarkovRaceTop2) orelse return null,
+        .finish = try optional(kit, "aux.markov_race_finish_top2", p.AuxMarkovRaceTop2) orelse return null,
+        .margin = try optional(kit, "aux.markov_margin", p.AuxMarkovMargin) orelse return null,
+    };
+}
+
 /// w-tri's kernels for the launches `which` names (TF_DS_AUX); the others stay null (Triton, or hipBLAS for the gates).
 /// Each is the kit entry of its compiled shape (registry.json's spec: tri_aux.zig's constants).
 pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
@@ -226,6 +243,8 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .route_parts = try optional(kit, "aux.route_parts", p.AuxRouteParts),
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
+        .markov_race_part = try optional(kit, "aux.markov_race_part", p.AuxMarkovRaceParts),
+        .markov_race_finish = try optional(kit, "aux.markov_race_finish", p.AuxMarkovRaceParts),
     };
 }
 
@@ -249,6 +268,9 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },     .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
+        .{ "aux.markov_race_top2", &aux_specs.rope, tri_aux.markov_race_block },          .{ "aux.markov_race_part_top2", &aux_specs.rope, tri_aux.markov_race_part_block },
+        .{ "aux.markov_race_finish_top2", &aux_specs.rope, tri_aux.markov_race_finish_block }, .{ "aux.markov_margin", &aux_specs.rope, tri_aux.markov_margin_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -601,7 +623,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -617,6 +639,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(norm.route(t, 16, 0, 32, 6, 2.5, 384, 48, 64, 2048, 384, 7), .{.{ ax.route_parts.?, p.AuxRouteParts }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    try expectPacked(mk.raceParts(t, .{ .part = ax.markov_race_part.?, .finish = ax.markov_race_finish.? }, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ ax.markov_race_part.?, p.AuxMarkovRaceParts }, .{ ax.markov_race_finish.?, p.AuxMarkovRaceParts } });
+    const top: mk.RaceMargin = .{ .k = .{ .race = fake(&n), .part = fake(&n), .finish = fake(&n), .margin = fake(&n) }, .pr = 160, .out = 176 };
+    try expectPacked(mk.race(t, top.k.race, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ top.k.race, p.AuxMarkovRace }});
+    try expectPacked(mk.racePartsTop2(t, top, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ top.k.part, p.AuxMarkovRaceTop2 }, .{ top.k.finish, p.AuxMarkovRaceTop2 } });
+    try expectPacked(mk.raceMargin(t, top, 16, 2, 4, 5, 3), .{.{ top.k.margin, p.AuxMarkovMargin }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };

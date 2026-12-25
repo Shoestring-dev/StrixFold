@@ -107,6 +107,11 @@ pub const Probe = struct {
     }
 };
 
+/// Whether a rank keeps TF_DS_DRAFT_MARGIN's margins: asked, a TP2 drafter, a kit with `kernels`. Both must agree.
+pub fn marginMode(asked: bool, drafts: bool, world: u32, kernels: bool) bool {
+    return asked and drafts and world == 2 and kernels;
+}
+
 /// An absorb_many item: a drafting stream's slot, its window rows' taps (bf16 [n, taps * D], contiguous rows) and the
 /// window's first position.
 pub const Item = struct { slot: usize, taps: u64, n: usize, start: usize };
@@ -226,6 +231,7 @@ pub const Drafter = struct {
     msc: tri_markov.Scratch,
     mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
     keys: u64, // tri_aux.MarkovKey [max_streams]: a sampled pass's keys (aux.markov_race reads them)
+    race_parts: ?tri_markov.RaceParts = null, // TF_DS_MARKOV_RACE_PARTS: a sampled pass's race over a row's tiles
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
@@ -243,6 +249,7 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    margin: ?tri_markov.RaceMargin = null, // TF_DS_DRAFT_MARGIN: every pass races, and keeps each draft's margin
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -250,6 +257,7 @@ pub const Drafter = struct {
     steps: usize = 0,
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
+    margins: [max_streams][max_block]f32 = undefined, // the race's best value less the runner-up's; NaN: not measured
 
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
@@ -273,6 +281,8 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.race_parts = null;
+        dr.margin = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -457,6 +467,29 @@ pub const Drafter = struct {
         return ax.markov_race != null and dr.mk.races();
     }
 
+    /// TF_DS_MARKOV_RACE_PARTS=1, before any pass is captured: a kit without the kernels keeps aux.markov_race.
+    pub fn useRaceParts(dr: *Drafter, e: *const Engine) void {
+        const ax: tri_aux.Aux = if (e.t.aux) |x| x.* else .{};
+        if (ax.markov_race_part != null and ax.markov_race_finish != null) {
+            dr.race_parts = .{ .part = ax.markov_race_part.?, .finish = ax.markov_race_finish.? };
+            std.log.info("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the drafter's sampled Markov step runs over a row's tiles", .{});
+        } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
+    }
+
+    /// marginMode's kernels, before any pass is captured. The peer was told the mode: a drafter without a race fails.
+    pub fn useMargin(dr: *Drafter, e: *const Engine, a: *prompt.Arena, k: tri_markov.MarginKernels) !void {
+        if (!dr.races(e)) {
+            std.log.err("dsv41: TF_DS_DRAFT_MARGIN=1: the drafter's Markov loop cannot keep the margins the handshake named", .{});
+            return error.BadSetting;
+        }
+        dr.margin = .{
+            .k = k,
+            .pr = try a.take(max_streams * dr.mk.n_part * 4),
+            .out = try a.take(max_streams * max_block * 4),
+        };
+        std.log.info("dsv41: TF_DS_DRAFT_MARGIN=1: draft depths from the confidences and the drafts' race margins", .{});
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
@@ -495,14 +528,17 @@ pub const Drafter = struct {
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
-        // one host read: the drafts and the confidences
+        // one host read: the drafts, the confidences and (TF_DS_DRAFT_MARGIN) the margins
         try e.s.synchronize();
         var hc: [max_streams * max_block]f32 = undefined;
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
+        var hm: [max_streams * max_block]f32 = @splat(std.math.nan(f32));
+        if (race) if (dr.margin) |mg| try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hm[0 .. N * steps]), mg.out);
         for (0..N) |i| for (0..steps) |j| {
             dr.drafts[i][j] = ho[i * ts + 1 + j];
             dr.confs[i][j] = hc[i * steps + j];
+            dr.margins[i][j] = hm[i * steps + j];
         };
         dr.streams = N;
         dr.steps = steps;
@@ -569,7 +605,7 @@ pub const Drafter = struct {
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
+        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts, .margin = dr.margin } else null;
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
