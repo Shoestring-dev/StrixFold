@@ -16,7 +16,8 @@ There are no release branches. Fixes go to `main`, so please check that the prob
 - **By default only the box itself can reach the API.** `SERVE_HOST` is `127.0.0.1` in `tools/dsv41-hip/serve.conf`, and
   no key is asked for.
 - **Set a key before you open it to a network.** With `SERVE_HOST=0.0.0.0` and no key, anyone who can reach the port can
-  use the model and read the metrics. Put a key in a file, and name the file in `API_KEY_FILE`:
+  use the model and read the metrics. Put a key in a file on the box that runs rank 0 (node0 in the guides), and name
+  the file in `API_KEY_FILE`. If you work on node1, make the file on node0 (`ssh node0`), not where you are:
 
   ```bash
   (umask 077; echo "mykey: $(openssl rand -hex 32)" > ~/strixfold-keys)
