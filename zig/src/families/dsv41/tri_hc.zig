@@ -180,6 +180,47 @@ pub fn collFoldHcPre2Setting(v: ?[]const u8) error{BadSetting}!bool {
     return error.BadSetting;
 }
 
+/// TF_COLL_FOLD_LATE=N (Model.open sets it, before its plan text): from N rows on a mix leaves its coefficients (Owed).
+pub var late_rows: usize = 0;
+
+/// The engine's variable for late_rows.
+pub const late_env = "TF_COLL_FOLD_LATE";
+
+pub fn lateAt(rows: usize) bool {
+    return late_rows != 0 and rows >= late_rows;
+}
+
+/// late_rows: unset, "" or 0 off, else 1 to 64; needs the fold, the inline mixes, the kernel and gathers not `timed`.
+pub fn lateSetting(v: ?[]const u8, has_kernel: bool, timed: bool) error{BadSetting}!usize {
+    const s = v orelse return 0;
+    if (s.len == 0) return 0;
+    for (s) |ch| if (ch < '0' or ch > '9') return error.BadSetting;
+    if (s.len > 1 and s[0] == '0') return error.BadSetting;
+    const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
+    if (n > 64) return error.BadSetting;
+    if (n != 0 and (timed or !(coll_fold_hcpre2 and inline_mix and has_kernel))) return error.BadSetting;
+    return n;
+}
+
+/// A site's coefficients still to compute, first read by the next gather's post: beginning that gather settles them.
+pub const Owed = struct {
+    src: u64,
+    fn_w: u64,
+    scale: u64,
+    base: u64,
+    pre_out: u64,
+    post: u64,
+    comb: u64,
+    part: u64,
+    rows: usize,
+
+    pub fn settle(o: *?Owed, t: Tri, c: anytype) !void {
+        const w = o.* orelse return;
+        o.* = null;
+        try hcCoef(t, w.src, w.fn_w, w.scale, w.base, c.eps, c.hc_eps, c.hc_iters, w.pre_out, w.post, w.comb, w.part, w.rows, c.hidden);
+    }
+};
+
 /// The finish half of hcPre2 after mixPart (e.g. after COLL_FOLD coll.collect_hc_mix_part wrote `src` and `part`).
 pub fn hcPre2Finish(t: Tri, src: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: ?Sink, rows: usize, d: usize) !u64 {
     if (d % 1024 == 0) {
@@ -203,6 +244,14 @@ pub fn hcPre2PostDone(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_in
     try mixPart(st, src, null, post, comb, fn_w, part, rows, d);
     try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
     return src;
+}
+
+/// A decode site's coefficients alone (pre_out, post, comb) from its stored streams: hcPre2PostDone's side work on `t`.
+pub fn hcCoef(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, eps: f32, hc_eps: f32, iters: usize, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {
+    var st = t;
+    st.pdl = false;
+    try mixPart(st, src, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
 }
 
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.
@@ -458,6 +507,28 @@ test "aux.hc_mix_pf takes hc_mix_pf at every row count; Triton keeps another wid
     try std.testing.expectEqual(tri_aux.hcGrid(64), it[2].grid);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[3].name);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
+}
+
+test "TF_COLL_FOLD_LATE: a row count, 0 off; refused without the fold, the inline mixes or the kernel, or with timed gathers" {
+    const was = .{ coll_fold_hcpre2, inline_mix, late_rows };
+    defer coll_fold_hcpre2, inline_mix, late_rows = was;
+    coll_fold_hcpre2 = true;
+    inline_mix = true;
+    for ([_][]const u8{ "65", "-1", "on", "+3", "3 ", "1_0", "03", "00" }) |v| try std.testing.expectError(error.BadSetting, lateSetting(v, true, false));
+    for ([_]usize{ 1, 3, 64 }) |n| {
+        var b: [8]u8 = undefined;
+        try std.testing.expectEqual(n, try lateSetting(try std.fmt.bufPrint(&b, "{d}", .{n}), true, false));
+    }
+    for (0..16) |i| {
+        coll_fold_hcpre2 = i & 1 != 0;
+        inline_mix = i & 2 != 0;
+        for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expectEqual(@as(usize, 0), try lateSetting(v, i & 4 != 0, i & 8 != 0));
+        if (i != 7) try std.testing.expectError(error.BadSetting, lateSetting("3", i & 4 != 0, i & 8 != 0));
+    }
+    late_rows = 3;
+    try std.testing.expect(!lateAt(2) and lateAt(3) and lateAt(16));
+    late_rows = 0;
+    try std.testing.expect(!lateAt(1) and !lateAt(16));
 }
 
 test "TF_DS_HC_INLINE: values 0 and 1 only, unset off" {

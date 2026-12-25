@@ -12,6 +12,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const coll = @import("coll.zig");
+const round = @import("round.zig");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
 const plan = @import("plan.zig");
@@ -244,6 +245,7 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    owed: ?tri_hc.Owed = null, // the last mix's coefficients, still to compute (tri_hc.late_rows): settled in gatherBegin
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -274,6 +276,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.owed = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -528,6 +531,8 @@ pub const Drafter = struct {
         var pending_fold: ?PendingFold = null;
         const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
         const can_fold_hcpre2 = can_fold and tri_hc.coll_fold_hcpre2;
+        dr.owed = null;
+        errdefer dr.owed = null; // a pass that fails leaves none
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) {
                 pending = null;
@@ -540,7 +545,7 @@ pub const Drafter = struct {
             const attn_own = e.sendOf(dr.pa, dr.ga, R * d * 4);
             try Probe.check(probe, .attn_out, j, attn_own);
             if (can_fold_hcpre2) {
-                pending_fold = .{ .p = try e.comm.gatherBegin(.at(.draft_attn, j), attn_own, dr.ga, R * d, .f32, e.s), .own = attn_own, .recv = dr.ga };
+                pending_fold = .{ .p = try dr.gatherBegin(e, attn_own, dr.ga, R * d, .at(.draft_attn, j)), .own = attn_own, .recv = dr.ga };
                 pending = null;
             } else {
                 if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(attn_own, dr.ga, R * d, .at(.draft_attn, j));
@@ -557,14 +562,10 @@ pub const Drafter = struct {
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             } else if (j + 1 == dr.ds.blocks.len and can_fold) {
-                const p = try e.comm.gatherBegin(.at(.draft_moe, j), moe_own, dr.gm, R * d, .f32, e.s);
-                if (!try e.comm.gatherEndHcPost(p, moe_own, h, h, dr.post, dr.comb, R, d, e.s)) {
-                    try e.comm.gatherEnd(p, e.s);
-                    try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
-                }
+                try dr.lastPost(e, h, moe_own, j, R);
                 pending = null;
             } else if (can_fold_hcpre2) {
-                pending_fold = .{ .p = try e.comm.gatherBegin(.at(.draft_moe, j), moe_own, dr.gm, R * d, .f32, e.s), .own = moe_own, .recv = dr.gm };
+                pending_fold = .{ .p = try dr.gatherBegin(e, moe_own, dr.gm, R * d, .at(.draft_moe, j)), .own = moe_own, .recv = dr.gm };
                 pending = null;
             } else {
                 try e.gatherF32(moe_own, dr.gm, R * d, .at(.draft_moe, j));
@@ -602,15 +603,36 @@ pub const Drafter = struct {
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
     }
 
-    const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+    /// Begins a gather whose end is fused into the kernel behind it; the mix before settles behind its stage.
+    pub fn gatherBegin(dr: *Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+        const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        try round.settleBegun(e, &dr.owed);
+        return p;
+    }
+
+    /// The pass's last gather (stage j's experts) and its post into the streams h: no mix follows to end it.
+    pub fn lastPost(dr: *Drafter, e: *const Engine, h: u64, own: u64, j: usize, R: usize) !void {
+        const d = e.c.hidden;
+        const p = try dr.gatherBegin(e, own, dr.gm, R * d, .at(.draft_moe, j));
+        if (try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) return;
+        try e.comm.gatherEnd(p, e.s);
+        try tri_basic.hcPost(e.t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
+    }
+
+    pub const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
     /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    pub fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
         if (pending_fold.*) |pf| {
             pending_fold.* = null;
             const h_out = spare.*;
+            if (tri_hc.lateAt(R) and try e.comm.gatherEndHcRow(pf.p, pf.own, h, h_out, dr.post, dr.comb, pre_in, norm, dr.x, c.eps, R, c.hidden, e.s)) {
+                spare.* = h;
+                dr.owed = .{ .src = h_out, .fn_w = params[0], .scale = params[1], .base = params[2], .pre_out = pre_out, .post = dr.post, .comb = dr.comb, .part = dr.part, .rows = R };
+                return h_out;
+            }
             if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, dr.post, dr.comb, params[0], dr.part, R, c.hidden, e.s)) {
                 spare.* = h;
                 return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, R, c.hidden);
