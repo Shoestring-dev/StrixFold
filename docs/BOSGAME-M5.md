@@ -390,7 +390,8 @@ boot are in [tools/m5-usb4/](../tools/m5-usb4/README.md), with build, signing an
 test message first and stops if the answer isn't the expected one, but a wrong message to the SMU can hang the box
 until a power cycle. On another board, or another BIOS, the router numbers it uses may be wrong. Under full load the
 faster link also drops a few packets (the `thunderbolt` interfaces' RX missed counter rose by about 1.2% of packets in
-iperf3, with TCP retransmits). We use it on our own M5s; if you'd rather not, the links work without it.
+iperf3, with TCP retransmits; [TUNING.md](TUNING.md#the-link) has a driver patch after which another pair counted no
+such loss). We use it on our own M5s; if you'd rather not, the links work without it.
 
 ## If something goes wrong
 
