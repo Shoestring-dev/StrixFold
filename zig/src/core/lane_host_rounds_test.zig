@@ -53,6 +53,8 @@ const Seen = struct {
             q.short_chunks += 1;
         }
         q.mutex.unlock(std.testing.io);
+        // the long prompt arrives in the decoder's own pass: from the test's thread it could come after its last token
+        if (s.prompt_len == decoder.len and chunk == 0) q.e.submit(2, &q.long_request, .{ .ctx = q, .event = event }) catch unreachable;
         if (submit) q.e.submit(3, &q.short_request, .{ .ctx = q, .event = event }) catch unreachable;
         if (cancel) |id| q.e.cancel(id);
     }
@@ -153,8 +155,7 @@ const Rig = struct {
         const sink: api.Sink = .{ .ctx = &r.seen, .event = Seen.event };
         r.seen.decoder_request.max_tokens = decoder_max;
         r.seen.long_request.max_tokens = long_max;
-        try r.seen.e.submit(1, &r.seen.decoder_request, sink);
-        try r.seen.e.submit(2, &r.seen.long_request, sink);
+        try r.seen.e.submit(1, &r.seen.decoder_request, sink); // its pass submits the long one (Seen.hook)
     }
 
     /// The decoder ended (cancelled or at max_tokens), then the host stopped: no lane and no pass left.
