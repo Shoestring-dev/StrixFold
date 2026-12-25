@@ -31,6 +31,7 @@ const ops_mod = @import("ops.zig");
 const coll = @import("coll.zig");
 const sampling = @import("sampling.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const index_keys = @import("index_keys.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -226,6 +227,33 @@ fn setOwnGlue(hg: []i64, own: index_rows.Plan) void {
     }
 }
 
+/// A split by keys' glue rows, after own_glue: each row's first pool row and visible keys on this rank, and its cut.
+const KeyGlue = enum(u8) { base, vis, cut };
+const key_glue_n = @typeInfo(KeyGlue).@"enum".field_names.len;
+
+/// The key_glue rows of a round's glue `hg` (`R` rows, from its cbase2 and vis2).
+fn setKeyGlue(hg: []i64, R: usize, rank: usize) void {
+    const row = struct {
+        fn f(buf: []i64, at: usize, n: usize) []i64 {
+            return buf[at * max_rows ..][0..n];
+        }
+    }.f;
+    const at = glue_n + own_glue.len;
+    index_keys.parts(rank, row(hg, @backingInt(Glue.cbase2), R), row(hg, @backingInt(Glue.vis2), R), row(hg, at, R), row(hg, at + 1, R), row(hg, at + 2, R));
+}
+
+const ref_glue_bytes = 2 * max_rows * 8;
+
+/// Whether a round splits its layers before the candidate source by keys: one answer for both ranks.
+fn keysOn(e: *const Engine, own: ?index_rows.Plan, rows: usize, bucket: usize) bool {
+    return e.split_keys != .off and own != null and index_keys.takes(rows, bucket / 2);
+}
+
+/// Whether this round splits index layer li by keys (the candidate source and the layers after it stay split by rows).
+fn splitsKeys(e: *const Engine, rd: *const Round, li: usize) bool {
+    return rd.by_keys and li < e.c.candidate_source and e.w.layers[li].ratio == 2;
+}
+
 /// R rounded up to even: a row of R int64 at that stride starts 16-byte aligned.
 fn evenRows(r: usize) usize {
     return (r + 1) & ~@as(usize, 1);
@@ -278,7 +306,9 @@ pub const Round = struct {
     has_cblk: bool = false,
     cidx: u64, // int64 [R rounded up to even, index_topk]
     own: ?index_rows.Plan = null, // this round's split of the index selection (indexSplit)
-    cidx_ref: u64 = 0, // TF_DS_ROUND_INDEX_ROWS=check: int64 [index layers, 2, R, index_topk] (cidxRef)
+    by_keys: bool = false, // its layers before the candidate source split by keys instead (keysOn)
+    kbest: u64 = 0, // TF_DS_INDEX_SPLIT_KEYS: int64 [2, R, index_topk], the ranks' best keys (gathered in place)
+    cidx_ref: u64 = 0, // the check modes' (TF_DS_ROUND_INDEX_ROWS, TF_DS_INDEX_SPLIT_KEYS): int64 [index layers, 2, R, index_topk] (cidxRef)
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
     tmax: u64, // int64 [R, nb / 64]: each 64-key tile's largest key (past TOPK_FUSED_MAX keys)
@@ -394,7 +424,7 @@ pub const Round = struct {
         rd.bucket = 0;
         rd.has_cand = false;
         rd.kk = 0;
-        rd.glue = try a.take((glue_n + own_glue.len) * max_rows * 8); // glue rows at max_rows apart
+        rd.glue = try a.take((glue_n + own_glue.len + @as(usize, if (e.split_keys != .off) key_glue_n else 0)) * max_rows * 8); // glue rows at max_rows apart
         rd.inputs = try a.take(5 * evenRows(R) * 8);
         rd.ids = rd.inputs;
         rd.pos = rd.inputs;
@@ -432,11 +462,13 @@ pub const Round = struct {
         rd.has_cblk = false;
         rd.cidx = try a.take(evenRows(R) * c.index_topk * 8);
         rd.own = null;
+        rd.by_keys = false;
+        rd.kbest = if (e.split_keys != .off) try a.take(2 * R * c.index_topk * 8) else 0;
         rd.cidx_ref = 0;
-        if (e.round_index == .check) {
+        if (e.round_index == .check or e.split_keys == .check) {
             var n: usize = 0;
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
-            rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8);
+            rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8 + @as(usize, if (e.split_keys != .off) ref_glue_bytes else 0));
         }
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
@@ -713,18 +745,28 @@ pub const Round = struct {
         return rd.glue + @as(u64, glue_n + std.mem.indexOfScalar(Glue, &own_glue, k).?) * max_rows * 8;
     }
 
+    /// A key_glue row.
+    fn keyG(rd: *const Round, k: KeyGlue) u64 {
+        return rd.glue + @as(u64, glue_n + own_glue.len + @backingInt(k)) * max_rows * 8;
+    }
+
     /// Index layer li's block `which` of cidx_ref (0: every row selected here, 1: the round's cidx).
     fn cidxRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
         var n: usize = 0;
         for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
         return rd.cidx_ref + (2 * n + which) * e.round_rows * e.c.index_topk * 8;
     }
+
+    /// rowsRef's glue, after the ids: row 0 its first pool rows, 1 its visible keys.
+    fn refGlue(rd: *const Round, e: *const Engine, which: usize) u64 {
+        return rd.cidxRef(e, e.w.layers.len, 0) + which * max_rows * 8;
+    }
 };
 
 /// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
 fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
     const R = rows.ids.len;
-    var hg: [(glue_n + own_glue.len) * max_rows]i64 = @splat(0);
+    var hg: [(glue_n + own_glue.len + key_glue_n) * max_rows]i64 = @splat(0);
     const rs: i64 = @intCast(e.c.window + ring_extra);
     const raw: i64 = raw_rows;
     for (0..R) |i| {
@@ -759,7 +801,9 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
     }
     if (rd.own) |own| setOwnGlue(&hg, own);
-    try prompt.upload(e, rd.glue, &hg, (if (rd.own != null) hg.len else glue_n * max_rows) * 8);
+    if (rd.by_keys) setKeyGlue(&hg, R, e.comm.rank);
+    const n_glue: usize = if (rd.by_keys) glue_n + own_glue.len + key_glue_n else if (rd.own != null) glue_n + own_glue.len else glue_n;
+    try prompt.upload(e, rd.glue, &hg, n_glue * max_rows * 8);
     // RoundDecoder.set: [ids, pos, slots, base, end] in one copy, each row evenRows(R) long (16-byte aligned)
     const rp = evenRows(R);
     var in: [5 * evenRows(max_rows)]i64 = @splat(0);
@@ -971,13 +1015,64 @@ fn indexIds(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usi
     const vis: Glue = if (e.w.layers[li].ratio == 1) .vis1 else .vis2;
     const cbase: Glue = if (e.w.layers[li].ratio == 1) .cbase1 else .cbase2;
     const own = rd.own orelse return indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidx);
-    if (e.round_index == .check) _ = try indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
+    const by_keys = splitsKeys(e, rd, li);
+    const check = e.round_index == .check or (by_keys and e.split_keys == .check);
+    if (check and !by_keys) {
+        _ = try indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
+    }
     const row = @min(e.c.index_topk, nb) * 8;
     const mine = rd.cidx + own.first * row;
-    const kk = try indexSelect(e, rd, cs, li, src, nb, rd.ownG(vis), rd.ownG(cbase), own.first, own.end - own.first, mine);
-    try e.comm.allGather(.at(.round_index, li), mine, rd.cidx, own.wire_rows * kk, .i64, e.s);
-    if (e.round_index == .check) try e.ops.copyRows(e.s, rd.cidx, row, rd.cidxRef(e, li, 1), row, row, R);
+    const kk = if (by_keys) try indexByKeys(e, rd, cs, li, src, nb, check) else try indexSelect(e, rd, cs, li, src, nb, rd.ownG(vis), rd.ownG(cbase), own.first, own.end - own.first, mine);
+    if (!by_keys) try e.comm.allGather(.at(.round_index, li), mine, rd.cidx, own.wire_rows * kk, .i64, e.s);
+    if (check) e.ops.copyRows(e.s, rd.cidx, row, rd.cidxRef(e, li, 1), row, row, R) catch |err| return if (by_keys) keysFailed(e, li, err) else err;
     return kk;
+}
+
+/// A step of a layer split by keys failed on this rank alone: the collectives aborted, so the peer stops waiting.
+fn keysFailed(e: *const Engine, li: usize, err: anyerror) error{CollectiveFailed} {
+    std.log.warn("round: the split by keys of index layer {d} failed ({s}); collectives aborted", .{ li, @errorName(err) });
+    e.comm.abort(.device_fault);
+    return error.CollectiveFailed;
+}
+
+/// The reference of a layer split by keys: both ranks' rows, each part in a call of its own row count as that rank's.
+fn rowsRef(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usize, nb: usize) !void {
+    const row = e.c.index_topk * 8;
+    for (0..2) |rank| {
+        const p = try index_rows.Plan.init(rd.r, evenRows(e.round_rows), rank);
+        const n = p.end - p.first;
+        var at = [2]u64{ rd.g(.cbase2), rd.g(.vis2) };
+        // rank 1's from an aligned copy, as its own_glue
+        if (p.first > 0) for (&at, 0..) |*x, i| {
+            try e.ops.copyRows(e.s, x.* + p.first * 8, n * 8, rd.refGlue(e, i), n * 8, n * 8, 1);
+            x.* = rd.refGlue(e, i);
+        };
+        _ = try indexSelect(e, rd, cs, li, src, nb, at[1], at[0], p.first, n, rd.cidxRef(e, li, 0) + p.first * row);
+    }
+}
+
+/// indexIds by keys: this rank's part of every row scored, its best keys exchanged, both ranks' merged into rd.cidx.
+fn indexByKeys(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usize, nb: usize, check: bool) !usize {
+    const kk = e.c.index_topk;
+    const bytes = rd.r * kk * 8;
+    const mine = rd.kbest + e.comm.rank * bytes;
+    if (check) rowsRef(e, rd, cs, li, src, nb) catch |err| return keysFailed(e, li, err);
+    bestKeys(e, rd, cs, src, nb, mine) catch |err| return keysFailed(e, li, err);
+    try e.comm.allGather(.at(.round_index_keys, li), mine, rd.kbest, rd.r * kk, .i64, e.s);
+    tri_index.topkMerge(e.t, rd.kbest, rd.kbest + bytes, rd.keyG(.cut), rd.g(.vis2), kk, rd.cidx, rd.r) catch |err| return keysFailed(e, li, err);
+    return kk;
+}
+
+/// This rank's part of every row scored, and each row's best keys of it into `mine`.
+fn bestKeys(e: *const Engine, rd: *Round, cs: *const Caches, src: usize, nb: usize, mine: u64) !void {
+    const c = e.c;
+    const R = rd.r;
+    const n = index_keys.width(nb);
+    const kk = c.index_topk;
+    const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+    const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk };
+    try tri_index.indexKeys(e.t, rd.iq4, k, rd.iw, rd.keyG(.vis), n, rd.keyG(.base), null, c.candidate_block, rd.tmax, kk, rd.keys, R, c.index_heads, c.index_head_dim);
+    try tri_index.topkKeysPruned(e.t, rd.keys, n, rd.tmax, kk, mine, rd.pbufs, top, R, n);
 }
 
 /// Index layer li's selection for `rows` rows from row `first` on (vis and cbase start there) into out; returns k.
@@ -1042,7 +1137,7 @@ fn indexSelect(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: 
     return kk;
 }
 
-/// TF_DS_ROUND_INDEX_ROWS=check, after a synchronized round: the gathered ids against this rank's own of every row.
+/// The check modes of a split selection, after a synchronized round: its ids against this rank's own of every row.
 pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
     if (rd.own == null) return;
     const kk = e.c.index_topk;
@@ -1051,16 +1146,25 @@ pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
     defer a.free(want);
     const got = try a.alloc(i64, rd.r * kk);
     defer a.free(got);
+    var layers: usize = 0;
     for (e.w.layers, 0..) |lay, li| {
-        if (lay.idx_wq_b == null) continue;
+        const by_keys = splitsKeys(e, rd, li);
+        if (lay.idx_wq_b == null or !(e.round_index == .check or (by_keys and e.split_keys == .check))) continue;
+        layers += @intFromBool(by_keys);
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(want), rd.cidxRef(e, li, 0));
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got), rd.cidxRef(e, li, 1));
         const i = std.mem.indexOfDiff(i64, want, got) orelse continue;
-        std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS=check: rank {d} layer {d} row {d} of {d} slot {d}: the split gives {d}, the full selection {d}", .{ e.comm.rank, li, i / kk, rd.r, i % kk, got[i], want[i] });
+        std.log.err("dsv41: {s}=check: rank {d} layer {d} row {d} of {d} slot {d}: the split gives {d}, the reference {d}", .{ if (by_keys) "TF_DS_INDEX_SPLIT_KEYS" else "TF_DS_ROUND_INDEX_ROWS", e.comm.rank, li, i / kk, rd.r, i % kk, got[i], want[i] });
         e.comm.abort(.device_fault);
         return error.IndexRowsMismatch;
     }
+    if (!keys_checked and layers > 0) {
+        std.log.info("dsv41: TF_DS_INDEX_SPLIT_KEYS: rank {d}: {d} layers of a {d}-row round equal the row split's", .{ e.comm.rank, layers, rd.r });
+        keys_checked = true;
+    }
 }
+
+var keys_checked: bool = false; // the first round compared has been logged
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
 fn compressKv(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, gz: u64, lay: weights.Layer, li: usize, rope: prompt.Rope) !void {
@@ -1236,6 +1340,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
     split: u64 = 0, // rounds whose index selection the ranks split (TF_DS_ROUND_INDEX_ROWS), since open
+    split_keys: u64 = 0, // those of them whose layers before the candidate source split by keys (TF_DS_INDEX_SPLIT_KEYS), since open
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
@@ -1307,6 +1412,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cblk = false;
     rd.kk = 0;
     rd.own = try indexSplit(e, R, rd.bucket);
+    rd.by_keys = keysOn(e, rd.own, R, rd.bucket);
     // a failed round's deferred ranges dropped (host metadata, never launched)
     rd.pf_pending = null;
     try setGlue(e, rd, rows);
@@ -1324,6 +1430,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     const eager = if (graphs) |g| g.eager_every > 0 and g.rounds % g.eager_every == g.eager_every - 1 else false;
     if (graphs) |g| g.rounds += 1;
     if (graphs) |g| g.split += @intFromBool(rd.own != null);
+    if (graphs) |g| g.split_keys += @intFromBool(rd.by_keys);
     while (li < w.layers.len) : (sn += 1) {
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
@@ -1952,6 +2059,7 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
     const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close };
     var fk: u8 = 0;
     var rd: Round = undefined;
+    rd.by_keys = false;
     // 16-byte aligned buffers, 1 GiB apart
     var next: u64 = 1 << 40;
     inline for (.{ "glue", "iq4", "iw", "keys", "score", "cand", "bmax", "pidx", "cblk", "cidx", "cidx_ref", "ktop", "tmax" }) |name| {
@@ -1969,6 +2077,7 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
         e.c = &c;
         e.w = &w;
         e.round_rows = default_rows;
+        e.split_keys = .off;
         rd.r = rows;
         for (0..layers.len) |li| {
             const nb = bucket / layers[li].ratio;
@@ -2033,4 +2142,363 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
             try std.testing.expect(ops[2][ns[2] - 1].col and ops[2][ns[2] - 1].rows == rows);
         }
     };
+}
+
+test "TF_DS_INDEX_SPLIT_KEYS: one answer for both ranks from the rows and bucket, only where the rows split" {
+    var c: @import("config.zig").Config = undefined;
+    c.candidate_blocks = 2048;
+    c.candidate_block = 8;
+    var cm: coll.Coll = undefined;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.comm = &cm;
+    e.round_rows = max_rows;
+    for ([_]index_rows.Mode{ .off, .split, .check }) |rows_mode| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| for (1..max_rows + 1) |rows| {
+        e.round_index = rows_mode;
+        e.split_keys = mode;
+        for ([_]usize{ 1024, 65536, 131072, 262144, 300000, 524288, 1048527, 1048576 }) |bucket| {
+            const on = rows_mode != .off and mode != .off and rows >= 3 and rows <= 16 and (bucket == 262144 or bucket == 524288);
+            for (0..2) |rank| {
+                cm.rank = @intCast(rank);
+                try std.testing.expectEqual(on, keysOn(&e, try indexSplit(&e, rows, bucket), rows, bucket));
+            }
+        }
+    };
+}
+
+test "TF_DS_INDEX_SPLIT_KEYS: the key glue of a long and a short stream, on both ranks; the rest of the glue stays" {
+    const total = (glue_n + own_glue.len + key_glue_n) * max_rows;
+    var rd: Round = undefined;
+    rd.glue = 0x10000;
+    const R = 5;
+    const base = [R]i64{ 0, 0, 0, 262144, 262144 };
+    const vis = [R]i64{ 139000, 139000, 139001, 50, 51 };
+    for (0..2) |rank| {
+        var hg: [total]i64 = undefined;
+        for (&hg, 0..) |*x, i| x.* = @intCast(i);
+        @memcpy(hg[@as(usize, @backingInt(Glue.cbase2)) * max_rows ..][0..R], &base);
+        @memcpy(hg[@as(usize, @backingInt(Glue.vis2)) * max_rows ..][0..R], &vis);
+        const was = hg;
+        setKeyGlue(&hg, R, rank);
+        const n = (glue_n + own_glue.len) * max_rows;
+        try std.testing.expectEqualSlices(i64, was[0..n], hg[0..n]);
+        // the long stream's rows share the cut of its deepest; the short one is under a tile: rank 1 has none of it
+        const cut = 69504; // 139,001 / 2 up to a tile edge
+        const want = [3][R]i64{
+            if (rank == 0) base else .{ cut, cut, cut, 262144 + 64, 262144 + 64 },
+            if (rank == 0) .{ cut, cut, cut, 50, 51 } else .{ 139000 - cut, 139000 - cut, 139001 - cut, 0, 0 },
+            .{ cut, cut, cut, 64, 64 },
+        };
+        for ([_]KeyGlue{ .base, .vis, .cut }, want) |k, x| {
+            const at = (rd.keyG(k) - rd.glue) / 8;
+            try std.testing.expect(rd.keyG(k) % 16 == 0 and at >= n and at + max_rows <= total);
+            try std.testing.expectEqualSlices(i64, &x, hg[at..][0..R]);
+        }
+    }
+}
+
+test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers the best keys in place and merges them" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const tri_aux = @import("tri_aux.zig");
+    const F = struct {
+        const Gather = struct { site: coll.Site, send: u64, recv: u64, bytes: usize, at: usize };
+        var log: *tri.Log = undefined;
+        var gathers: [4]Gather = undefined;
+        var n: usize = 0;
+        var fail_gather = false;
+        var lose_merge: ?*tri_aux.Aux = null; // the gather's end takes the merge kernel away
+        var aborts: usize = 0;
+        var driver: gpu.Driver = undefined;
+        fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            return 0;
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, s: coll.Site, a: u64, b: u64, len: usize) coll.Error!void {
+            gathers[n] = .{ .site = s, .send = a, .recv = b, .bytes = len, .at = log.items.items.len };
+            n += 1;
+            if (fail_gather) return error.PeerLost;
+            if (lose_merge) |x| x.topk_merge = null;
+        }
+        fn abort(_: *anyopaque, r: coll.Reason) void {
+            std.debug.assert(r == .device_fault);
+            aborts += 1;
+        }
+        fn close(_: *anyopaque) void {}
+        fn ptrOf(x: tri.Log.Kept, name: []const u8) u64 {
+            for (x.args) |a| if (std.mem.eql(u8, a.name, name)) return a.value.ptr.addr;
+            unreachable;
+        }
+    };
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    const d = &F.driver;
+    const gpa = std.testing.allocator;
+    var c: @import("config.zig").Config = undefined;
+    c.index_heads = 32;
+    c.index_head_dim = 128;
+    c.index_topk = 512;
+    c.candidate_source = 1;
+    c.candidate_blocks = 2048;
+    c.candidate_block = 8;
+    var layers: [3]weights.Layer = undefined;
+    for (&layers, [_]u8{ 2, 1, 1 }) |*lay, ratio| {
+        lay.ratio = ratio;
+        lay.idx_wq_b = @as(weights.Linear, undefined);
+    }
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    var o: ops_mod.Ops = undefined;
+    inline for (.{ "block_max", "topk_indices", "pool_pick", "topk_i64", "copy16", "strided" }) |name| @field(o, name) = .{ .d = d, .handle = @ptrFromInt(0x100) };
+    var cs: Caches = undefined;
+    cs.idx_codes = @splat(0x7000_0000);
+    cs.idx_scales = @splat(0x7000_0000);
+    const f: gpu.Function = undefined; // (a logging Tri launches nothing)
+    const aux: tri_aux.Aux = .{ .topk_i64_tiles = f, .topk_keys_tiles = f, .topk_merge = f };
+    const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close };
+    var fk: u8 = 0;
+    var rd: Round = undefined;
+    var next: u64 = 1 << 40;
+    inline for (.{ "glue", "iq4", "iw", "keys", "score", "cand", "bmax", "pidx", "cblk", "cidx", "cidx_ref", "ktop", "tmax", "kbest" }) |name| {
+        @field(rd, name) = next;
+        next += 1 << 30;
+    }
+    rd.pbufs = .{ .tpos = next, .cand = next + (1 << 30), .every = next + (2 << 30) };
+    // (the last two are context caps: past 262,144 keys a row, by rows)
+    for ([_]usize{ 262144, 524288, 1048527, 1048576 }) |bucket| for (2..default_rows + 1) |rows| for (0..2) |rank| {
+        const by = rows >= 3 and bucket <= 524288;
+        const cm: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = @intCast(rank), .world = 2, .capturable = true };
+        var e: Engine = undefined;
+        e.s = .{ .d = d, .handle = null };
+        e.d = d;
+        e.comm = &cm;
+        e.ops = &o;
+        e.c = &c;
+        e.w = &w;
+        e.round_rows = default_rows;
+        e.round_index = .split;
+        rd.r = rows;
+        rd.own = try indexSplit(&e, rows, bucket);
+        for (0..layers.len) |li| {
+            const nb = bucket / layers[li].ratio;
+            var logs: [3]tri.Log = undefined; // off, 1, check
+            var gathers: [3]F.Gather = undefined;
+            for (&logs, &gathers, [_]index_rows.Mode{ .off, .split, .check }) |*l, *g, mode| {
+                l.* = .{ .gpa = gpa };
+                F.log = l;
+                F.n = 0;
+                e.t = .{ .log = l, .aux = &aux };
+                e.split_keys = mode;
+                rd.by_keys = keysOn(&e, rd.own, rows, bucket);
+                try std.testing.expectEqual(mode != .off and by, rd.by_keys);
+                rd.has_cand = false;
+                rd.has_cblk = li == 2;
+                try std.testing.expectEqual(@as(usize, 512), try indexIds(&e, &rd, &cs, li, li, nb));
+                try std.testing.expectEqual(@as(usize, 1), F.n); // one gather either way
+                g.* = F.gathers[0];
+            }
+            defer for (&logs) |*l| l.deinit();
+            const was = logs[0].items.items;
+            if (li != 0 or !by) {
+                // the row split, launch for launch
+                for (logs[1..3], gathers[1..3]) |*l, g| {
+                    try std.testing.expectEqualDeep(was, l.items.items);
+                    try std.testing.expectEqualDeep(gathers[0], g);
+                }
+                continue;
+            }
+            const n = index_keys.width(nb);
+            for ([_]usize{ 1, 2 }) |i| {
+                const all = logs[i].items.items;
+                // check: the row split's launches come first, both ranks' (three each)
+                const check = i == 2;
+                try std.testing.expectEqual(@as(usize, if (check) 10 else 4), all.len);
+                if (check) for (0..2) |of| {
+                    // the kernels and rows that rank launches with the switch off
+                    var l: tri.Log = .{ .gpa = gpa };
+                    defer l.deinit();
+                    var its = cm;
+                    its.rank = @intCast(of);
+                    var off = e;
+                    off.comm = &its;
+                    off.t = .{ .log = &l, .aux = &aux };
+                    off.split_keys = .off;
+                    F.log = &l;
+                    F.n = 0;
+                    const own = rd.own;
+                    defer rd.own = own;
+                    rd.own = try indexSplit(&off, rows, bucket);
+                    rd.by_keys = false;
+                    defer rd.by_keys = true;
+                    _ = try indexIds(&off, &rd, &cs, li, li, nb);
+                    const at = [2]u64{ if (of == 0) rd.g(.cbase2) else rd.refGlue(&e, 0), if (of == 0) rd.g(.vis2) else rd.refGlue(&e, 1) };
+                    try std.testing.expect(at[0] % 16 == 0 and at[1] % 16 == 0);
+                    try std.testing.expectEqualStrings("_index_score", l.items.items[0].name);
+                    try std.testing.expectEqual(@as(usize, 3), l.items.items.len);
+                    for (l.items.items, all[3 * of ..][0..3]) |x, y| {
+                        try std.testing.expectEqualStrings(x.name, y.name);
+                        try std.testing.expectEqualDeep(x.consts, y.consts);
+                        try std.testing.expectEqual(x.grid, y.grid);
+                    }
+                    const y = all[3 * of];
+                    try std.testing.expect(F.ptrOf(y, "KB") == at[0] and F.ptrOf(y, "VIS") == at[1]);
+                    try std.testing.expectEqual(F.ptrOf(l.items.items[0], "Q"), F.ptrOf(y, "Q"));
+                };
+                const got = all[all.len - 4 ..];
+                try std.testing.expectEqualStrings("_index_score", got[0].name);
+                try std.testing.expectEqualStrings("aux.topk_keys_tiles", got[2].name);
+                try std.testing.expectEqualStrings("aux.topk_merge", got[3].name);
+                const g = gathers[i];
+                try std.testing.expectEqual(all.len - 1, g.at); // between the best keys and the merge
+                try std.testing.expect(g.site.phase == .round_index_keys and g.site.layer == li);
+                try std.testing.expectEqual(rows * 512 * 8, g.bytes);
+                try std.testing.expect(g.recv == rd.kbest and g.send == rd.kbest + rank * g.bytes);
+                const best = logs[i].hipArgs(tri_aux.TopkTilesArgs, all.len - 2);
+                try std.testing.expectEqual(tri_aux.TopkTilesArgs{ .keys = rd.keys, .tpos = rd.pbufs.tpos, .vis = 0, .out = g.send, .ks = @intCast(n), .rows = @intCast(rows), .n = @intCast(n), .k = 512 }, best);
+                const merge = logs[i].hipArgs(tri_aux.TopkMergeArgs, all.len - 1);
+                try std.testing.expectEqual(tri_aux.TopkMergeArgs{ .lo = rd.kbest, .hi = rd.kbest + g.bytes, .cut = rd.keyG(.cut), .vis = rd.g(.vis2), .out = rd.cidx, .rows = @intCast(rows), .k = 512 }, merge);
+            }
+            // the scores: every row, half the keys, this rank's bases and visible counts, the full selection's variant
+            const score = logs[1].items.items[0];
+            const full = logs[2].items.items[0];
+            try std.testing.expectEqualDeep(full.consts, score.consts);
+            try std.testing.expectEqual([3]u32{ @intCast(rows), @intCast(n / 64), 1 }, score.grid);
+            for (full.args, score.args) |x, y| switch (x.value) {
+                .ptr => |q| try std.testing.expect(std.mem.eql(u8, q.ty, y.value.ptr.ty) and y.value.ptr.addr % 16 == 0),
+                // Triton has a variant of its own for a count off a multiple of 16, with other bits
+                .i32 => |v| try std.testing.expectEqual(@mod(v, 16) == 0, @mod(y.value.i32, 16) == 0),
+                else => {},
+            };
+            try std.testing.expect(F.ptrOf(full, "VIS") == rd.g(.vis2) and F.ptrOf(full, "KB") == rd.g(.cbase2));
+            try std.testing.expect(F.ptrOf(score, "VIS") == rd.keyG(.vis) and F.ptrOf(score, "KB") == rd.keyG(.base));
+            // a failed gather: its error, and no merge
+            e.split_keys = .split;
+            rd.by_keys = true;
+            var l: tri.Log = .{ .gpa = gpa };
+            defer l.deinit();
+            F.log = &l;
+            F.n = 0;
+            F.fail_gather = true;
+            defer F.fail_gather = false;
+            e.t = .{ .log = &l, .aux = &aux };
+            try std.testing.expectError(error.PeerLost, indexIds(&e, &rd, &cs, li, li, nb));
+            try std.testing.expectEqual(l.items.items.len, F.gathers[0].at);
+            F.fail_gather = false;
+            // a step that fails on this rank alone, before or after the gather: collectives aborted, the pair's error
+            if (rows == 3 and bucket == 262144) for ([_]index_rows.Mode{ .split, .check }) |mode| for ([_]bool{ false, true }) |after| {
+                e.split_keys = mode;
+                var lacks = aux;
+                if (!after) lacks.topk_keys_tiles = null;
+                F.lose_merge = if (after) &lacks else null;
+                defer F.lose_merge = null;
+                e.t = .{ .log = &l, .aux = &lacks };
+                F.n = 0;
+                F.aborts = 0;
+                try std.testing.expectError(error.CollectiveFailed, indexIds(&e, &rd, &cs, li, li, nb));
+                try std.testing.expectEqual(@as(usize, 1), F.aborts);
+                try std.testing.expectEqual(@as(usize, @intFromBool(after)), F.n);
+            };
+        }
+    };
+}
+
+test "TF_DS_INDEX_SPLIT_KEYS: a replayed graph's second round reads its own streams' key glue, nothing of the first's" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const abi = gpu.abi;
+    const F = struct {
+        fn capturing(_: abi.Stream, out: *abi.CaptureStatus) callconv(.c) abi.Result {
+            out.* = .none;
+            return 0;
+        }
+        fn copy(dst: ?*anyopaque, src: ?*anyopaque, n: usize, _: abi.Stream) callconv(.c) abi.Result {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            return 0;
+        }
+        fn record(_: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn query(_: abi.Event) callconv(.c) abi.Result {
+            return 0;
+        }
+    };
+    const cap = 1048527;
+    var driver: gpu.Driver = undefined;
+    driver.api.hipStreamIsCapturing = F.capturing;
+    driver.api.hipMemcpyHtoDAsync = F.copy;
+    driver.api.hipEventRecord = F.record;
+    driver.api.hipEventQuery = F.query;
+    var pinned: [32 << 10]u8 align(16) = undefined;
+    var st: gpu.Staging = .{ .d = &driver, .ring = .{ .d = &driver, .bytes = &pinned }, .events = undefined };
+    for (&st.events, &st.free_events, 0..) |*ev, *free, i| {
+        ev.* = .{ .d = &driver, .handle = null };
+        free.* = i;
+    }
+    st.free_len = st.events.len;
+    var c: @import("config.zig").Config = undefined;
+    c.window = 128;
+    c.candidate_blocks = 2048;
+    c.candidate_block = 8;
+    var e: Engine = undefined;
+    e.d = &driver;
+    e.s = .{ .d = &driver, .handle = null };
+    e.staging = &st;
+    e.c = &c;
+    e.round_rows = max_rows;
+    e.round_index = .split;
+    e.split_keys = .split;
+    const ids = [_]i64{ 1, 2, 3, 4, 5 };
+    // one graph key, other streams: a long and a short one, twice, and a 2-row round's shorter glue between them
+    const first: Rows = .{ .ids = &ids, .pos = &.{ 400000, 400001, 400002, 60, 61 }, .slots = &.{ 0, 0, 0, 1, 1 }, .bases = &.{ 0, 0, 0, 524288, 524288 }, .ends = &.{ 524288, 524288, 524288, 532480, 532480 } };
+    const between: Rows = .{ .ids = ids[0..2], .pos = &.{ 300000, 300001 }, .end = 524288 };
+    const second: Rows = .{ .ids = &ids, .pos = &.{ 2000, 2001, 300007, 300008, 300009 }, .slots = &.{ 3, 3, 2, 2, 2 }, .bases = &.{ 532480, 532480, 8192, 8192, 8192 }, .ends = &.{ 540672, 540672, 532480, 532480, 532480 } };
+    const Set = struct {
+        fn round(x: *const Engine, rd: *Round, rows: Rows) !void {
+            var deepest: usize = 0;
+            for (rows.pos) |p| deepest = @max(deepest, @as(usize, @intCast(p)) + 1);
+            rd.r = rows.ids.len;
+            rd.bucket = bucketFor(deepest, cap);
+            rd.own = try indexSplit(x, rd.r, rd.bucket);
+            rd.by_keys = keysOn(x, rd.own, rd.r, rd.bucket);
+            try setGlue(x, rd, rows);
+        }
+    };
+    const total = (glue_n + own_glue.len + key_glue_n) * max_rows;
+    for (0..2) |rank| {
+        var cm: coll.Coll = undefined;
+        cm.rank = @intCast(rank);
+        e.comm = &cm;
+        var used: [total]i64 align(16) = @splat(-7);
+        var fresh: [total]i64 align(16) = @splat(-9);
+        var in: [5 * evenRows(max_rows)]i64 align(16) = undefined;
+        var rd: Round = undefined;
+        rd.glue = @intFromPtr(&used);
+        rd.inputs = @intFromPtr(&in);
+        try Set.round(&e, &rd, first);
+        try std.testing.expect(rd.by_keys);
+        const key = .{ rd.r, rd.bucket };
+        const at = .{ rd.keyG(.base), rd.keyG(.vis), rd.keyG(.cut) };
+        const was = used;
+        try Set.round(&e, &rd, between);
+        try std.testing.expect(rd.own != null and !rd.by_keys);
+        try Set.round(&e, &rd, second);
+        // the same graph (Graphs.Key) and addresses, other values
+        try std.testing.expect(rd.by_keys);
+        try std.testing.expectEqual(key, .{ rd.r, rd.bucket });
+        try std.testing.expectEqual(at, .{ rd.keyG(.base), rd.keyG(.vis), rd.keyG(.cut) });
+        const keys = (glue_n + own_glue.len) * max_rows;
+        const cut = 75008; // 150,005 / 2 up to a tile edge
+        const short = 512; // 1,001 / 2 up to a tile edge
+        const cb = [5]i64{ 266240, 266240, 4096, 4096, 4096 };
+        const vis = [5]i64{ 1000, 1001, 150004, 150004, 150005 };
+        const cuts = [5]i64{ short, short, cut, cut, cut };
+        for (0..5) |r| {
+            const o: i64 = if (rank == 0) 0 else cuts[r];
+            try std.testing.expectEqual(cb[r] + o, used[keys + r]);
+            try std.testing.expectEqual(if (rank == 0) cuts[r] else vis[r] - cuts[r], used[keys + max_rows + r]);
+            try std.testing.expectEqual(cuts[r], used[keys + 2 * max_rows + r]);
+            try std.testing.expect(was[keys + 2 * max_rows + r] != cuts[r]);
+        }
+        // every glue row is written: what a round on untouched memory has
+        rd.glue = @intFromPtr(&fresh);
+        try Set.round(&e, &rd, second);
+        try std.testing.expectEqualSlices(i64, &fresh, &used);
+        try std.testing.expect(std.mem.indexOfScalar(i64, &fresh, -9) == null);
+    }
 }

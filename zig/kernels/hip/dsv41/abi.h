@@ -554,4 +554,15 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, vis) == 16 && offsetof(tf_ds_au
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, ks) == 32 && offsetof(tf_ds_aux_topk_tiles_args, rows) == 40, "tkt2");
 TF_DS_ASSERT(offsetof(tf_ds_aux_topk_tiles_args, n) == 44 && offsetof(tf_ds_aux_topk_tiles_args, k) == 48, "tkt3");
 
+// aux_keysplit.hip, tf_ds_aux_topk_merge: lo, hi, out int64 [rows, k], cut, vis int64 [rows]; grid (rows, 1, 1).
+typedef struct {
+    uint64_t lo, hi, cut, vis, out;
+    int32_t rows, k;
+} tf_ds_aux_topk_merge_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_topk_merge_args) == 48, "tf_ds_aux_topk_merge_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_merge_args, lo) == 0 && offsetof(tf_ds_aux_topk_merge_args, hi) == 8, "tkm0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_merge_args, cut) == 16 && offsetof(tf_ds_aux_topk_merge_args, vis) == 24, "tkm1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_merge_args, out) == 32 && offsetof(tf_ds_aux_topk_merge_args, rows) == 40, "tkm2");
+TF_DS_ASSERT(offsetof(tf_ds_aux_topk_merge_args, k) == 44, "tkm3");
+
 #endif

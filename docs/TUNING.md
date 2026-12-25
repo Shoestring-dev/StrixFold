@@ -60,6 +60,30 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+## Faster decode rounds, same output
+
+Settings that make a decode round shorter and leave its bits as they are. Each has its own key, off by default. The times
+are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
+
+- **`INDEX_SPLIT_KEYS=1` splits three index layers by keys instead of rows.** It needs `ROUND_INDEX_ROWS=1` (or `check`),
+  which gives each box half of a round's rows to pick index keys for. With an odd number of rows, or one long chat beside
+  a short one, one box then has more work and the other waits. With this key each box scores half of every row's keys and
+  keeps its 512 best; the boxes exchange those and merge them into the same ids.
+
+  It applies to layers 2, 8 and 14 in rounds of 3 to 16 rows, by the round's bucket: the deepest chat's length rounded up
+  to a power of two, at most `CONTEXT`. Half the bucket, in whole numbers, must be 131,072 or 262,144. So the deepest chat
+  is between 128K and 512K positions, and `CONTEXT` must not cut its bucket to another size. Every other round and layer
+  does what `ROUND_INDEX_ROWS` does without this key.
+
+  Measured on one box at 3 and 4 rows (`tf-dsv41-hip-glue-test --only key_split`), picking and merging the keys takes
+  between 7 µs less and 18 µs more a layer than the split by rows. That test starts from finished scores and doesn't time
+  the exchange. Scoring half the keys saves 80–150 µs a layer by our earlier, separate measurements of the scoring. No
+  tok/s was measured for this key.
+
+  It needs `WORLD=2` and the HIP index kernels (`AUX=hip`, or a list with `index`). `serve.conf` must be the same file on
+  both boxes, and changing this key opens a new disk cache namespace. `INDEX_SPLIT_KEYS=check` also runs the split by
+  rows, and an id that differs ends the pair; it is slower, so never use it in a speed run.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the

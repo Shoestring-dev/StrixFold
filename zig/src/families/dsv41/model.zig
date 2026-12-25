@@ -31,6 +31,8 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const index_keys = @import("index_keys.zig");
+const tri_index = @import("tri_index.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
@@ -267,6 +269,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
+    split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: that split by keys in the layers before the candidate source (index_keys.zig)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -459,6 +462,11 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        m.split_keys = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_INDEX_SPLIT_KEYS")) |v| std.mem.span(v) else null);
+        if (m.split_keys != .off and m.round_index == .off) {
+            std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs TF_DS_ROUND_INDEX_ROWS, whose split the other rounds and layers keep", .{});
+            return error.BadSetting;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -582,6 +590,10 @@ pub const Model = struct {
             m.lg = try hip_load.exl3Linear(m.kit);
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
+            if (m.split_keys != .off and !tri_index.keySplitTakes(.{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, index_keys.width(index_keys.min_keys), c.index_topk)) {
+                std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs a kit with aux.topk_keys_tiles and aux.topk_merge and index in TF_DS_AUX", .{});
+                return error.BadSetting;
+            }
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
@@ -662,7 +674,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .split_keys = m.split_keys };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -910,6 +922,7 @@ pub const Model = struct {
             .reply_states = o.reply_states,
             .head_argmax = m.head_argmax,
             .round_index = m.round_index,
+            .split_keys = m.split_keys,
         });
         return id;
     }
@@ -946,7 +959,8 @@ pub const Model = struct {
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after it, only when on
+        split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: " index_split_keys=1|check" last, only when on
     };
 
     pub const plan_text_max = 640; // the longest planText, every optional setting in it
@@ -972,7 +986,12 @@ pub const Model = struct {
             .split => " round_index_rows=1",
             .check => " round_index_rows=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const sk = switch (p.split_keys) {
+            .off => "",
+            .split => " index_split_keys=1",
+            .check => " index_split_keys=check",
+        };
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -982,6 +1001,7 @@ pub const Model = struct {
             if (p.reply_states) " reply_states=1" else "",
             ha,
             ri,
+            sk,
         });
     }
 
@@ -1917,7 +1937,7 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
-        if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
+        if (m.round_index == .check or m.split_keys == .check) try round.checkIndexRows(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {
@@ -2151,6 +2171,11 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     p.head_argmax = .on;
     p.round_index = .check;
     try std.testing.expectEqualStrings(stock ++ " round_index_rows=check", try Model.planText(&buf, p));
+    // TF_DS_INDEX_SPLIT_KEYS: ranks that differ in it would stall a gather: the last word when on, nothing when off
+    p.split_keys = .split;
+    try std.testing.expectEqualStrings(stock ++ " round_index_rows=check index_split_keys=1", try Model.planText(&buf, p));
+    p.split_keys = .check;
+    try std.testing.expectEqualStrings(stock ++ " round_index_rows=check index_split_keys=check", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2226,8 +2251,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .reply_states = true,
         .head_argmax = .check,
         .round_index = .check,
+        .split_keys = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check index_split_keys=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
