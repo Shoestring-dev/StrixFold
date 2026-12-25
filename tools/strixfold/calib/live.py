@@ -64,6 +64,13 @@ class Boxes:
         return p
 
 
+def apart(boxes):
+    """Refuses to run on rank 0's box: from there the ssh to RANK0_HOST leads back to the same box."""
+    a, b = (boxes.call(box, "machine") for box in (0, 1))
+    if a == b:
+        raise Refused(f"RANK0_HOST ({boxes.host}) is this box: run this on rank 1's box, where first_light.sh runs. Nothing was started")
+
+
 def idle(boxes, need_gib, port, say=lambda text: None, link=None):
     """Refuses unless both boxes are free: no engine, busy GPU, GPU lock or listener, and enough memory."""
     said = {}
@@ -303,12 +310,13 @@ class Run:
 
     def all(self, doc, out):
         """Every start of the plan, the document written after each (a later failure costs only its own start)."""
-        self.out = out
+        self.out, reserved = out, False
         with self.signals:
             try:
                 self.text = understood(self.boxes, self.text, self.c)
                 for box in (0, 1):
                     self.boxes.call(box, "reserve", folder=self.folder)
+                reserved = True
                 for i, s in enumerate(self.plan["starts"]):
                     if self.killed or self.signals.asked:   # after a rank that had to be killed the GPU may need minutes (docs/FRAMEWORK-DESKTOP.md)
                         raise Refused("stopped" if self.signals.asked else "a rank of the last start had to be killed; no further start right after that")
@@ -322,6 +330,8 @@ class Run:
             finally:
                 for st in list(self.open):
                     self.end(st)
+                if reserved and not self.left_behind:
+                    finished(self.boxes, self.folder, self.say)
         if self.signals.asked:
             raise KeyboardInterrupt
         return doc
@@ -360,11 +370,21 @@ class Pulse(threading.Thread):
         self.lines = {}
 
 
+def finished(boxes, folder, say):
+    """Tells both boxes that nothing of a run is left; until then --clean keeps its folders."""
+    try:
+        for box in (0, 1):
+            boxes.call(box, "finish", folder=folder)
+    except (Refused, subprocess.TimeoutExpired, OSError) as e:
+        say(f"note: the run's folder was not marked as finished ({e})")
+
+
 def cleanup(host, name, say):
     """Ends whatever is left of a run on both boxes. -> True when each box says that nothing is."""
     if not re.fullmatch(r"\d{8}T\d{6}Z[0-9a-f]{4}", name):
         raise Refused("--cleanup takes the name of a run, e.g. 20260131T120000Zab12")
     boxes, good, there = Boxes(host), True, []
+    apart(boxes)
     for box in (0, 1):
         try:
             found = boxes.call(box, "starts", folder=f"{FOLDER}/{name}")
@@ -381,6 +401,23 @@ def cleanup(host, name, say):
     if len(there) == 1:   # reserve makes the folder on both
         good = False
         say(f"rank {1 - there[0]}'s box knows no run {name}: is this still the box it ran on ({host} is rank 0's now)?")
+    if good:
+        finished(boxes, f"{FOLDER}/{name}", say)
+    return good
+
+
+def clean(host, say):
+    """Removes the test folders of runs that ended, on both boxes. -> True when each box did it."""
+    boxes, good = Boxes(host), True
+    apart(boxes)
+    for box in (0, 1):
+        try:
+            gone, kept = boxes.call(box, "clean", folder=FOLDER)
+        except (Refused, subprocess.TimeoutExpired, OSError) as e:
+            good = False
+            say(f"rank {box}'s box: {e}")
+            continue
+        say(f"rank {box}'s box: {len(gone)} run folder(s) removed" + (f"; not known to have ended (--cleanup RUN ends one): {', '.join(kept)}" if kept else ""))
     return good
 
 

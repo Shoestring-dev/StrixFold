@@ -122,6 +122,13 @@ class Doubt(unittest.TestCase):
     def judge(self, doc=None):
         return judge.judge(doc or self.doc, draws=20)
 
+    def test_only_a_try_prints_lines_for_serve_conf(self):
+        r = {**self.judge(), "verdict": "try"}
+        self.assertRegex(calibrate.snippet(r, self.doc), r"\nROUND_MS=[\d.,]+\n$")
+        for v in ("keep", "measured", "unreliable"):
+            self.assertIsNone(calibrate.snippet({**r, "verdict": v}, self.doc))
+        self.assertIsNone(calibrate.snippet(r, {**self.doc, "complete": False}))
+
     def refused(self, r, word):
         self.assertEqual(r["verdict"], "unreliable")
         self.assertTrue(any(word in t for t in kinds(r)), kinds(r))
@@ -403,7 +410,7 @@ class Tool(unittest.TestCase):
         v = conf.prices(re.search(r"^ROUND_MS=(.*)$", out, re.M)[1])
         self.assertEqual(len(v), 16)
         self.assertTrue(calibrate.rising(v))
-        self.assertIn("DRAFT_MS=0", out)
+        self.assertNotIn("DRAFT_MS", out)
         rc, out, _ = run("--offline", self.saved, "--json")
         r = json.loads(out)
         self.assertEqual((rc, r["schema"], len(r["table"])), (0, "strixfold-calibration-result/1", 16))
@@ -567,7 +574,7 @@ class Projection(unittest.TestCase):
         for m, x in said.items():
             want = None if m in r["measured_widths"] else "interpolated" if r["measured_widths"][0] < m < r["measured_widths"][-1] else "extrapolated"
             self.assertEqual(x.split()[-1] if x.split()[-1].endswith("polated") else None, want, x)
-        self.assertIn("10 (interpolated), 11 (interpolated)", calibrate.snippet(r, doc))
+        self.assertIn("10 (interpolated), 11 (interpolated)", calibrate.snippet({**r, "verdict": "try"}, doc))
 
 
 if __name__ == "__main__":

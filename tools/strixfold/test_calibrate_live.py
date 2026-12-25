@@ -76,6 +76,8 @@ sys.path.insert(0, @HERE@)
 import calibrate
 from calib import live
 live.KIT, live.LOCK, live.ENGINES = @RIG@ + "/kit", "~/lock", ()
+source = live.source
+live.source = lambda name: source(name).replace('"/proc/sys/kernel/random/boot_id"', 'home("boot-id")')   # both boxes are this one
 live.LEASE_S, live.PULSE_S, live.GRACE_S, live.READY_S = 6, 1, @GRACE@, 60
 def groups(streams, contexts, reps, seed, texts=0):
     return [{"name": f"{n}-{r}", "streams": n, "context": 0, "tokens": @TOKENS@, "seed": r, "task": r} for n in (1, 2) for r in (1, 2)]
@@ -116,6 +118,7 @@ class Rig(unittest.TestCase):
         write("drive.py", DRIVE)
         for home in ("node0", "node1"):
             write(home + "/lock", "", 0o644)
+            write(home + "/boot-id", home, 0o644)
             d = f"{home}/my deploy"
             for f in ("native-hip/bin/tensorfold-native", "native-hip/bin/tf-dsv41-lanes"):
                 write(f"{d}/{f}", ENGINE)
@@ -236,6 +239,40 @@ class Whole(Rig):
         with open(self.at(f"node0/{live.FOLDER}/{self.run_name()}/s1/run/{self.run_name()}-s1-r0/resolved-rank0.json")) as f:
             self.assertEqual(json.load(f)["env"].get("TF_DS_PROMPT_DISK_GIB"), None)
         self.assertEqual(self.go("--cleanup", self.run_name())[0], 0)
+
+    def test_on_rank_0s_own_box_nothing_starts(self):
+        self.write("node1/boot-id", "node0", 0o644)
+        rc, out = self.go()
+        self.assertEqual((rc, os.path.exists(self.at("loading")), self.run_name()), (1, False, None), out)
+        self.assertIn("RANK0_HOST (node0) is this box: run this on rank 1's box", out)
+
+    def test_clean_removes_finished_runs_and_nothing_else(self):
+        rc, out = self.go()
+        done, open_, results = self.run_name(), "20260102T000000Zab12", "20260103T000000Zab12"
+        for home in ("node0", "node1"):
+            self.assertTrue(os.path.isfile(self.at(f"{home}/{live.FOLDER}/{done}/finished")), out)
+            for name in (f"{open_}/s1", f"{results}/x", "mine"):
+                os.makedirs(self.at(f"{home}/{live.FOLDER}/{name}"))
+        rc, out = self.go("--clean")
+        self.assertEqual(rc, 0, out)
+        for home in ("node0", "node1"):
+            self.assertEqual(sorted(os.listdir(self.at(f"{home}/{live.FOLDER}"))), [open_, results, "mine"], out)
+        self.assertEqual(out.count(f"1 run folder(s) removed; not known to have ended (--cleanup RUN ends one): {open_}, {results}"), 2, out)
+
+    def test_a_run_that_was_ended_starts_nothing_more(self):
+        os.makedirs(self.at("node0/" + live.FOLDER + "/x"))
+        self.flag("node0/" + live.FOLDER + "/x/finished")
+        with mock.patch.dict(os.environ, {"HOME": self.at("node0")}), self.assertRaisesRegex(box.Trouble, "ended by --cleanup"):
+            box.prepare(live.FOLDER + "/x/s2", "")
+        self.assertFalse(os.path.exists(self.at("node0/" + live.FOLDER + "/x/s2")))
+
+    def test_clean_on_rank_0s_own_box_removes_nothing(self):
+        self.write("node1/boot-id", "node0", 0o644)
+        os.makedirs(self.at(f"node1/{live.FOLDER}/20260102T000000Zab12"))
+        self.flag(f"node1/{live.FOLDER}/20260102T000000Zab12/finished")
+        for what in (("--clean",), ("--cleanup", "20260102T000000Zab12")):
+            self.assertEqual(self.go(*what)[0], 1)
+        self.assertTrue(os.path.isdir(self.at(f"node1/{live.FOLDER}/20260102T000000Zab12")))
 
     def test_a_port_taken_while_the_server_loads(self):
         """Another program that answers like the server gets no byte, not even a connection."""

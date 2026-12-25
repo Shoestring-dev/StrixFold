@@ -131,16 +131,15 @@ def report(r, doc, name="current"):
 
 
 def snippet(r, doc):
-    """The lines for serve.conf, or None when the measurement does not support a table."""
-    if r["verdict"] == "unreliable" or doc.get("complete") is not True:
+    """The line for serve.conf, or None when the measurement does not say that it is worth a try."""
+    if r["verdict"] != "try" or doc.get("complete") is not True:
         return None
     s = doc["server"]
     guess = [f"{i} ({unseen(r, i)})" for i in range(1, r["rows"] + 1) if i not in r["measured_widths"]]
     return (f"# strixfold calibrate {doc.get('created_utc', '')}: {len(doc['starts'])} start(s), commit {str(s.get('commit') or 'unknown')[:12]}. {r['verdict'].upper()}: {r['why']}\n"
             + (f"# Rows without a measured round: {', '.join(guess)}\n" if guess else "") +
-            f"# Both boxes need the same serve.conf. Before: ROUND_MS={conf.dump(s['round_ms']) if rising(s['round_ms']) else ','.join(map(str, s['round_ms']))} DRAFT_MS={s['draft_ms']:g}\n"
-            f"ROUND_MS={conf.dump(r['table'])}\n"
-            "DRAFT_MS=0                       # the drafter pass is inside the measured rounds\n")
+            f"# Both boxes need the same serve.conf. Before: ROUND_MS={conf.dump(s['round_ms']) if rising(s['round_ms']) else ','.join(map(str, s['round_ms']))}\n"
+            f"ROUND_MS={conf.dump(r['table'])}\n")
 
 
 def rising(t):
@@ -219,6 +218,7 @@ def measure(a, text, c):
         return doc, out
     say(f"about {round(p['estimate_s'] / 60 + 0.5)} minutes; Ctrl-C stops it and takes the test server down")
     r = live.Run(text, c, p, name, say, a.conf)
+    live.apart(r.boxes)
     live.idle(r.boxes, conf.number(c, "PEAK_GIB", 101), a.port, say)
     doc["hardware"] = {f"rank{b}": r.boxes.call(b, "hardware") for b in (0, 1)}
     t = time.monotonic()
@@ -255,6 +255,7 @@ def main(argv=None):
     ap.add_argument("--offline", metavar="FILE", help="analyse a saved measurements.json")
     ap.add_argument("--compare", metavar="CONF", help="a conf whose ROUND_MS to judge")
     ap.add_argument("--cleanup", metavar="RUN", help="end whatever is left of an interrupted run (its name is its results folder's) on both boxes")
+    ap.add_argument("--clean", action="store_true", help="remove the test folders of finished runs on both boxes; your results stay")
     ap.add_argument("--json", action="store_true", help="the result as JSON on stdout")
     ap.set_defaults(mode="quick")
     a = ap.parse_args(argv)
@@ -274,9 +275,9 @@ def main(argv=None):
 
 
 def go(a):
-    if sum(map(bool, (a.run, a.attach, a.offline, a.cleanup))) > 1:
-        raise Refused("--run, --attach, --offline and --cleanup exclude each other")
-    if a.compare and (a.run or a.attach or a.cleanup):
+    if sum(map(bool, (a.run, a.attach, a.offline, a.cleanup, a.clean))) > 1:
+        raise Refused("--run, --attach, --offline, --cleanup and --clean exclude each other")
+    if a.compare and (a.run or a.attach or a.cleanup or a.clean):
         raise Refused("--compare goes alone or with --offline")
     if a.out and not (a.run or a.attach):
         raise Refused("--out goes with --run or --attach; an offline result can be redirected")
@@ -300,11 +301,11 @@ def go(a):
         path = a.conf or os.environ.get("TF_SERVE_CONF") or os.path.join(ROOT, "tools", "dsv41-hip", "serve.conf")
         with open(path) as f:
             text = f.read()
-        if a.cleanup:
+        if a.cleanup or a.clean:
             host = conf.read(text).get("RANK0_HOST")
             if not host:
                 raise Refused("RANK0_HOST is not set")
-            return 0 if live.cleanup(host, a.cleanup, print) else 1
+            return 0 if (live.clean(host, print) if a.clean else live.cleanup(host, a.cleanup, print)) else 1
         got = measure(a, text, conf.read(text))
         if got is None:
             return 0

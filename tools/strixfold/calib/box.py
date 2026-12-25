@@ -3,9 +3,11 @@ import contextlib
 import ctypes
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import stat as statmod
 import subprocess
@@ -324,6 +326,8 @@ def own(folder):
 
 def prepare(folder, text):
     """A start's folder with its test copy of serve.conf."""
+    if os.path.exists(home(os.path.dirname(folder) + "/finished")):
+        raise Trouble("this run was ended by --cleanup: nothing more is started")
     os.umask(0o077)
     own(folder)
     os.makedirs(home(folder + "/run"))
@@ -587,6 +591,40 @@ def hardware():
     gfx = [m[1] for f in sorted(glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties")) for m in [re.search(r"^gfx_target_version ([1-9]\d*)$", read(f, "r"), re.M)] if m]
     return {"cpu": cpu[1].strip() if cpu else "", "product": first(read("/sys/class/dmi/id/product_name", "r")), "kernel": os.uname().release, "gfx": gfx[0] if gfx else "",
             "profile": first(read("/sys/firmware/acpi/platform_profile", "r"))}
+
+
+def machine():
+    """What tells this box from the other: the running kernel's own id, the same inside a container."""
+    text = read("/proc/sys/kernel/random/boot_id", "r").strip()
+    if not text:
+        raise Trouble("the kernel does not say its boot id")
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def finish(folder):
+    """Marks a run whose every start is confirmed gone on both boxes; only such a folder is ever removed."""
+    own(folder)
+    if os.path.isdir(home(folder)):
+        with open(home(folder + "/finished"), "a", opener=no_link):
+            pass
+    return True
+
+
+def clean(folder):
+    """Removes the runs in `folder` that finish() marked. -> (removed, kept)"""
+    gone, kept = [], []
+    own(folder)
+    top = home(folder)
+    for name in sorted(os.listdir(top)) if os.path.isdir(top) else ():
+        p = os.path.join(top, name)
+        if not re.fullmatch(r"\d{8}T\d{6}Z[0-9a-f]{4}", name) or os.path.islink(p) or not os.path.isdir(p):
+            continue
+        if not os.path.isfile(p + "/finished") or os.path.islink(p + "/finished"):
+            kept.append(name)
+            continue
+        shutil.rmtree(p)
+        gone.append(name)
+    return gone, kept
 
 
 def serve(call):

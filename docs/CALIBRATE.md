@@ -20,7 +20,7 @@ TCP or RDMA). The table in the repository was measured on one kind of pair, so y
 
 - A pair that already serves with `first_light.sh`, with drafts on (`DRAFTS=1`).
 - Linux 5.3 and Python 3.9 or later on both boxes. No other packages.
-- Run it on rank 1's box, where `first_light.sh` runs and `ssh RANK0_HOST` needs no password. With a container install, run it in the
+- Run it on rank 1's box, where `first_light.sh` runs and `ssh RANK0_HOST` needs no password; on rank 0's box it refuses. With a container install, run it in the
   container's shell; `/var/tmp` must be shared with the host, since the GPU lock is there.
 - **The pair to itself.** Stop your server first and start it again afterwards; the tool does neither. With an engine running or the GPU lock held on
   either box it refuses, also when the box reports a GPU over 20 % busy or more than 16 GiB of GPU memory in use.
@@ -46,8 +46,11 @@ the round times from its log and takes it down, also after Ctrl-C. Results go to
 | File | What |
 |---|---|
 | `report.txt`, `result.json` | the result, for people and for programs |
-| `round_ms.conf` | the lines for `serve.conf`; missing when the measurement is not good enough |
+| `round_ms.conf` | the `ROUND_MS` line for `serve.conf`; only there when the result is TRY |
 | `measurements.json` | every round's time and rows; no text and no tokens |
+
+Each run also leaves a small folder with its logs in `~/tfp/run/calibrate/` on both boxes. `./strixfold calibrate --clean` removes those of runs that both
+boxes confirmed as ended; your results stay. An interrupted run needs `--cleanup RUN` first.
 
 More options: `--contexts short,12000` (long chats too), `--streams 2` (up to two chats at once), `--share 1:0.8,2:0.2` (how you use the pair; weights the table),
 `--compare other.conf --offline FILE` (judge another table by a measurement), `--compare serve.conf` (look a table over without one).
@@ -59,7 +62,7 @@ cannot check that the server really runs with it. `TRACE_ROUNDS=1` writes token 
 
 - **TRY**: the fitted table is projected at least 0.3 % faster, the 90 % range is above zero, and drafts that land more or less often do not turn that
   around. Test it against the old one.
-- **KEEP**: not worth a restart.
+- **KEEP**: not worth a restart, so no line for `serve.conf` is printed.
 - **UNRELIABLE** (exit status 4, or 1 when the run did not finish): no table; the STOP lines say why. Lines marked warning do not stop a table; read them.
 
 `rounds` in the report is how many rounds of that width were measured. `fitted` is one smooth curve through all of them, not a raw average. A row without
@@ -72,12 +75,12 @@ a quarter to two fifths of the runs. Only an A/B test of the two tables settles 
 
 ## Applying it, and going back
 
-1. Keep a copy of `serve.conf`. Put the `ROUND_MS` and `DRAFT_MS` lines of `round_ms.conf` in place of yours, **the same on both boxes**.
+1. Keep a copy of `serve.conf`. Put the `ROUND_MS` line of `round_ms.conf` in place of yours, **the same on both boxes**.
 2. Restart the pair and compare your usual requests under both tables, more than one start each.
 3. To go back, restore the copy on both boxes and restart. `round_ms.conf` also names the old values in a comment.
 
-`DRAFT_MS=0` belongs to the table: the measured time runs from round to round, so the drafter's pass is already in it and nothing is left to add. The engine uses
-`DRAFT_MS` only where it picks a chat's first draft depth; the shared rounds read `ROUND_MS`.
+Leave `DRAFT_MS` as it is. The measured time runs from round to round, so the drafter's pass is already in the table, but the engine uses `DRAFT_MS` only where it
+picks a chat's first draft depth; the shared rounds read `ROUND_MS`.
 
 Calibrate again after a change of boxes, link or transport, checkpoint, power profile, or an engine update that changes decode speed.
 
