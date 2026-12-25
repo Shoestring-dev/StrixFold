@@ -46,8 +46,15 @@ pub const image_piece = 32 << 10;
 
 /// A request's image span rows, all its pictures together.
 pub fn spanRows(images: []const lanes.stream.Image) usize {
+    return spanRowsPast(images, 0);
+}
+
+/// A request's image span rows past a resumed prefix (`start`: 0 when fresh).
+pub fn spanRowsPast(images: []const lanes.stream.Image, start: usize) usize {
     var n: usize = 0;
-    for (images) |img| n += img.tokens;
+    for (images) |img| if (fill_spans.pastResume(img.at, img.tokens, start)) {
+        n += img.tokens;
+    };
     return n;
 }
 
@@ -65,6 +72,8 @@ test "a request's image rows are capped at the rows both HIP ranks reserved" {
     try std.testing.expect(!imageRowsFit(4096, spanRows(&over)));
     try std.testing.expect(imageRowsFit(32768, 32768) and !imageRowsFit(32768, 32769));
     try std.testing.expect(imageRowsFit(null, spanRows(&over)) and imageRowsFit(null, 1 << 20));
+    try std.testing.expectEqual(@as(usize, 2049), spanRowsPast(&over, 2048));
+    try std.testing.expect(imageRowsFit(4096, spanRowsPast(&over, 2048)));
 }
 
 /// Empties rank 1's host copy of a prompt's image rows: kept up to `keep` bytes (the default cap's), freed past it.
@@ -833,6 +842,7 @@ pub const Lanes = struct {
     vocab: ?*const grammar.Vocab = null,
     /// sf-disk's tier on this rank (attachDisk; null: off).
     disk: ?*disk_mod.Disk = null,
+    image_rows_cap: ?usize = null, // test override for m.imageRowsCap() when gpu.backend != .hip
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
@@ -1008,7 +1018,6 @@ pub const Lanes = struct {
         if (len == 0) return error.EmptyPrompt;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
-        if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
@@ -1065,6 +1074,9 @@ pub const Lanes = struct {
             if (disk_k > 0) kept = null; // (left kept in memory: not failed)
         };
         errdefer if (self.passDisk()) |d| d.endPass(); // (the pass's end: closeFill)
+        // check before placement so a refused request never evicts another chat's kept state
+        const best_resume: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
+        if (!imageRowsFit(self.image_rows_cap orelse m.imageRowsCap(), spanRowsPast(s.images, best_resume))) return error.TooManyImageRows;
         const placed: Resume = if (kept) |sn| try self.placeResume(taken[0..nt], size, sn, key, s.cache_spans) else blk: {
             const b = try self.placeKept(taken[0..nt], size, null);
             self.staleOver(b, b + size, null); // the rows this stream writes are no kept state's
@@ -1082,6 +1094,8 @@ pub const Lanes = struct {
             };
         }
         kept = placed.kept;
+        const resume_at: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
+        if (!imageRowsFit(m.imageRowsCap(), spanRowsPast(s.images, resume_at))) return error.TooManyImageRows;
         if (self.peer != null) {
             var rb: [192]u8 = undefined;
             const detail: []const u8 = (if (kept) |sn| (if (moved)
@@ -1151,6 +1165,7 @@ pub const Lanes = struct {
             try fill_spans.rowSpans(gpa, s.images, start, &spans);
             var need: usize = 0;
             for (spans.items) |sp| need += sp.len;
+            if (!imageRowsFit(m.imageRowsCap(), need)) return error.TooManyImageRows;
             try rows.ensureTotalCapacityPrecise(gpa, need * row_bytes); // the pass's rows exactly, no doubling
             for (s.images, 0..) |img, k| {
                 if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
@@ -4149,4 +4164,27 @@ fn failedPairThenServe() noreturn {
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {
     try std.testing.expectEqual(@as(?u8, pair_exit.code), try pair_exit.statusUnderHeldFini(failedPairThenServe, 5000));
+}
+
+test "fillStart refuses TooManyImageRows before placement without evicting another chat's kept state" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.context_cap = 2 * model.chunk_rows;
+    m.eng.round_rows = 4;
+    m.streams = 1;
+    m.image_rows = 4;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .image_rows_cap = 4 };
+    defer {
+        ln.snaps.clearRetainingCapacity();
+        ln.deinit();
+    }
+    var other: Snap = .{ .id = 1, .at = model.chunk_rows, .base = 0, .end = 2 * model.chunk_rows, .buf = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    try ln.snaps.append(gpa, &other);
+    const prompt = [_]u32{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    const imgs = [_]lanes.stream.Image{.{ .at = 0, .tokens = 5, .bytes = "" }};
+    var s = try lanes.Stream.init(gpa, .{ .id = "over", .prompt = &prompt, .max_new = 4, .images = &imgs });
+    defer s.deinit(gpa);
+    try std.testing.expectError(error.TooManyImageRows, ln.fillStart(&s));
+    try std.testing.expect(!other.stale);
+    try std.testing.expectEqual(@as(usize, 0), ln.streams.count());
 }
