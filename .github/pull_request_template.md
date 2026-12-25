@@ -31,5 +31,5 @@ New `serve.conf` keys, and what empty means:
 - [ ] One change, rebased on the latest `main`.
 - [ ] New settings are off by default and documented in `serve.conf`.
 - [ ] A test fails without this change and passes with it, or I say above why there is none.
-- [ ] `lean_check.py` counts no more problems than on `main`.
+- [ ] `python3 tools/zig/lean_check.py --count` passes.
 - [ ] No private host names, paths, addresses or keys, and no tool co-author lines.

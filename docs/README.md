@@ -40,6 +40,7 @@ New here? Start with [GETTING-STARTED.md](GETTING-STARTED.md).
 | Page | What it covers |
 |---|---|
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Building, host tests, and what a pull request needs |
+| [SECURITY.md](../SECURITY.md) | How to report a security problem, and what the server does not protect |
 | [CHANGES.md](../CHANGES.md) | What StrixFold adds to TensorFold, with credits |
 | [tools/dsv41-hip/README.md](../tools/dsv41-hip/README.md) | The port's tools, and its engineering notes |
 

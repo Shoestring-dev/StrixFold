@@ -42,7 +42,8 @@ Owner Key). The shorter ways here are how it should go; we haven't tried them. E
 | About 660 GB on node1 and 550 GB on node0: `~/tfp`, `~/models/tf-port`, `~/venvs/tfp-inputs`, `~/venvs/triton`, `~/opt/zig*` | The model and what is built | `chmod -R u+w ~/tfp/deploy`, then delete those |
 
 Each has its own section in the guides, with its commands. The server listens on the box itself (`SERVE_HOST=127.0.0.1`) and the ranks on
-the cables' own addresses. It is on your network only if you set that yourself, and then nothing asks for a password.
+the cables' own addresses. It is on your network only if you set that yourself, and then nothing asks for a password
+unless you also set `API_KEY_FILE` ([SECURITY.md](../SECURITY.md)).
 
 On the box that will be **node1** (the one that builds), install `git` and your AI tool, and paste this to it:
 

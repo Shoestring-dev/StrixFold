@@ -462,7 +462,9 @@ pair serves text only.
 - **Configuration changes** (port, model alias, context): edit `my.conf`, copy it to node0 (`scp …
   node0:tfp/run/conf/my.conf` — both ranks must read the same file), then stop and start. `SERVE_PORT` is the
   API port; `SERVE_NAME` is the model id `/v1/models` and chat requests use; `SERVE_HOST=0.0.0.0` serves the LAN
-  (mind your firewall; the shipped `127.0.0.1` needs an SSH forward).
+  (mind your firewall; the shipped `127.0.0.1` needs an SSH forward). Set `API_KEY_FILE` first, or anyone who can reach
+  the port can use the model. The key file goes on node0, where the server runs; [SECURITY.md](../SECURITY.md) shows how
+  to make one.
 - **Memory gate:** a rank starts only with `MemAvailable >= PEAK_GIB + 8` on its box and no other engine
   running. Stop other GPU work first (another inference server, a container with the GPU, a benchmark). At
   CONTEXT=1048576 this pair needs about 113 GiB free per box; the weights alone are about 99 GiB a rank.

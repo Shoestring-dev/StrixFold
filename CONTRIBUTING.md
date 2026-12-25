@@ -37,7 +37,7 @@ Use the Zig version in `.zig-version` (0.17.0).
 zig build test test-server                 # unit tests: engine core, DeepSeek family, server
 for t in tools/dsv41-hip/test_serve_*.sh; do "$t" || echo "FAILED $t"; done    # serve.conf keys
 python3 tools/strixfold/test_doctor.py     # the doctor, and what it quotes from the guides
-python3 tools/zig/lean_check.py            # style: the last line counts the problems
+python3 tools/zig/lean_check.py --count    # style: fails if there are more problems than before
 ```
 
 On Linux, `zig build test` alone leaves out the server's tests. A Mac is not enough: there the same command also builds
@@ -69,7 +69,12 @@ Add a test that fails without your change and passes with it. If you can't, say 
 `test_serve_*.sh` like the ones there.
 
 `lean_check.py` checks `zig/` and `tools/zig/`: files up to 600 lines, and comments of one line, up to 120 columns.
-`main` already has many problems, so its exit code is always 1. Compare the count with `main`'s: yours must not be higher.
+`main` already has many problems, so `--count` compares yours with the number in `tools/zig/lean_count.txt` and fails only
+if you add some. Without `--count` it lists them all. If you removed some, lower the number in that file.
+
+GitHub runs the tests that need no GPU on every pull request: the Zig tests, the shell and Python tests, and the lean
+check ([host-tests.yml](.github/workflows/host-tests.yml)). It does not run the HIP host tests or anything on a GPU, and a
+green run does not replace the two-box gate.
 
 ## Evidence
 
@@ -118,9 +123,10 @@ requests, and writes each request's logits hash and reply hash to `lane.json`.
 
 - **Numbers from your pair:** the **Results from your hardware** issue form
   ([what to run](docs/COMMUNITY-RESULTS.md#add-yours)).
-- **A bug:** an issue with the commit, both boxes, the link, ROCm and the kernel, the `serve.conf` keys you changed, both
-  ranks' logs (`rank0.log`, `rank1.log`) and a request that shows it. Read the logs before you post them: they name your
-  paths and hosts.
+- **A bug:** the **Bug report** issue form. It asks for the commit, both boxes, the link, ROCm and the kernel, the
+  `serve.conf` keys you changed and both ranks' logs (`rank0.log`, `rank1.log`). Add a request that shows the bug. Read the
+  logs before you post them: they name your paths and hosts.
+- **A security problem:** not an issue. [SECURITY.md](SECURITY.md) says how to report it privately.
 - **Setup help:** the [Discord](https://discord.gg/D4FgAJnKd9) is fastest.
 
 ## Licence
