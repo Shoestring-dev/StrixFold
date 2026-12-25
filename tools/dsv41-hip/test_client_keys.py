@@ -15,6 +15,7 @@ import tempfile
 import threading
 import types
 import unittest
+import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
@@ -38,6 +39,17 @@ class Refuse(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class Answer(Refuse):
+    """Records each request's port and Authorization header and answers with a two-token stream."""
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        Refuse.seen.append((self.server.server_port, self.headers["Authorization"]))
+        self.send_response(200)
+        self.end_headers()
+        for chunk in ('{"choices": [{"text": "a"}]}', '{"choices": [{"text": "b"}]}', '{"choices": [], "usage": {"completion_tokens": 2}}'):
+            self.wfile.write(f"data: {chunk}\n\n".encode())
 
 
 class ClientKeys(unittest.TestCase):
@@ -90,11 +102,10 @@ class ClientKeys(unittest.TestCase):
         prompts = self.home / "prompts.json"
         prompts.write_text('{"categories": [{"name": "a", "prompt": "b", "max_tokens": 1}], "prefill_filler": {"words": ["w"]}}')
         say = [{"role": "user", "content": "x"}]
-        item = {"name": "x", "kind": "chat", "prompt": "x"}
         return {
             "bench_stream": lambda: module("bench_stream").run(self.url, "m", "x", 1, 10),
             "ctx_sweep": lambda: module("ctx_sweep").run(self.url, "m", "x", True),
-            "bench_sample": lambda: module("bench_sample").stream(self.url, "m", item, 1, 0.6, 40, 1),
+            "bench_sample": command("bench_sample", "m", "--reps", "1"),
             "benchmark": lambda: module("benchmark").post("/v1/tokenize", {}),
             "a_served": lambda: module("a_served").post(self.url, "/v1/completions", {}),
             "calibrate": lambda: module("calibrate").client(types.SimpleNamespace(url=self.url, model="m", reps=1)),
@@ -119,6 +130,31 @@ class ClientKeys(unittest.TestCase):
                 got = self.sent(call, None)
                 self.assertTrue(got, "no request was made")
                 self.assertEqual(set(got), {None})
+
+    def test_bench_sample_sends_the_reference_server_no_other_servers_key(self):
+        bench = importlib.import_module("bench_sample")
+        (self.home / "other").write_text("other-made-up-key\n")
+        servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer) for _ in range(2)]
+        for s in servers:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        main, other = (s.server_port for s in servers)
+        ours, theirs = f"Bearer {KEY}", "Bearer other-made-up-key"
+
+        def keys(reference, own=None, key_file=self.home / "keys"):
+            argv = ["bench_sample.py", f"http://127.0.0.1:{main}", "m", "--reps", "1", "--reference-base", f"http://127.0.0.1:{reference}"]
+            env = {"REFERENCE_API_KEY_FILE": str(own)} if own else {}
+            with unittest.mock.patch.object(sys, "argv", argv), unittest.mock.patch.dict(os.environ, env):
+                return set(self.sent(bench.main, key_file))
+
+        self.assertEqual(keys(other), {(main, ours), (other, None)})  # another server: never our key
+        self.assertEqual(keys(main), {(main, ours)})  # the same server
+        self.assertEqual(keys(other, self.home / "other"), {(main, ours), (other, theirs)})  # its own key
+        self.assertEqual(keys(other, self.home / "other", None), {(main, None), (other, theirs)})  # only the reference has one
+        for a, b, same in (("http://BOX", "http://box:80/", True), ("https://box", "https://box:443", True), ("http://box:1", "http://box:2", False),
+                           ("http://box:1", "http://box.example:1", False), ("http://box", "https://box", False), ("http://box:1", "http://box:1@other:1", False)):
+            self.assertEqual(bench.address(a) == bench.address(b), same, (a, b))
 
     def test_no_client_here_is_forgotten(self):
         for f in [*HERE.glob("*.py"), *HERE.glob("qual/*.py"), *HERE.glob("struct/*.py")]:

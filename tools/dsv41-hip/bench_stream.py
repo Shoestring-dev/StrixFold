@@ -20,9 +20,9 @@ PROMPTS = {
 }
 
 
-def key_headers():
-    """The Authorization header with the first key of $API_KEY_FILE (the server's format), or none when it is not set."""
-    path = os.environ.get("API_KEY_FILE")
+def key_headers(var="API_KEY_FILE"):
+    """The Authorization header with the first key of the file $API_KEY_FILE (or var) names, or none when it is not set."""
+    path = os.environ.get(var)
     if not path:
         return {}
     # (the value is not printed: someone may have put the key itself there)
@@ -30,12 +30,12 @@ def key_headers():
         with open(path, encoding="utf-8") as f:
             lines = [line.strip() for line in f]
     except OSError as e:
-        raise SystemExit(f"API_KEY_FILE names a file that cannot be read on this box ({e.strerror}; value not shown)") from None
+        raise SystemExit(f"{var} names a file that cannot be read on this box ({e.strerror}; value not shown)") from None
     for line in lines:
         if line and not line.startswith("#"):
             label, colon, key = line.partition(":")
             return {"Authorization": "Bearer " + (key if colon else label).strip()}
-    raise SystemExit("the file API_KEY_FILE names has no key in it (value not shown)")
+    raise SystemExit(f"the file {var} names has no key in it (value not shown)")
 
 
 def prefill_prompt(repeat):

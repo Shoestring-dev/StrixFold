@@ -8,7 +8,8 @@ path, e.g. a default server against one started with HEAD_ARGMAX=0, or a HEAD_AR
 fails a round on a mismatch).
 
 Standard library only, so it runs on a bare host. A server with API keys: API_KEY_FILE in the environment names its
-key file, and the file's first key is sent (to --reference-base too).
+key file, and the file's first key is sent. The reference server gets that key only at the same host and port; anywhere
+else it gets none, or the first key of the file REFERENCE_API_KEY_FILE names.
 
   python3 tools/dsv41-hip/bench_sample.py http://localhost:8080 dsv41 \
       --tokens 200 --reps 3 --reference-base http://localhost:8081 --output sample.json
@@ -17,9 +18,11 @@ key file, and the file's first key is sent (to --reference-base too).
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 from bench_stream import key_headers
@@ -40,7 +43,19 @@ PROMPTS = [
 ]
 
 
-def stream(base: str, model: str, item: dict, tokens: int, temperature: float, top_k: int, seed: int) -> dict:
+def address(base: str) -> tuple:
+    url = urllib.parse.urlsplit(base)
+    return url.hostname, url.port or {"http": 80, "https": 443}.get(url.scheme)
+
+
+def reference_headers(base: str, reference: str) -> dict:
+    """The reference server's own key, or the main server's when it is that same server: a key goes nowhere else."""
+    if os.environ.get("REFERENCE_API_KEY_FILE"):
+        return key_headers("REFERENCE_API_KEY_FILE")
+    return key_headers() if address(base) == address(reference) else {}
+
+
+def stream(base: str, model: str, item: dict, tokens: int, temperature: float, top_k: int, seed: int, key: dict) -> dict:
     body = {"model": model, "max_tokens": tokens, "temperature": temperature, "top_k": top_k,
             "top_p": 0.95, "seed": seed, "stream": True, "stream_options": {"include_usage": True},
             "ignore_eos": True}
@@ -52,7 +67,7 @@ def stream(base: str, model: str, item: dict, tokens: int, temperature: float, t
         url = base + "/v1/completions"
         body["prompt"] = item["prompt"]
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json", **key_headers()})
+                                 headers={"Content-Type": "application/json", **key})
     start = time.perf_counter()
     first = last = None
     usage = None
@@ -78,8 +93,8 @@ def stream(base: str, model: str, item: dict, tokens: int, temperature: float, t
             "text": "".join(text)}
 
 
-def run(base: str, model: str, item: dict, args, seed: int) -> dict:
-    return stream(base, model, item, args.tokens, args.temperature, args.top_k, seed)
+def run(base: str, model: str, item: dict, args, seed: int, key: dict) -> dict:
+    return stream(base, model, item, args.tokens, args.temperature, args.top_k, seed, key)
 
 
 def main() -> None:
@@ -91,21 +106,23 @@ def main() -> None:
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--top-k", type=int, default=40)
     p.add_argument("--reference-base", help="a full-logit (HEAD_ARGMAX=0) or HEAD_ARGMAX=check server to compare "
-                                            "the same requests' replies with")
+                                            "the same requests' replies with (its key: REFERENCE_API_KEY_FILE)")
     p.add_argument("--label", default="")
     p.add_argument("--output")
     args = p.parse_args()
 
+    key = key_headers()
+    ref_key = reference_headers(args.base, args.reference_base) if args.reference_base else {}
     rows = []
     mismatches = 0
     for item in PROMPTS:
         seeds = [918273645 + i for i in range(args.reps)]
-        run(args.base, args.model, item, args, seeds[0])  # warm-up, not timed
-        cand = [run(args.base, args.model, item, args, seed) for seed in seeds]
+        run(args.base, args.model, item, args, seeds[0], key)  # warm-up, not timed
+        cand = [run(args.base, args.model, item, args, seed, key) for seed in seeds]
         ref = None
         if args.reference_base:
-            run(args.reference_base, args.model, item, args, seeds[0])
-            ref = [run(args.reference_base, args.model, item, args, seed) for seed in seeds]
+            run(args.reference_base, args.model, item, args, seeds[0], ref_key)
+            ref = [run(args.reference_base, args.model, item, args, seed, ref_key) for seed in seeds]
             for a, b in zip(cand, ref):
                 if a["text"] != b["text"]:
                     mismatches += 1
