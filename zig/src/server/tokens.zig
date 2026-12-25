@@ -37,6 +37,7 @@ fn tokenize(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
             else => |x| return x,
         };
         const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
+        cx.keep_thinking = try fields.keepThinking(cx, body);
         const on = thinking.enable orelse srv.config.enable_thinking;
         const schema = try prompt.schemaOf(srv, cx.a, body.get("response_format"));
         ids = (if (images.list.items.len > 0)
