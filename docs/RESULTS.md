@@ -65,7 +65,8 @@ Drafts on gives exactly the same text as drafts off.
 ## December, on two Bosgame M5s
 
 Measured 18 December 2026 on main at `18c8ed2ad0`, with the October method above: the Spark run's prompt set v1,
-temperature 0, thinking off, every prompt cold, five repetitions, drafts on. The settings are the shipped `serve.conf`
+temperature 0, thinking off, every prompt cold, five repetitions, drafts on. The model is DeepSeek-V4.1-Flash-1017
+(`inputs-tp2-c178a012`). The settings are the shipped `serve.conf`
 with `CONTEXT=16384` (October's window; the prompt split stays on) and `STREAMS=8`; one chat and prompt reading ran
 with `PARALLEL=1`, eight chats with `PARALLEL=8` and `POOL=131072`. The boxes are two Bosgame M5s (the same chip and
 memory as the Ryzen AI Halo pair) in their stock power mode, Debian 13, kernel 7.2.7, ROCm 10.0.0-4, two USB4 cables at
