@@ -178,6 +178,6 @@ News and releases are also posted on X as [@Shoestring_Dev](https://x.com/Shoest
 
 Apache-2.0, as upstream. TensorFold is by Ash Hart and the TensorFold contributors. The DeepSeek-V4.1 family this
 builds on is by Bertholomus AI (Albert Lee). The EXL3 weight format follows ExLlamaV3 (MIT), credited in the kernel
-files. Upstream's LICENSE and notices are unchanged; this fork's changes are listed in [CHANGES.md](CHANGES.md) and
-the NOTICE file. TensorFold's own README
-and documents are kept in [docs/upstream/](docs/upstream/README.md).
+files. Upstream's LICENSE and LICENSES/ are unchanged. NOTICE and THIRD_PARTY_NOTICES.md keep all of upstream's text and
+gain this fork's. The changes are listed in [CHANGES.md](CHANGES.md). TensorFold's own README and documents are kept in
+[docs/upstream/](docs/upstream/README.md).

@@ -49,6 +49,14 @@ TensorFold's Metal parts, and tests that make Linux calls fail.
 tools/dsv41-hip/zig_build.sh test test-server test-dsv41-hip-host      # adds the HIP host tests; no GPU work
 ```
 
+`zig_build.sh` is written for a Strix Halo box. It needs systemd, looks for Zig at `~/opt/zig/zig` (set `ZIG` for another
+path), runs 8 jobs and pins them to cores 8-15 and 24-31. On a smaller machine, or one without systemd, call Zig itself
+and choose the number of jobs:
+
+```sh
+zig build test test-server test-dsv41-hip-host -j4
+```
+
 **On a Strix Halo box,** the GPU tests too. They need the Triton kit from
 [BUILD_AND_RUN.md, section 2](tools/dsv41-hip/BUILD_AND_RUN.md#2-build-node1-from-a-clean-committed-tree):
 

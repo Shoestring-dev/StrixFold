@@ -3,8 +3,9 @@
 This fork starts from Bertholomus AI's DeepSeek-V4.1 fork of TensorFold at commit 3ff3b2ac (18 Oct 2026). The changes
 below were made since then by the StrixFold contributors, except those listed as ported at the end. They are released
 under Apache-2.0 as upstream, except one Linux kernel module in `tools/m5-usb4/`, which is GPL-2.0.
-Upstream's LICENSE and LICENSES/ are unchanged. NOTICE gains one section at its end, and THIRD_PARTY_NOTICES.md the
-sources of the vision tower's HIP kernels and its host reference.
+Upstream's LICENSE and LICENSES/ are unchanged. NOTICE and THIRD_PARTY_NOTICES.md keep all of upstream's text: NOTICE
+gains one section at its end, and THIRD_PARTY_NOTICES.md the sources of the vision tower's HIP kernels and its host
+reference.
 
 ## What it adds, by feature
 
