@@ -93,6 +93,9 @@ serve_load() {
     || die "DRAFT_TEMPERATURE must be a number from 0 (off) to 100, not $DRAFT_TEMPERATURE"
   DRAFT_BYPASS_AT=${DRAFT_BYPASS_AT:-0}
   [[ $DRAFT_BYPASS_AT =~ ^(0|[2-8])$ ]] || die "DRAFT_BYPASS_AT must be 0 or 2..8"
+  # when a round copies (rank 0; unset or empty: as before, nothing exported)
+  COPY_MATCH=${COPY_MATCH:-8}
+  [[ $COPY_MATCH =~ ^([4-9]|[1-5][0-9]|6[0-4]|off)$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off, not $COPY_MATCH"
   FILL_SLICE_MS=${FILL_SLICE_MS:-0}
   [[ $FILL_SLICE_MS =~ ^[0-9]{1,6}$ ]] || die "FILL_SLICE_MS must be a whole number of ms up to 999999 (0: whole prompt passes)"
   [[ ${QUEUE_MAX:-} =~ ^([0-9]{1,6}|off)?$ ]] || die "QUEUE_MAX must be empty, a whole number of requests up to 999999, or off"
@@ -341,6 +344,8 @@ serve_env() {
   if [ "$DENSE_FUSE" != 0 ]; then SERVE_ENV+=(TF_DS_DENSE_FUSE="$DENSE_FUSE"); fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
+  # rank 0 alone reads these, rank 1 follows its frames; the handshake compares serve.conf whole: the same file on both
+  [ "$RANK" = 0 ] && [ "$COPY_MATCH" != 8 ] && SERVE_ENV+=(TF_LANES_COPY_MATCH="$COPY_MATCH")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")
