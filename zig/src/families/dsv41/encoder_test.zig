@@ -458,4 +458,5 @@ test "a picture sent by its source is prepared on the thread, one payload alive 
 
 test {
     _ = @import("encoder_pace_test.zig");
+    _ = @import("encoder_stress.zig");
 }

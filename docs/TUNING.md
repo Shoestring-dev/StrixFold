@@ -150,5 +150,6 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
 - `IMAGE_ROWS_BUDGET_MIB=1280` bounds the tower output that rank 0's encoder holds for requests: an encode that would
   pass it waits, holding no memory, until earlier requests' rows are freed (one request alone, or one a prompt pass
   waits for, always runs). It bounds host memory when several screenshot-heavy requests arrive at once.
+  Without the fix for #136, set only one of this and `IMAGE_ROWS_CACHE_MIB`: with both, picture requests can stall.
 - `IMAGE_MEMO=65536` makes the server remember each picture's preparation by its bytes, and prepare a picture's
   payload only when the tower encodes it, which saves time and host memory on long screenshot histories.
