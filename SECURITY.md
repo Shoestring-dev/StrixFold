@@ -2,9 +2,10 @@
 
 ## Reporting a problem
 
-Please do not open a public issue for a security problem. Use **Report a vulnerability** on this repository's
-[Security tab](https://github.com/Shoestring-dev/StrixFold/security). Only you and the maintainers can read what you
-send there.
+Please do not describe a security problem in public. If this repository's
+[Security tab](https://github.com/Shoestring-dev/StrixFold/security) shows **Report a vulnerability**, use it: only you and
+the maintainers can read what you send there. If it doesn't, open an issue that says only that you have found one, with no
+details, and we will agree on a private way to send them.
 
 Tell us the commit, what someone could do with the problem, and the steps to see it. Leave out real keys, passwords and
 private prompts. If a key of yours has been exposed, change it first and report afterwards.
