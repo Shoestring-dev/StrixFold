@@ -7,7 +7,8 @@ server is given -- requires the two servers' replies to be byte-identical (the c
 path, e.g. a default server against one started with HEAD_ARGMAX=0, or a HEAD_ARGMAX=check server that runs both and
 fails a round on a mismatch).
 
-Standard library only, so it runs on a bare host.
+Standard library only, so it runs on a bare host. A server with API keys: API_KEY_FILE in the environment names its
+key file, and the file's first key is sent (to --reference-base too).
 
   python3 tools/dsv41-hip/bench_sample.py http://localhost:8080 dsv41 \
       --tokens 200 --reps 3 --reference-base http://localhost:8081 --output sample.json
@@ -20,6 +21,8 @@ import statistics
 import sys
 import time
 import urllib.request
+
+from bench_stream import key_headers
 
 if sys.version_info < (3, 11):
     sys.exit(f"Python 3.11+ is required (this is {sys.version.split()[0]}); "
@@ -49,7 +52,7 @@ def stream(base: str, model: str, item: dict, tokens: int, temperature: float, t
         url = base + "/v1/completions"
         body["prompt"] = item["prompt"]
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **key_headers()})
     start = time.perf_counter()
     first = last = None
     usage = None
