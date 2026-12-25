@@ -59,7 +59,8 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value) errors.Refused!usize {
     const schema = try prompt.schemaOf(srv, cx.a, chat.get("response_format"));
     const ids_ = (if (images.list.items.len > 0)
         (try prompt.renderImages(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, images.list.items, schema)).ids
-    else prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, schema)) catch |e| switch (e) {
+    else
+        prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, schema)) catch |e| switch (e) {
         error.Refused => return cx.other(cx.message),
         else => |x| return x,
     };
@@ -74,10 +75,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
             .ok => |b| b,
             .refused => |m| return sendError(conn, a, m, 400),
         };
-        const body = switch (json.parse(a, if (raw.len == 0) "{}" else raw) catch return) {
-            .ok => |v| v,
-            .err => |m| return sendError(conn, a, m, 400),
-        };
+        const body = http_body.parseJson(&cx, raw) catch |e| return if (e == error.OutOfMemory) {} else sendError(conn, a, cx.message, cx.status());
         const chat = translate(&cx, body, count) catch return sendError(conn, a, cx.message, cx.status());
         if (count) {
             const n = countTokens(srv, &cx, chat) catch return sendError(conn, a, cx.message, if (cx.kind == .capacity) 503 else 400);
