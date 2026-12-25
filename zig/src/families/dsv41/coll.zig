@@ -143,6 +143,9 @@ pub const Coll = struct {
         /// false to let the caller run gatherEnd + the separate kernel.
         gather_end_add2_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) Error!bool = null,
         gather_end_hc_post: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) Error!bool = null,
+        gather_end_hc_mix_part: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize) Error!bool = null,
+        /// The next sublayer's input row alone (tri_hc.late_rows): the post, the collapse and the norm, no mixes.
+        gather_end_hc_row: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, norm: u64, out: u64, eps: f32, rows: usize, d: usize) Error!bool = null,
         gather_end_head_rows: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) Error!bool = null,
         /// Optional COLL_DTYPE=bf16 endpoint (device-proxy transports only): stages `count` fp32 elements rounded to
         /// bf16 into a slot (halving wire bytes) and rounds own in place to f32(bf16); finished by gatherEnd or
@@ -250,7 +253,12 @@ pub const Coll = struct {
     }
 
     pub fn canFold(c: Coll) bool {
-        return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_head_rows != null);
+        return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_hc_mix_part != null or c.vtable.gather_end_head_rows != null);
+    }
+
+    /// Whether the transport can end a gather in the next input row (gatherEndHcRow).
+    pub fn canHcRow(c: Coll) bool {
+        return c.canFold() and c.vtable.gather_end_hc_row != null;
     }
 
     pub fn canBf16(c: Coll) bool {
@@ -286,6 +294,22 @@ pub const Coll = struct {
         if (p.ticket != null or c.timer != null) return false;
         const f = c.vtable.gather_end_hc_post orelse return false;
         return f(c.ptr, stream, own, h_in, h_out, post, comb, rows, d);
+    }
+
+    /// Folds gatherEnd + _hc_mix_part(POSTED=1) when the transport supports it; returns false (leaving `p` pending) otherwise.
+    pub fn gatherEndHcMixPart(c: Coll, p: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
+        const f = c.vtable.gather_end_hc_mix_part orelse return false;
+        return f(c.ptr, stream, own, h_in, h_out, post, comb, fn_w, part, rows, d);
+    }
+
+    /// Folds gatherEnd + the post + the collapse and norm when supported; else returns false, `p` still pending.
+    pub fn gatherEndHcRow(c: Coll, p: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, norm: u64, out: u64, eps: f32, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
+        const f = c.vtable.gather_end_hc_row orelse return false;
+        return f(c.ptr, stream, own, h_in, h_out, post, comb, pre_in, norm, out, eps, rows, d);
     }
 
     /// Folds gatherEnd + 2x copyRows head transpose when supported; returns false (leaving `p` pending) otherwise.
@@ -636,6 +660,10 @@ test "opaque DMA tickets finish through their transport instead of fused slot co
             of(ptr).folds += 1;
             return true;
         }
+        fn hcMix(ptr: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) Error!bool {
+            of(ptr).folds += 1;
+            return true;
+        }
         fn head(ptr: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: usize, _: usize) Error!bool {
             of(ptr).folds += 1;
             return true;
@@ -644,11 +672,12 @@ test "opaque DMA tickets finish through their transport instead of fused slot co
         fn close(_: *anyopaque) void {}
     };
     var f: Fake = .{};
-    const vt: Coll.VTable = .{ .all_gather = Fake.gather, .abort = Fake.abort, .close = Fake.close, .gather_submit = Fake.submit, .gather_finish = Fake.finish, .gather_end_add2_bf16 = Fake.add, .gather_end_hc_post = Fake.hc, .gather_end_head_rows = Fake.head };
+    const vt: Coll.VTable = .{ .all_gather = Fake.gather, .abort = Fake.abort, .close = Fake.close, .gather_submit = Fake.submit, .gather_finish = Fake.finish, .gather_end_add2_bf16 = Fake.add, .gather_end_hc_post = Fake.hc, .gather_end_hc_mix_part = Fake.hcMix, .gather_end_head_rows = Fake.head };
     const c: Coll = .{ .ptr = &f, .vtable = &vt, .rank = 0, .world = 2, .capturable = false };
     const p = try c.gatherBegin(.at(.round_moe, 0), 0x1000, 0x2000, 1024, .f32, undefined);
     try std.testing.expect(!try c.gatherEndAdd2Bf16(p, 0, 0, 1024, undefined));
     try std.testing.expect(!try c.gatherEndHcPost(p, 0, 0, 0, 0, 0, 1, 1024, undefined));
+    try std.testing.expect(!try c.gatherEndHcMixPart(p, 0, 0, 0, 0, 0, 0, 0, 1, 5120, undefined));
     try std.testing.expect(!try c.gatherEndHeadRows(p, 0, 0, 1, 4096, undefined));
     try std.testing.expectEqual(@as(usize, 0), f.folds);
     try c.gatherEnd(p, undefined);
@@ -657,6 +686,7 @@ test "opaque DMA tickets finish through their transport instead of fused slot co
     slot.ticket = null;
     try std.testing.expect(try c.gatherEndAdd2Bf16(slot, 0, 0, 1024, undefined));
     try std.testing.expect(try c.gatherEndHcPost(slot, 0, 0, 0, 0, 0, 1, 1024, undefined));
+    try std.testing.expect(try c.gatherEndHcMixPart(slot, 0, 0, 0, 0, 0, 0, 0, 1, 5120, undefined));
     try std.testing.expect(try c.gatherEndHeadRows(slot, 0, 0, 1, 4096, undefined));
-    try std.testing.expectEqual(@as(usize, 3), f.folds);
+    try std.testing.expectEqual(@as(usize, 4), f.folds);
 }

@@ -321,6 +321,8 @@ pub const Round = struct {
     pf_fork: ?gpu.Event = null,
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
+    owed: ?tri_hc.Owed = null, // the last mix's coefficients, still to compute (tri_hc.late_rows): settled in gatherBeginPf
+    late_to: usize = 0, // this stretch's end where its mixes behind a gather leave theirs owed, else 0
     pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
     // the attention side stream (useAttnSide, TF_DS_ATTN_SIDE): a compressed layer's kv source work beside q's linears
     cside: ?gpu.Stream = null,
@@ -514,6 +516,8 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf_out = false;
+        rd.owed = null;
+        rd.late_to = 0;
         rd.pf_pending = null;
         rd.cside = null;
         rd.cfork = null;
@@ -588,7 +592,7 @@ pub const Round = struct {
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
     /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
-    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
+    pub fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
         if (rd.pf == null) return;
         var a: ops_mod.Prefetch = .{};
         var left = budget;
@@ -619,7 +623,7 @@ pub const Round = struct {
     }
 
     /// Begins a site's gather and forks any deferred prefetch behind its stage; a failed fork aborts the collectives.
-    fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+    pub fn gatherBeginPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
         const a = rd.pf_pending;
         rd.pf_pending = null;
         const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
@@ -628,6 +632,7 @@ pub const Round = struct {
             e.comm.abort(.device_fault);
             return error.CollectiveFailed;
         };
+        try settleBegun(e, &rd.owed);
         return p;
     }
 
@@ -639,7 +644,7 @@ pub const Round = struct {
     }
 
     /// The main stream waits for the prefetches forked so far (a stretch ends joined: its graph's every stream).
-    fn joinPrefetch(rd: *Round, e: *const Engine) !void {
+    pub fn joinPrefetch(rd: *Round, e: *const Engine) !void {
         if (rd.pf_pending != null) return error.PrefetchPending; // a deferred fork never met its gather
         if (!rd.pf_out) return;
         try e.s.wait(rd.pf_join.?);
@@ -968,7 +973,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+    const fw, const left = warmMix(lay.hc_ffn[0], c, prefetch_budget / 2, li < rd.late_to);
+    try rd.prefetch(e, &.{ fw, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, left, true);
 }
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
@@ -1040,7 +1046,8 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         if (nx.engram_wkv) |ew| {
             try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4, true);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget, true);
+            const fw, const left = warmMix(nx.hc_attn[0], c, prefetch_budget, li + 1 < rd.late_to);
+            try rd.prefetch(e, &.{ fw, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, left, true);
         }
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget, true);
 }
@@ -1280,18 +1287,25 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
-    var pending_fold: ?coll.Coll.Pending = null;
+    var pending_fold: ?PendingFold = null;
     const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
+    const can_fold_hcpre2 = can_fold and !rd.clk_layers and !rd.clk_marks and tri_hc.coll_fold_hcpre2;
+    rd.owed = null;
+    errdefer rd.owed = null; // a stretch that fails leaves none
+    rd.late_to = if (can_fold_hcpre2 and tri_hc.lateAt(R)) end else 0;
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
-        if (try Probe.reanchor(probe, l, h, pre)) pending = null;
+        if (try Probe.reanchor(probe, l, h, pre)) {
+            pending = null;
+            pending_fold = null;
+        }
         if (lay.engram_wkv) |ew| {
             if (pending_fold) |pf| {
                 try rd.joinSide(e);
-                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-                    try e.comm.gatherEnd(pf, e.s);
-                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf.p, e.s);
+                    try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
                 }
                 pending_fold = null;
             } else if (pending) |gp| {
@@ -1324,7 +1338,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try rd.mark(e, .engram);
         }
         // the attention mixes, the pending post fused in (pre_mix)
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
         try rd.mark(e, .mix_attn);
         if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
@@ -1337,11 +1351,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
-        try rd.mark(e, .gather_a);
-        try Probe.check(probe, .attn_gather, l, rd.ga);
-        pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
+        if (can_fold_hcpre2) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l)), .own = rd.attnOut(e), .recv = rd.ga };
+            pending = null;
+        } else {
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+            try rd.mark(e, .gather_a);
+            try Probe.check(probe, .attn_gather, l, rd.ga);
+            pending = rd.ga;
+        }
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);
@@ -1350,8 +1369,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
-            pending_fold = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        if (can_fold and !rd.clk_layers and (can_fold_hcpre2 or l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l)), .own = rd.moeOut(e), .recv = rd.gm };
             pending = null;
         } else {
             if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
@@ -1362,11 +1381,12 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         }
         std.mem.swap(u64, &pre, &pre_f);
     }
+    std.debug.assert(rd.owed == null); // (every gather of the stretch settled the mix before it)
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     if (pending_fold) |pf| {
-        if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-            try e.comm.gatherEnd(pf, e.s);
-            try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+        if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+            try e.comm.gatherEnd(pf.p, e.s);
+            try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
         }
         pending_fold = null;
     } else if (pending) |gp| {
@@ -1422,15 +1442,56 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+/// The last mix's coefficients behind a begun gather's stage; a failed launch ends the pair, which may wait already.
+pub fn settleBegun(e: *const Engine, owed: *?tri_hc.Owed) !void {
+    tri_hc.Owed.settle(owed, e.t, e.c) catch |err| {
+        std.log.warn("dsv41: a mix's coefficients behind a begun gather failed ({s}); collectives aborted", .{@errorName(err)});
+        e.comm.abort(.device_fault);
+        return error.CollectiveFailed;
+    };
+}
+
+/// A mix's weights at the head of the prefetch before it, and the launch's budget; `late`: neither them nor their room.
+pub fn warmMix(fn_w: u64, c: anytype, budget: u64, late: bool) struct { [2]u64, u64 } {
+    const n = hcFnBytes(c);
+    return if (late) .{ .{ 0, 0 }, budget - n } else .{ .{ fn_w, n }, budget };
+}
+
+pub const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+pub fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
         rd.side_out = true;
     } else |_| {};
     const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then _hc_finish_s with its Sinkhorn half
+    if (pending_fold.*) |pf| {
+        pending_fold.* = null;
+        const h_out = spare.*;
+        if (sink) |sk| {
+            if (tri_hc.hcDotsOn(c.hidden) and try e.comm.gatherEndHcPost(pf.p, pf.own, h, h_out, rd.post, rd.comb, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2PostDone(e.t, h_out, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, sk, R, c.hidden);
+            }
+        } else {
+            if (tri_hc.lateAt(R) and try e.comm.gatherEndHcRow(pf.p, pf.own, h, h_out, rd.post, rd.comb, pre_in, norm, rd.x, c.eps, R, c.hidden, e.s)) {
+                spare.* = h;
+                rd.owed = .{ .src = h_out, .fn_w = params[0], .scale = params[1], .base = params[2], .pre_out = pre_out, .post = rd.post, .comb = rd.comb, .part = rd.part, .rows = R };
+                return h_out;
+            }
+            if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, rd.post, rd.comb, params[0], rd.part, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, R, c.hidden);
+            }
+        }
+        try e.comm.gatherEnd(pf.p, e.s);
+        const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = pf.recv, .world = e.world, .h_out = h_out }, sink, R, c.hidden);
+        spare.* = h;
+        return out;
+    }
     if (pending.*) |gp| {
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, R, c.hidden);
         pending.* = null;
@@ -1633,6 +1694,212 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
     }
 }
 
+/// A transport for the late mixes' test: B begin, E end, F the fold, R the input row it takes or refuses, A abort.
+const FoldFake = struct {
+    log: [32]u8 = undefined,
+    n: usize = 0,
+    row_takes: bool = true,
+    row: [10]u64 = undefined,
+    fails: bool = false,
+    l: ?*const tri.Log = null, // follow: its launches stand in the order too, a 'c' each
+    seen: usize = 0,
+
+    fn of(p: *anyopaque) *FoldFake {
+        return @ptrCast(@alignCast(p));
+    }
+    fn push(f: *FoldFake, k: u8) void {
+        f.launches();
+        f.put(k);
+    }
+    fn put(f: *FoldFake, k: u8) void {
+        f.log[f.n] = k;
+        f.n += 1;
+    }
+    fn launches(f: *FoldFake) void {
+        const l = f.l orelse return;
+        while (f.seen < l.items.items.len) : (f.seen += 1) f.put('c');
+    }
+    pub fn follow(f: *FoldFake, l: *const tri.Log) void {
+        f.l = l;
+        f.seen = 0;
+    }
+    fn all(p: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+        of(p).push('G');
+    }
+    fn begin(p: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+        of(p).push('B');
+    }
+    fn end(p: *anyopaque, _: gpu.Stream) coll.Error!void {
+        of(p).push('E');
+    }
+    fn fold(p: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) coll.Error!bool {
+        of(p).push('F');
+        return true;
+    }
+    fn hcRow(p: *anyopaque, _: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, norm: u64, out: u64, eps: f32, rows: usize, _: usize) coll.Error!bool {
+        const f = of(p);
+        f.push('R');
+        if (f.fails) return error.PeerLost;
+        f.row = .{ own, h_in, h_out, post, comb, pre_in, norm, out, @as(u32, @bitCast(eps)), rows };
+        return f.row_takes;
+    }
+    fn hcPost(p: *anyopaque, _: gpu.Stream, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) coll.Error!bool {
+        of(p).push('P');
+        return true;
+    }
+    fn abort(p: *anyopaque, _: coll.Reason) void {
+        of(p).push('A');
+    }
+    fn close(_: *anyopaque) void {}
+    const vt: coll.Coll.VTable = .{ .gather_end_hc_post = hcPost, .all_gather = all, .abort = abort, .close = close, .gather_begin = begin, .gather_end = end, .gather_end_hc_mix_part = fold, .gather_end_hc_row = hcRow };
+
+    pub fn comm(f: *FoldFake) coll.Coll {
+        return .{ .ptr = f, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    }
+
+    /// The order so far, then empty.
+    pub fn expect(f: *FoldFake, want: []const u8) !void {
+        f.launches();
+        defer f.n = 0;
+        try std.testing.expectEqualStrings(want, f.log[0..f.n]);
+    }
+
+    fn sameLaunches(a: *const tri.Log, b: *const tri.Log) !void {
+        try std.testing.expectEqual(a.items.items.len, b.items.items.len);
+        for (a.items.items, b.items.items) |x, y| {
+            try std.testing.expectEqualStrings(x.name, y.name);
+            try std.testing.expectEqual(x.grid, y.grid);
+            try std.testing.expectEqualDeep(x.args, y.args);
+            try std.testing.expectEqualDeep(x.consts, y.consts);
+        }
+    }
+};
+
+test "TF_COLL_FOLD_LATE: from its row count on, a round's and a drafter's mixes leave their coefficients to the next gather" {
+    const gpa = std.testing.allocator;
+    const Drafter = @import("draft.zig").Drafter;
+    const was = .{ tri_hc.inline_mix, tri_hc.late_rows };
+    defer tri_hc.inline_mix, tri_hc.late_rows = was;
+    tri_hc.inline_mix = true;
+    tri_hc.late_rows = 3;
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.hc = 4;
+    c.eps = 1e-20;
+    c.hc_eps = 1e-6;
+    c.hc_iters = 20;
+    var f: FoldFake = .{};
+    const cm = f.comm();
+    var e: Engine = undefined;
+    e.c = &c;
+    e.s = undefined;
+    e.comm = &cm;
+    e.world = 2;
+    var rd: Round = undefined;
+    rd.side = null;
+    rd.side_out = false;
+    rd.pf_pending = null;
+    rd.owed = null;
+    var dr: Drafter = undefined;
+    dr.owed = null;
+    inline for (.{ &rd, &dr }) |x| {
+        x.x = 0x10_0000;
+        x.post = 0x20_0000;
+        x.comb = 0x30_0000;
+        x.part = 0x40_0000;
+    }
+    dr.gm = 0xe0_0000;
+    const own: u64 = 0xa0_0000;
+    const pres = [2]u64{ 0xb0_0000, 0xd0_0000 };
+    inline for (.{ &rd, &dr }) |x| for (1..21) |R| {
+        const round_ = @TypeOf(x) == *Round;
+        if (round_ and R > max_rows) continue;
+        var l: tri.Log = .{ .gpa = gpa };
+        defer l.deinit();
+        e.t = .{ .log = &l };
+        f.follow(&l);
+        var h: u64 = 0x80_0000;
+        var spare: u64 = 0x90_0000;
+        var pending: ?u64 = null;
+        const sites = 3;
+        for (0..sites) |i| {
+            const fw = 0x50_0000 + 0x100 * @as(u64, i);
+            const p = if (round_) try x.gatherBeginPf(&e, own, own, R * 5120, .at(.round_attn, 0)) else try x.gatherBegin(&e, own, own, R * 5120, .at(.draft_attn, 0));
+            try std.testing.expect(x.owed == null); // settled behind the stage, before the gather ends
+            const h0 = h;
+            const out = spare;
+            if (round_) {
+                var pf: ?PendingFold = .{ .p = p, .own = own, .recv = own };
+                h = try mix(&e, x, h, &spare, &pending, &pf, .{ fw, 0x60_0000, 0x70_0000 }, pres[i % 2], 0xc0_0000, pres[1 - i % 2], R);
+            } else {
+                var pf: ?Drafter.PendingFold = .{ .p = p, .own = own, .recv = own };
+                h = try x.mix(&e, h, &spare, &pending, &pf, .{ fw, 0x60_0000, 0x70_0000 }, pres[i % 2], 0xc0_0000, pres[1 - i % 2], R);
+            }
+            try std.testing.expect(h == out and spare == h0);
+            try std.testing.expectEqual(R >= 3, x.owed != null);
+            if (R >= 3) try std.testing.expectEqual([10]u64{ own, h0, out, x.post, x.comb, pres[i % 2], 0xc0_0000, x.x, @as(u32, @bitCast(c.eps)), R }, f.row);
+        }
+        // the last gather settles the last mix before its post (the drafter's own last step)
+        if (round_) _ = try x.gatherBeginPf(&e, own, own, R * 5120, .at(.round_moe, 0)) else try x.lastPost(&e, h, own, 0, R);
+        try std.testing.expect(x.owed == null);
+        // B a gather begun, c a launch, R / F / P its end: each site's coefficients lie between a begin and its end
+        try f.expect(if (R >= 3) (if (round_) "BRBccRBccRBcc" else "BRBccRBccRBccP") else (if (round_) "BFcBFcBFcB" else "BFcBFcBFcBP"));
+        if (R < 3) {
+            for (l.items.items) |it| try std.testing.expectEqualStrings("_hc_finish_s", it.name);
+            try std.testing.expectEqual(@as(usize, sites), l.items.items.len);
+            continue;
+        }
+        // what each left: hcCoef's two launches, on the streams that site stored
+        var want: tri.Log = .{ .gpa = gpa };
+        defer want.deinit();
+        for (0..sites) |i| try tri_hc.hcCoef(.{ .log = &want }, if (i % 2 == 0) 0x90_0000 else 0x80_0000, 0x50_0000 + 0x100 * @as(u64, i), 0x60_0000, 0x70_0000, c.eps, c.hc_eps, c.hc_iters, pres[1 - i % 2], x.post, x.comb, x.part, R, 5120);
+        try std.testing.expectEqualStrings("_hc_mix_part", want.items.items[0].name);
+        try std.testing.expectEqualStrings("_hc_sinkhorn", want.items.items[1].name);
+        try FoldFake.sameLaunches(&want, &l);
+    };
+    // the transport refuses the row: the fold, nothing owed; it fails: the error goes up, nothing owed or launched
+    var l: tri.Log = .{ .gpa = gpa };
+    defer l.deinit();
+    e.t = .{ .log = &l };
+    f.follow(&l);
+    for ([_]bool{ false, true }) |fails| {
+        f.row_takes = false;
+        f.fails = fails;
+        var spare: u64 = 0x90_0000;
+        var pending: ?u64 = null;
+        var pf: ?PendingFold = .{ .p = try rd.gatherBeginPf(&e, own, own, 4 * 5120, .at(.round_attn, 0)), .own = own, .recv = own };
+        const got = mix(&e, &rd, 0x80_0000, &spare, &pending, &pf, .{ 0x50_0000, 0x60_0000, 0x70_0000 }, pres[0], 0xc0_0000, pres[1], 4);
+        if (fails) try std.testing.expectError(error.PeerLost, got) else try std.testing.expectEqual(@as(u64, 0x90_0000), try got);
+        try f.expect(if (fails) "BR" else "BRFc");
+        try std.testing.expect(rd.owed == null);
+        try std.testing.expectEqual(@as(usize, 1), l.items.items.len);
+    }
+    // a coefficient launch that fails, the first or the second: the begun gather is aborted, never ended, nothing owed
+    const owes: tri_hc.Owed = .{ .src = 0x90_0000, .fn_w = 0x50_0000, .scale = 0x60_0000, .base = 0x70_0000, .pre_out = pres[1], .post = rd.post, .comb = rd.comb, .part = rd.part, .rows = 4 };
+    for ([_]usize{ 0, 3 }, [_][]const u8{ "BA", "BcA" }) |at, order| for (0..3) |who| {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at }); // a launch kept: 3 allocations
+        var bad: tri.Log = .{ .gpa = failing.allocator() };
+        defer bad.deinit();
+        e.t = .{ .log = &bad };
+        f.follow(&bad);
+        rd.owed = owes;
+        dr.owed = owes;
+        const got: anyerror!void = switch (who) {
+            0 => if (rd.gatherBeginPf(&e, own, own, 4 * 5120, .at(.round_moe, 0))) |_| {} else |err| err,
+            1 => if (dr.gatherBegin(&e, own, own, 4 * 5120, .at(.draft_attn, 0))) |_| {} else |err| err,
+            else => dr.lastPost(&e, 0x90_0000, own, 0, 4),
+        };
+        try std.testing.expectError(error.CollectiveFailed, got);
+        try f.expect(order);
+        try std.testing.expect(if (who == 0) rd.owed == null else dr.owed == null);
+    };
+    // the weights a late mix reads are not in the prefetch before it, nor is their room given to others
+    const n = hcFnBytes(&c);
+    const on, const left = warmMix(0x50_0000, &c, prefetch_budget, false);
+    const off, const less = warmMix(0x50_0000, &c, prefetch_budget, true);
+    try std.testing.expect(on[0] == 0x50_0000 and on[1] == n and left == prefetch_budget and off[1] == 0 and less == prefetch_budget - n);
+}
+
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
     // refused before it reads the engine or the prefetch stream
     var rd: Round = undefined;
@@ -1713,6 +1980,7 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
     rd.pf_out = false;
     rd.pf_pending = null;
+    rd.owed = null;
     const ranges = [_][2]u64{ .{ 0x1000, 6 << 20 }, .{ 0x2000, 4 << 20 }, .{ 0, 0 }, .{ 0x3000, 1 << 20 } };
 
     // a gather site: nothing launched yet, the ranges packed (the budget cuts the second); a second one refused

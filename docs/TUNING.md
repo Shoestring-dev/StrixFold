@@ -60,6 +60,30 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+- **Decode attention and MoE gathers fold into `hcPre2` by default.** With `COLL_FOLD_HCPRE2` empty or `1`, each
+  device-proxy slot gather reads the peer partial directly from the RX slot inside `coll.collect_hc_mix_part`
+  (`HC_INLINE=1` and drafter stages) or `coll.collect_hc_post` (`HC_INLINE=0`), skipping the standalone `coll.collect`
+  launch and peer buffer round-trip while keeping rank-0 + rank-1 summation and `hcPre2` outputs bit-exact.
+  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree).
+
+- **`COLL_FOLD_LATE=N` moves the mHC coefficients into the next gather's wait** (off by default, both boxes, the same
+  bits). From N rows on, the kernel that waits for the other box writes the next sublayer's input row at once
+  (`coll.collect_hc_row`). That row needs only the coefficients of the mix before. The site's own mixes and Sinkhorn run
+  behind the next gather's stage, where the GPU would only wait, and the weight prefetch leaves their weights out.
+  It works on gathers that go through a device slot. An eager gather that takes the host or the bulk path keeps its
+  separate launches, and fewer than N rows keep the fold above.
+  It needs `HC_INLINE=1`, the fold, `COLL_KIND=proxy` or `rdma`, and `COLL_TIME` off, and refuses to start otherwise.
+  The handshake compares it (`coll_fold_late=N` in the plan text), and the disk prompt cache keeps each value's states
+  apart. Rebuild the kit first. At 2 rows the fold was faster on the box that reaches a gather last, so start at 3.
+  - Measured with `COLL_FOLD_LATE=3` on a pair of MS-S1 MAX boxes with the 1214 pack, in a build that also had other
+    changes (the same ones on both sides of the comparison): about +2.4% decode, 90% interval +1.3 to +3.5%.
+  - That is a derived figure: the server's decode rate of 18 requests, new against old, in two pairs of starts (old, new,
+    new, old), weighted 61.5/25.5/12.9% for one, two and three streams. The interval is Student's t on the two pairs,
+    its variance pooled with that of earlier runs.
+  - One request gained 11% because the old build ran it slowly, and the other 17 gained 0.3 to 3.5%. Without that
+    request the same calculation gives +1.9%.
+  - The 71 replies compared in that run were identical. That is a sample, not a proof.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
