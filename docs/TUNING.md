@@ -145,6 +145,11 @@ DeepSeek-V4.1-Flash-1214 pack.
   chat: +0.24%, with an interval of -0.09% to +0.55% that includes zero, so not a clear gain; one start without it
   against two with it. It has not been timed on its own with several chats. It does nothing with `FROZEN_TIMING=1`, or
   where `DRAFT_BYPASS_AT` is in use (above 0 and no more than `STREAMS`).
+- `COPY_MATCH` sets when a round copies. When the newest tokens match earlier text in the context, the round verifies
+  the tokens that followed there instead of the drafter's. By default 8 matching tokens are enough. A longer match opens
+  fewer copies, and those land more often; `off` turns copying off and leaves every round to the drafter.
+  `COPY_MATCH=16` gave +3.67% on 12 turns with much copied text, one chat at a time. For ordinary traffic that works out
+  to +1.49%, derived from the same runs and not timed. Several chats at once were not measured.
 
 ## Prompt reading and the drive
 
