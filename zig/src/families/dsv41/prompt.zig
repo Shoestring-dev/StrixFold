@@ -158,6 +158,7 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
+    round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: round.zig engramByRows
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
@@ -2085,6 +2086,32 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         const peer = buf + (1 - r) * bytes;
         e.engram_peer[j] = .{ .words = peer + hb, .svh = peer + hb + wb, .suh = peer + hb + wb + vb, .k = ph.k, .n = ph.n, .k2 = ph.k2, .plan_n = ph.plan_n };
     }
+}
+
+/// Whether a decode round can exchange Engram layer li's rows: the peer's half is loaded, no split-K partials.
+pub fn engramRoundRows(e: *const Engine, li: usize) bool {
+    const ew = e.w.layers[li].engram_wkv orelse return false;
+    if (!engramHalves(e) or ew.dense != 0 or ew.n % 256 != 0) return false;
+    const pl = engramPeer(e, li) orelse return false;
+    return exl3_linear.plan(ew.k, colHalf(ew, 0).plan_n).sk == 1 and exl3_linear.plan(pl.k, pl.plan_n).sk == 1;
+}
+
+/// Rank q's m decode rows x (bf16 [m, K]) of Engram layer li onto this rank's column half, fp32 [m, N / 2].
+pub fn engramHalfRows(e: *const Engine, ch: *const Chunk, m: usize, li: usize, q: usize, x: u64, out: u64) !void {
+    if (m == 0 or m > 128) return error.NotADecodeWindow;
+    if (!engramRoundRows(e, li)) return error.NoEngramPeer;
+    const ew = e.w.layers[li].engram_wkv.?;
+    const l = if (q == e.comm.rank) colHalf(ew, q) else engramPeer(e, li).?;
+    // (one K split: the kernel leaves the counters alone; the whole linear's are there for both halves)
+    const calls = [_]exl3_linear.Call{.{ .layer = l, .x = x, .ldx = @intCast(l.k), .x_dtype = .bf16, .xh = ch.gxh, .y = out, .ldy = @intCast(l.n), .y_dtype = .f32, .counters = try counterOf(ch, ew) }};
+    try exl3_linear.rotMany(e.lin, e.s, &calls, m, true);
+    try exl3_linear.glinear(e.lin, e.s, &calls, m, ch.gz, true, true);
+}
+
+/// The first byte and length of this rank's column half of an EXL3 linear's words (the L2 prefetch of engramHalfRows).
+pub fn halfWords(l: weights.Linear, half: usize) [2]u64 {
+    const h = colHalf(l, half);
+    return .{ h.words, @as(u64, h.k) * h.n * h.k2 / 16 };
 }
 
 /// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole

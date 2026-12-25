@@ -59,6 +59,16 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   the paths' caches apart. `tools/dsv41-hip/bench_sample.py` sends fixed-seed sampled requests (temperature 0.6,
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
+- **`ROUND_ENGRAM_ROWS=1` sends an Engram layer's input rows in a decode round, not its projections** (off by default,
+  both boxes, the same bits). In rounds of 2 or more rows each rank sends its input rows and its half of the projections'
+  sum: 31,744 bytes a row and layer, where the fp32 projection took 102,400. On an MS-S1 MAX pair over USB4 it measured
+  +0.55% for one long chat, +0.67% for one beside three short ones and nothing for three long ones. It uses the peer
+  projections the prompt pass loads, so it needs `PREFILL_SPLIT` on, and `PREFILL_SPLIT_ZIP` and the environment's
+  `TF_DS_ENGRAM_ROWS` not 0 (both are the default). A layer stored dense, as in LibertAI's 1214 pack, keeps the old
+  gather; the log names each layer's path at start. With the round graphs on, `engram_rows_rounds` in a
+  reply's telemetry counts the rounds that used it. Changing the setting starts a new disk cache.
+  `ROUND_ENGRAM_ROWS=check` also runs the old gather for the layers exchanged by rows and stops the pair at the first
+  differing bit; never use it in a speed run.
 
 ## TCP retransmits
 
