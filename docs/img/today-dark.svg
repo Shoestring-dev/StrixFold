@@ -8,14 +8,14 @@
 <text x="868" y="38" font-size="14" fill="#9198a1" text-anchor="end">December 2026</text>
 <text x="60.0" y="128" font-size="15" font-weight="600" fill="#9198a1" letter-spacing="0.4">ONE CHAT</text>
 <text x="60.0" y="190" font-size="56" font-weight="700" fill="#e8924f" letter-spacing="-1">77.1<tspan font-size="20" font-weight="600" fill="#f0f6fc" dx="8">tok/s</tspan></text>
-<text x="60.0" y="222" font-size="14" fill="#9198a1">writing code, drafts on*</text>
+<text x="60.0" y="222" font-size="14" fill="#9198a1">writing code, 1214*</text>
 <line x1="310.7" x2="310.7" y1="96" y2="232" stroke="#21262d"/>
 <text x="338.7" y="128" font-size="15" font-weight="600" fill="#9198a1" letter-spacing="0.4">PROMPT READING</text>
 <text x="338.7" y="190" font-size="56" font-weight="700" fill="#e8924f" letter-spacing="-1">1,524<tspan font-size="20" font-weight="600" fill="#f0f6fc" dx="8">tok/s</tspan></text>
-<text x="338.7" y="222" font-size="14" fill="#9198a1">a 64K-token prompt, cold*</text>
+<text x="338.7" y="222" font-size="14" fill="#9198a1">a 64K-token prompt, cold, 1214*</text>
 <line x1="589.3" x2="589.3" y1="96" y2="232" stroke="#21262d"/>
 <text x="617.3" y="128" font-size="15" font-weight="600" fill="#9198a1" letter-spacing="0.4">EIGHT CHATS AT ONCE</text>
 <text x="617.3" y="190" font-size="56" font-weight="700" fill="#e8924f" letter-spacing="-1">104<tspan font-size="20" font-weight="600" fill="#f0f6fc" dx="8">tok/s</tspan></text>
-<text x="617.3" y="222" font-size="14" fill="#9198a1">all eight together, drafts on</text>
-<text x="32" y="274" font-size="13" fill="#9198a1">*Measured by our contributor twotwenty. Two boxes, two USB4 cables.</text>
+<text x="617.3" y="222" font-size="14" fill="#9198a1">all eight together, 1017</text>
+<text x="32" y="274" font-size="13" fill="#9198a1">*By twotwenty on two Framework Desktops. Eight chats: ours, on two Bosgame M5s. Drafts on, two USB4 cables.</text>
 </svg>

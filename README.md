@@ -10,7 +10,7 @@ USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix H
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/today-dark.svg">
-    <img src="docs/img/today-light.svg" width="860" alt="DeepSeek-V4.1-Flash on two AMD Strix Halo boxes, December 2026: one chat 77.1 tokens per second writing code, prompt reading 1,524 tokens per second on a 64K-token prompt, eight chats at once 104 tokens per second in total">
+    <img src="docs/img/today-light.svg" width="860" alt="DeepSeek-V4.1-Flash on two AMD Strix Halo boxes, December 2026: on twotwenty's pair of Framework Desktops with the 1214 model, one chat 77.1 tokens per second writing code and prompt reading 1,524 tokens per second on a 64K-token prompt; on our pair of Bosgame M5s with the 1017 model, eight chats at once 104 tokens per second in total">
   </picture>
 </p>
 
@@ -37,17 +37,21 @@ USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix H
 
 ## Speed
 
-| | Tokens per second |
-|---|---:|
-| One chat, writing code* | **77.1** |
-| Prompt reading, a 64K-token prompt, cold* | **1,524** |
-| Eight chats at once, in total | **104** |
+| | Tokens per second | Pair | Model |
+|---|---:|---|---|
+| One chat, writing code | **77.1** | twotwenty's two Framework Desktops | 1214 |
+| Prompt reading, a 64K-token prompt, cold | **1,524** | twotwenty's two Framework Desktops | 1214 |
+| Eight chats at once, in total | **104** | our two Bosgame M5s | 1017 |
 
-*Measured by our contributor twotwenty.
-
-- Drafting is on, as shipped (`DRAFTS=1` in `serve.conf`).
+- **twotwenty's numbers** were posted on the [Discord](https://discord.gg/D4FgAJnKd9) on 18 December 2026. The full
+  row, with prose and a longer prompt, is in [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md#runs).
+- **Our own pair,** the same day, on 1017: one chat writes 59.5 tok/s on average over eight kinds of text, and 81.2 on
+  code. It reads an 11,594-token prompt at 1,424 tok/s
+  ([the December run](docs/RESULTS.md#december-on-two-bosgame-m5s)).
+- The rows come from different boxes, models and prompts, so don't compare one with another.
+- Drafting is on in all of them, as shipped (`DRAFTS=1` in `serve.conf`).
 - The same weights give the published two-DGX-Spark build's quality: MMLU-Pro 84.8%, HumanEval+ 92%.
-- How each number was measured, and the history since the first run in October: [docs/RESULTS.md](docs/RESULTS.md).
+- How our own numbers were measured, and the history since the first run in October: [docs/RESULTS.md](docs/RESULTS.md).
 - Numbers from owners' boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours with the
   **Results from your hardware** issue form.
 
@@ -98,6 +102,8 @@ StrixFold is built for systemd distributions. Void Linux with runit works too, a
 supported platform: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md).
 
 ## Tested on
+
+The pair our own December numbers come from:
 
 | | |
 |---|---|
@@ -153,7 +159,7 @@ power settings) is in [docs/TUNING.md](docs/TUNING.md). Most of it applies to an
 
 ## Known limits
 
-- Our numbers come from this exact setup. Other Strix Halo boxes, ROCm versions and cables may behave differently;
+- Our own numbers come from the setup under [Tested on](#tested-on). Other Strix Halo boxes, ROCm versions and cables may behave differently;
   what owners have found so far is in [docs/HARDWARE.md](docs/HARDWARE.md).
 - Images are off unless `MODALITIES=text_image` is set. A request then takes at most 32 images (`MAX_IMAGES`),
   134,217,728 decoded pixels and 4,096 image tokens in all (`MAX_IMAGE_TOKENS` raises the last, up to 65,536); past
