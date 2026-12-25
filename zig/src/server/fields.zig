@@ -194,7 +194,7 @@ fn thinkingSwitch(v: ?Value) ?bool {
     return null;
 }
 
-pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null };
+pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null, drop_thinking: ?bool = null };
 
 /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
 pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.Refused!Thinking {
@@ -226,6 +226,10 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
         out.enable = on;
         if (on and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
     }
+    if (kw_object) if (kwargs) |k| if (k.get("drop_thinking")) |dt| {
+        if (dt != .bool and dt != .null) return cx.refuse("chat_template_kwargs.drop_thinking must be a boolean");
+        if (dt == .bool) out.drop_thinking = dt.bool;
+    };
     return out;
 }
 
@@ -341,5 +345,20 @@ test "a top-level thinking switch, as DeepSeek's API sends it; chat_template_kwa
         const got = try thinkingFields(&cx, body, &.{});
         try std.testing.expectEqual(c[1], got.enable);
         if (c[2]) |e| try std.testing.expectEqualStrings(e, got.effort.?) else try std.testing.expect(got.effort == null);
+        try std.testing.expect(got.drop_thinking == null);
     }
+    const dt_cases = [_]struct { []const u8, ?bool }{
+        .{ "{}", null },
+        .{ "{\"chat_template_kwargs\":{\"drop_thinking\":null}}", null },
+        .{ "{\"chat_template_kwargs\":{\"drop_thinking\":false}}", false },
+        .{ "{\"chat_template_kwargs\":{\"drop_thinking\":true}}", true },
+    };
+    for (dt_cases) |c| {
+        const body = (try json.parse(a, c[0])).ok;
+        const got = try thinkingFields(&cx, body, &.{});
+        try std.testing.expectEqual(c[1], got.drop_thinking);
+    }
+    const bad = (try json.parse(a, "{\"chat_template_kwargs\":{\"drop_thinking\":\"no\"}}")).ok;
+    try std.testing.expectError(error.Refused, thinkingFields(&cx, bad, &.{}));
+    try std.testing.expectEqualStrings("chat_template_kwargs.drop_thinking must be a boolean", cx.message);
 }

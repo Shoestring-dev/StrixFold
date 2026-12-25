@@ -58,4 +58,5 @@ test {
     _ = @import("queue_cap_test.zig");
     _ = @import("dsv41_schema_prompt_test.zig");
     _ = @import("dsv41_schema_routes_test.zig");
+    _ = @import("drop_thinking_test.zig");
 }

@@ -25,19 +25,20 @@ pub fn schemaOf(srv: *const Server, a: std.mem.Allocator, response_format: ?Valu
 }
 
 /// ``render_prompt_ids``: messages normalized, rendered (with schemaOf's `schema`), a dangling ``<think>`` closed.
-pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, schema: ?Value) errors.Refused![]const u32 {
+pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, schema: ?Value, drop_thinking: ?bool) errors.Refused![]const u32 {
     const normalized = try messages_mod.normalize(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.dialect);
-    return renderNormalizedIds(srv, cx, normalized, tools, thinking, effort, generation, schema);
+    return renderNormalizedIds(srv, cx, normalized, tools, thinking, effort, generation, schema, drop_thinking);
 }
 
 /// Render normalized messages without rejecting authenticated image placeholders a second time.
-fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, schema: ?Value) errors.Refused![]const u32 {
+fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, schema: ?Value, drop_thinking: ?bool) errors.Refused![]const u32 {
     const normalized = try messages_mod.toolArguments(cx, messages, srv.dialect);
     var problem: []const u8 = "";
     const options: model_text.RenderOptions = .{
         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
         .add_generation_prompt = generation,
         .enable_thinking = thinking,
+        .drop_thinking = drop_thinking,
         .reasoning_effort = if (thinking) effort else null,
         .reasoning_effort_value = if (thinking) srv.effortValue(effort) else null,
     };
@@ -59,7 +60,7 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
 }
 
 /// A request's prompt: raw text or ids for a completion, else the chat template's, with its history length.
-pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
+pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8, drop_thinking: ?bool) errors.Refused!Rendered {
     if (input.prompt) |p| switch (p) {
         .text => |t| return .{ .ids = srv.text.encode(cx.a, t, true) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -71,14 +72,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     if (input.images.len > 0) {
         const vision = srv.info.vision orelse return cx.refuse("image input: this engine has no vision hook");
         const tagged = try imageIdentities(cx, input.messages, vision.placeholder, input.images.len);
-        const raw = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, true, schema);
-        const raw_history = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, false, schema);
+        const raw = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, true, schema, drop_thinking);
+        const raw_history = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, false, schema, drop_thinking);
         var r = try spans(srv, cx, raw, input.images);
         r.history_len = expandedAt(raw, historyLen(raw, raw_history), vision.token, r.images);
         return r;
     }
-    const prompt = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, true, schema);
-    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false, schema);
+    const prompt = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, true, schema, drop_thinking);
+    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false, schema, drop_thinking);
     return .{ .ids = prompt, .history_len = historyLen(prompt, history) };
 }
 
@@ -122,10 +123,10 @@ test "an image prompt's history length moves past the spans before it" {
 }
 
 /// Render authenticated image messages after normalizeImages has escaped literal placeholders.
-pub fn renderImages(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, images: []const []const u8, schema: ?Value) errors.Refused!Rendered {
+pub fn renderImages(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, images: []const []const u8, schema: ?Value, drop_thinking: ?bool) errors.Refused!Rendered {
     const vision = srv.info.vision orelse return cx.refuse("image input: this engine has no vision hook");
     const tagged = try imageIdentities(cx, messages, vision.placeholder, images.len);
-    const ids = try renderNormalizedIds(srv, cx, tagged, tools, thinking, effort, generation, schema);
+    const ids = try renderNormalizedIds(srv, cx, tagged, tools, thinking, effort, generation, schema, drop_thinking);
     return spans(srv, cx, ids, images);
 }
 
@@ -267,23 +268,23 @@ test {
 }
 
 /// A reusable system prefix (a probe for the first user message, with the prompt's `schema`); zero below 512 tokens.
-pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value) usize {
+pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value, drop_thinking: ?bool) usize {
     if (messages != .array) return 0;
     const first_user = for (messages.array, 0..) |m, i| {
         const role = m.get("role") orelse continue;
         if (role == .string and std.mem.eql(u8, role.string, "user")) break i;
     } else return 0;
-    return probedPrefix(srv, cx, messages, first_user, tools, prompt_ids, thinking, effort, schema);
+    return probedPrefix(srv, cx, messages, first_user, tools, prompt_ids, thinking, effort, schema, drop_thinking);
 }
 
 /// The tokens the first `k` messages render to as a prefix of `prompt_ids` (`shared_messages`); 0 outside or under 512.
-pub fn messagesPrefixLen(srv: *Server, cx: *Cx, messages: Value, k: usize, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value) usize {
+pub fn messagesPrefixLen(srv: *Server, cx: *Cx, messages: Value, k: usize, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value, drop_thinking: ?bool) usize {
     if (messages != .array or k == 0 or k >= messages.array.len) return 0;
-    return probedPrefix(srv, cx, messages, k, tools, prompt_ids, thinking, effort, schema);
+    return probedPrefix(srv, cx, messages, k, tools, prompt_ids, thinking, effort, schema, drop_thinking);
 }
 
 /// The first `n` messages and a probe user turn rendered: how far their ids agree with the prompt's (under 512: 0).
-fn probedPrefix(srv: *Server, cx: *Cx, messages: Value, n: usize, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value) usize {
+fn probedPrefix(srv: *Server, cx: *Cx, messages: Value, n: usize, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8, schema: ?Value, drop_thinking: ?bool) usize {
     const probe = cx.a.alloc(Value, n + 1) catch return 0;
     @memcpy(probe[0..n], messages.array[0..n]);
     const user = json.newObject(cx.a) catch return 0;
@@ -291,7 +292,7 @@ fn probedPrefix(srv: *Server, cx: *Cx, messages: Value, n: usize, tools: []const
     user.put(cx.a, "content", .{ .string = "\u{2063}probe" }) catch return 0;
     probe[n] = .{ .object = user };
     var scratch: Cx = .{ .a = cx.a };
-    const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true, schema) catch return 0;
+    const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true, schema, drop_thinking) catch return 0;
     var shared: usize = 0;
     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;
     return if (shared >= 512) shared else 0;

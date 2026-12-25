@@ -263,6 +263,7 @@ pub const HfText = struct {
         }
         try context.put(a, "enable_thinking", .{ .bool = options.enable_thinking });
         try context.put(a, "thinking_mode", .{ .string = if (options.enable_thinking) "thinking" else "chat" });
+        if (options.drop_thinking) |dt| try context.put(a, "drop_thinking", .{ .bool = dt });
         if (options.reasoning_effort_value) |v| {
             try context.put(a, "reasoning_effort", .{ .integer = v });
         } else if (options.reasoning_effort) |e| try context.put(a, "reasoning_effort", .{ .string = e });

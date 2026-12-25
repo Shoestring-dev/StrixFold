@@ -58,8 +58,8 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value) errors.Refused!usize {
     const msgs = try messages_mod.normalizeImages(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.dialect, take);
     const schema = try prompt.schemaOf(srv, cx.a, chat.get("response_format"));
     const ids_ = (if (images.list.items.len > 0)
-        (try prompt.renderImages(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, images.list.items, schema)).ids
-    else prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, schema)) catch |e| switch (e) {
+        (try prompt.renderImages(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, images.list.items, schema, thinking.drop_thinking)).ids
+    else prompt.renderIds(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, schema, thinking.drop_thinking)) catch |e| switch (e) {
         error.Refused => return cx.other(cx.message),
         else => |x| return x,
     };

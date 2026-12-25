@@ -79,7 +79,7 @@
   "chat_template": {
     "recipe_path": "runs/2026-10-17-1017-tensorfold/launch/chat_template.jinja",
     "bundled_path": "assets/chat_template.jinja",
-    "sha256": "c282975e81949382a878e06060d1ef3e6e7b22628f9b51ee2188b2dfbcc7e217"
+    "sha256": "1550b91351ef261a205d3b7d9ac4501a4ec27a74a384ff65d692666b2f03f9bd"
   },
   "limits": {
     "header_bytes": 67108864,
