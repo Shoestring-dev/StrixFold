@@ -8,7 +8,8 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 server=
-trap '[ -z "$server" ] || kill "$server"; rm -rf "$tmp"' EXIT
+elsewhere=""
+trap '[ -z "$server" ] || kill "$server"; [ -z "$elsewhere" ] || kill "$elsewhere"; rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/deploy/ds-kit" "$tmp/deploy/native-hip/bin" "$tmp/kit" "$tmp/cache" "$tmp/runs"
 echo '{"commit": "70cfb8c"}' >"$tmp/deploy/DEPLOY.json"
 echo '{}' >"$tmp/kit/manifest.json"
@@ -126,6 +127,41 @@ if [ "$st" = 0 ] && grep -q '"reply": "four"' <<<"$out"; then ok "the probe send
 if [ -n "$(ls "$tmp/runs/test")" ] && ! grep -rqF "$key" "$tmp/runs" "$tmp/serve.conf" && ! grep -qF "$key" <<<"$out"; then
   ok "the run directory, the conf and the output do not have the key"
 else bad "the key is in the run directory, the conf or the output"; fi
+# a stand-in for a proxy and for where a redirect points: neither ever gets a request of the probe's
+python3 - "$tmp/seen" "$tmp/ports" <<'PY' &
+import http.server, os, sys, threading
+class Elsewhere(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(sys.argv[1], "a") as f:
+            f.write(self.path + "\n")
+        self.send_response(200)
+        self.end_headers()
+    do_POST = do_GET
+    def log_message(self, *a):
+        pass
+class Redirect(Elsewhere):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(302)
+        self.send_header("Location", f"http://127.0.0.1:{there.server_port}{self.path}")
+        self.end_headers()
+there = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+redirect = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+with open(sys.argv[2] + ".new", "w") as f:
+    f.write(f"{there.server_port} {redirect.server_port}\n")
+os.rename(sys.argv[2] + ".new", sys.argv[2])
+threading.Thread(target=redirect.serve_forever, daemon=True).start()
+there.serve_forever()
+PY
+elsewhere=$!
+disown "$elsewhere"
+for _ in $(seq 1 100); do [ -s "$tmp/ports" ] && break; sleep 0.1; done
+read -r there redirect < "$tmp/ports"
+out=$(unset no_proxy NO_PROXY; export http_proxy="http://127.0.0.1:$there" all_proxy="http://127.0.0.1:$there"; probe "API_KEY_FILE='$keys'"); st=$?
+if [ "$st" = 0 ] && [ ! -e "$tmp/seen" ]; then ok "the probe uses no proxy"; else bad "the probe with http_proxy set (status $st)" "${out//$key/(THE KEY)}"; fi
+rm -f "$tmp/seen"
+out=$(probe "SERVE_PORT=$redirect" "API_KEY_FILE='$keys'"); st=$?
+if [ "$st" != 0 ] && grep -q 302 <<<"$out" && [ ! -e "$tmp/seen" ]; then ok "the probe follows no redirect"; else bad "the probe and a redirect (status $st)" "${out//$key/(THE KEY)}"; fi
 out=$(probe "API_KEY_FILE=/$key+abc="); st=$?
 if [ "$st" != 0 ] && grep -q 'API_KEY_FILE names a file that cannot be read' <<<"$out" && ! grep -qF "$key" <<<"$out"; then
   ok "the probe does not print a key put in place of the path"

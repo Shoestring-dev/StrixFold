@@ -29,12 +29,12 @@ import json, sys, time, urllib.request
 url, name, prompt, max_tokens, timeout, out, tools = sys.argv[1:8]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
-from bench_stream import key_headers
+from bench_stream import key_headers, open_url
 body = json.dumps({"model": name, "messages": [{"role": "user", "content": prompt}], "max_tokens": int(max_tokens),
                    "temperature": 0}).encode()
 t0 = time.monotonic()
 req = urllib.request.Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json", **key_headers()})
-with urllib.request.urlopen(req, timeout=float(timeout)) as r:
+with open_url(req, timeout=float(timeout)) as r:
     reply = json.load(r)
 wall = time.monotonic() - t0
 text = reply["choices"][0]["message"].get("content") or ""

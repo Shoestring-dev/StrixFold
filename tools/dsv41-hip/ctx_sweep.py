@@ -16,7 +16,7 @@ import time
 import urllib.request
 import uuid
 
-from bench_stream import key_headers
+from bench_stream import key_headers, open_url
 
 TASK = ("Ignore the code above for this task. Write a Python class implementing an LRU cache with get/put in O(1), "
         "with type hints and a short usage example.")
@@ -41,7 +41,7 @@ def run(url, name, prompt, draft):
     t0 = time.monotonic()
     first = last = None
     rid, usage = None, None
-    with urllib.request.urlopen(req, timeout=1800) as r:
+    with open_url(req, timeout=1800) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:") or line[5:].strip() == "[DONE]":

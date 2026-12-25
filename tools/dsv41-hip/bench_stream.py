@@ -38,6 +38,15 @@ def key_headers(var="API_KEY_FILE"):
     raise SystemExit(f"the file {var} names has no key in it (value not shown)")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # the 3xx answer is then an HTTPError
+
+
+# urllib sends the Authorization header to the proxy of $http_proxy, also for 127.0.0.1, and on to where a redirect points
+open_url = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open
+
+
 def prefill_prompt(repeat):
     return "The quick brown fox jumps over the lazy dog. " * repeat + "How many times did the fox jump? Answer in one short sentence."
 
@@ -49,7 +58,7 @@ def run(url, name, prompt, max_tokens, timeout):
     t0 = time.monotonic()
     first = last = None
     events, text, usage = 0, [], None
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with open_url(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -93,7 +102,7 @@ def main():
     summary = {"cases": [{k: v for k, v in r.items() if k not in ("reply", "usage")} for r in recs],
                "uptime": open("/proc/loadavg").read().strip()}
     try:
-        metrics = urllib.request.urlopen(urllib.request.Request(url + "/metrics", headers=key_headers()), timeout=10).read().decode()
+        metrics = open_url(urllib.request.Request(url + "/metrics", headers=key_headers()), timeout=10).read().decode()
     except Exception as e:
         metrics = f"unavailable: {e}"
     json.dump({**summary, "cases_full": recs, "metrics": metrics}, open(out, "w"), indent=1)

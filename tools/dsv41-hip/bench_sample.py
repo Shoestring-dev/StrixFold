@@ -25,7 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from bench_stream import key_headers
+from bench_stream import key_headers, open_url
 
 if sys.version_info < (3, 11):
     sys.exit(f"Python 3.11+ is required (this is {sys.version.split()[0]}); "
@@ -72,7 +72,7 @@ def stream(base: str, model: str, item: dict, tokens: int, temperature: float, t
     first = last = None
     usage = None
     text = []
-    with urllib.request.urlopen(req, timeout=900) as resp:
+    with open_url(req, timeout=900) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if not line.startswith("data:") or line == "data: [DONE]":

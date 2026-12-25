@@ -58,6 +58,15 @@ class LookError(Exception):
     """A server or an image that can't be used; main() prints it without a traceback."""
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+# a request with a key goes to its server alone: no proxy from the environment, no redirect followed
+open_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open
+
+
 def post(base, body, key=None, timeout=300):
     url = base.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -65,7 +74,7 @@ def post(base, body, key=None, timeout=300):
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with (open_direct if key else urllib.request.urlopen)(req, timeout=timeout) as r:
             return json.load(r)["choices"][0]["message"]
     except urllib.error.HTTPError as e:
         raise LookError(f"{url}: HTTP {e.code}: {e.read().decode('utf-8', 'replace').strip()[:2000]}") from None

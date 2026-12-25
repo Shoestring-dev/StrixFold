@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The clients in this folder, qual/ and struct/ send the key of the file API_KEY_FILE names, and none without it.
+"""The clients in this folder, qual/ and struct/ send the key of the file API_KEY_FILE names, and none without it. No
+client gives the key to a proxy or to where a redirect points (../look/look_at_image.py, which takes --key, included).
 qual_lib.sh passes node0 the file's path, never the key, and changes no command when no key is set. No server, no GPU,
 no second box: a local HTTP server records the headers, and `ssh node0` is a stub that runs its command here.
 Run: python3 test_client_keys.py (Python 3.11 or later, for bench_sample.py)."""
@@ -19,7 +20,7 @@ import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
-sys.path[:0] = [str(HERE), str(HERE / "qual"), str(HERE / "struct")]
+sys.path[:0] = [str(HERE), str(HERE / "qual"), str(HERE / "struct"), str(HERE.parent / "look")]
 KEY = "made-up-test-key"
 
 
@@ -39,6 +40,37 @@ class Refuse(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class Elsewhere(http.server.BaseHTTPRequestHandler):
+    """A stand-in for a proxy, and for where a redirect points: records every request that reaches it."""
+    seen = []
+
+    def do_GET(self):
+        Elsewhere.seen.append((self.path, self.headers["Authorization"]))
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_CONNECT = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+class Redirect(Refuse):
+    """Records like Refuse, and answers with a redirect to Elsewhere."""
+    to = ""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        Refuse.seen.append(self.headers["Authorization"])
+        self.send_response(302)
+        self.send_header("Location", Redirect.to + self.path)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST
 
 
 class Answer(Refuse):
@@ -104,6 +136,8 @@ class ClientKeys(unittest.TestCase):
         say = [{"role": "user", "content": "x"}]
         return {
             "bench_stream": lambda: module("bench_stream").run(self.url, "m", "x", 1, 10),
+            "bench_stream metrics": command("bench_stream", "m", "code", "1", "1", "10", str(self.home / "bench.json")),
+            "look_at_image": lambda: module("look_at_image").post(self.url, {}, os.environ.get("API_KEY_FILE") and KEY),
             "ctx_sweep": lambda: module("ctx_sweep").run(self.url, "m", "x", True),
             "bench_sample": command("bench_sample", "m", "--reps", "1"),
             "benchmark": lambda: module("benchmark").post("/v1/tokenize", {}),
@@ -156,12 +190,55 @@ class ClientKeys(unittest.TestCase):
                            ("http://box:1", "http://box.example:1", False), ("http://box", "https://box", False), ("http://box:1", "http://box:1@other:1", False)):
             self.assertEqual(bench.address(a) == bench.address(b), same, (a, b))
 
+    def elsewhere(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        Elsewhere.seen = []
+        return f"http://127.0.0.1:{s.server_port}"
+
+    def proxied(self):
+        """The environment with every proxy variable naming Elsewhere, and no exception to them."""
+        env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+        return env | dict.fromkeys(("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"), self.elsewhere(Elsewhere))
+
+    # http.client, which qual/ and struct/ use, reads no proxy variable and follows no redirect; they are run here all the same
+    def test_no_client_uses_a_proxy(self):
+        with unittest.mock.patch.dict(os.environ, self.proxied(), clear=True):
+            for name, call in self.clients().items():
+                with self.subTest(name):
+                    self.assertEqual(set(self.sent(call, self.home / "keys")), {f"Bearer {KEY}"})
+                    self.assertEqual(Elsewhere.seen, [])
+
+    def test_no_client_follows_a_redirect(self):
+        Redirect.to = self.elsewhere(Elsewhere)
+        with unittest.mock.patch.object(ClientKeys, "url", self.elsewhere(Redirect)):
+            for name, call in self.clients().items():
+                with self.subTest(name):
+                    self.assertEqual(set(self.sent(call, self.home / "keys")), {f"Bearer {KEY}"})
+                    self.assertEqual(Elsewhere.seen, [])
+
+    def test_qual_libs_curl_uses_no_proxy_and_follows_no_redirect(self):
+        Redirect.to = self.elsewhere(Elsewhere)
+        url = self.elsewhere(Redirect)
+        node0 = self.home / "node0"
+        node0.mkdir(exist_ok=True)
+        self.addCleanup((node0 / ".curlrc").unlink)
+        (node0 / ".curlrc").write_text(f"location-trusted\nproxy = {Redirect.to}\n")
+        Refuse.seen = []
+        with unittest.mock.patch.dict(os.environ, self.proxied(), clear=True):
+            self.lib("API_KEY_FILE='$HOME/k'", f'ssh -n node0 "$QCURL -s {url}/metrics" >/dev/null')
+        self.assertEqual(Refuse.seen, [f"Bearer {KEY}"])
+        self.assertEqual(Elsewhere.seen, [])
+
     def test_no_client_here_is_forgotten(self):
         for f in [*HERE.glob("*.py"), *HERE.glob("qual/*.py"), *HERE.glob("struct/*.py")]:
             text = f.read_text(encoding="utf-8")
             if not f.name.startswith("test_") and "/v1/" in text and ("http.client" in text or "urllib.request" in text):
                 self.assertTrue("key_headers" in text or "Authorization" in text,
                                 f"{f.name} asks the server and can send no key: add bench_stream.py's key_headers()")
+                self.assertFalse("key_headers" in text and "urlopen(" in text, f"{f.name} sends the key: use bench_stream.py's open_url()")
 
     def lib(self, key_line, script):
         """qual_lib.sh's ql_init on a configuration ending in key_line, then `script`; ssh and scp run on this machine."""
