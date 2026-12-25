@@ -11,7 +11,7 @@ projections' outputs (dense.hip's edit); the dense copies read 3.3x the EXL3 byt
 
 This reads only those tensors: the 54 BF16 weights of the fine-tune and the same projections' EXL3 parts of the pack
 (~3.8 GB, by HTTP ranges from Hugging Face, or from local folders), decodes the EXL3 (mul1 codebook, as
-docs/recipes/exl3.md writes it down), fits r, alpha and g, and refuses a projection whose fit is not within 1.5x of
+docs/upstream/recipes/exl3.md writes it down), fits r, alpha and g, and refuses a projection whose fit is not within 1.5x of
 the BF16 rounding floor (a weight that is not such an edit), a block with only one of the two dense, and any other
 weight the fine-tune stores dense where the pack has EXL3 parts. The file's metadata names the base pack, which
 serve_lib.sh checks against the bundle's. It prints each projection's fit and the file's sha256 (serve.conf

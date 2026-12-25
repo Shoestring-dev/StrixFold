@@ -26,7 +26,7 @@ unchanged; NOTICE gains one section at its end.
 | `docs/COMMUNITY-RESULTS.md`, `.github/ISSUE_TEMPLATE/` | Results from other people's hardware, and the issue form that collects them |
 | `docs/DEEPSEEK-1214.md`, `tools/dsv41-hip/locks/`, `tools/dsv41-hip/assets/nixlab-1214-31507125/`, `tools/dsv41-hip/assets/nixlab-1214-307f7d7c/`, `tools/dsv41-hip/assets/libertai-1214-1968c029/` | DeepSeek-V4.1-Flash-1214: nixlab's and LibertAI's EXL3 packs' checkpoint locks (`TFP_INPUT_LOCK`) and the setup guide |
 | `tools/m5-usb4/` | The Bosgame M5's optional USB4 host-to-host setting: a kernel module (GPL-2.0, its text in `COPYING`), a script and a service |
-| `README.md`, `CHANGES.md` | This fork's README and this file. Upstream's README moved to `docs/UPSTREAM-README.md`. |
+| `README.md`, `CHANGES.md`, `docs/README.md` | This fork's README, this file and the index of the documents |
 
 ## Modified upstream files
 
@@ -37,6 +37,11 @@ unchanged; NOTICE gains one section at its end.
 | `zig/src/families/dsv41/*.zig` (42 files) | The family runs on HIP as well as CUDA: weights, prompt and decode paths, sampling, drafting, checkpoints and the two-box link |
 | `zig/src/native/cuda.zig` | The CUDA entry point uses the shared GPU layer |
 | `zig/src/server/*.zig` (9 files) | Reply parity with the official DeepSeek encoder and parser on this backend, and server settings for two-box serving |
+
+TensorFold's own documents are in `docs/upstream/`, with an index: its README (`UPSTREAM-README.md`), `RUNBOOK.md`,
+`ZIG-PREVIEW.md`, `RELEASE-NOTES-1.0.0.md` and `CHANGELOG.md`, moved from the root, and `vision.md`, `control.md`,
+`speed-up-mode.md`, `n-link-speed-up.md`, `quantization.md` and `recipes/`, moved from `docs/`. Only their links
+changed, and `vision.md` has a note on this fork's image limits. `docs/api.md` stays in `docs/`: this fork extends it.
 
 The exact diff against upstream is `git diff 3ff3b2ac..main`.
 

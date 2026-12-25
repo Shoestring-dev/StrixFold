@@ -92,6 +92,8 @@ lists each and what to watch for.
    boxes and has the lines to give the tool.
 3. **Check your downloads** with `tools/strixfold/doctor.py`.
 
+Every guide and reference page is listed in [docs/README.md](docs/README.md).
+
 StrixFold is built for systemd distributions. Void Linux with runit works too, as a worked example rather than a
 supported platform: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md).
 
@@ -170,4 +172,5 @@ News and releases are also posted on X as [@Shoestring_Dev](https://x.com/Shoest
 Apache-2.0, as upstream. TensorFold is by Ash Hart and the TensorFold contributors. The DeepSeek-V4.1 family this
 builds on is by Bertholomus AI (Albert Lee). The EXL3 weight format follows ExLlamaV3 (MIT), credited in the kernel
 files. Upstream's LICENSE and notices are unchanged; this fork's changes are listed in [CHANGES.md](CHANGES.md) and
-the NOTICE file. Upstream's own README is kept at [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
+the NOTICE file. TensorFold's own README
+and documents are kept in [docs/upstream/](docs/upstream/README.md).

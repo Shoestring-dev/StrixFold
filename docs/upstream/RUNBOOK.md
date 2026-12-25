@@ -1,7 +1,7 @@
 # Installation runbook
 
 TensorFold 1.0.0 runs from a native executable.
-Choose a qualified model and platform from [README.md](README.md#qualified-models), then keep its complete checkpoint outside the source checkout.
+Choose a qualified model and platform from [README.md](UPSTREAM-README.md#qualified-models), then keep its complete checkpoint outside the source checkout.
 The model directory needs configuration, tokenizer, chat template and weight files.
 An existing complete Hugging Face cache also works.
 
@@ -54,7 +54,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 Use `http://127.0.0.1:8080/v1` as the OpenAI client base URL.
 For streaming, add `"stream": true` to the request.
 The native server also has `/v1/responses` and Anthropic `/v1/messages` routes.
-Serve flags and request overrides are described in [README.md](README.md#serve-flags).
+Serve flags and request overrides are described in [README.md](UPSTREAM-README.md#serve-flags).
 
 ## Linux and CUDA
 
@@ -84,7 +84,7 @@ TENSORFOLD_CUDA_KERNELS=/path/to/qualified/sm121 \
 ```
 
 When the assets are bundled, use the same serve command without the environment override.
-Sampled seeds, `top_k: 0` and CUDA device/pinned-memory reporting have known 1.0.0 gaps; see [release notes](RELEASE-NOTES-1.0.0.md#cuda-limits-in-100).
+Sampled seeds, `top_k: 0` and CUDA device/pinned-memory reporting have known 1.0.0 gaps; see [release notes](RELEASE-NOTES-1.0.0.md#cuda-in-100).
 Archives whose names contain `host-only` are CPU verification artifacts and cannot serve CUDA inference.
 
 ## Flash Next and paired Metal serving
@@ -112,7 +112,7 @@ bin/tensorfold-native serve "$HOME/models/glm-5.3-flash" \
 
 Run each command on its own Mac and send requests to rank 0.
 Each settings file names `rank`, `library` and `links`; each link names its peer, RDMA device, interface/address, ports and link name.
-[Speed-up settings](docs/speed-up-mode.md#5-write-the-settings-files) has the schema and link setup.
+[Speed-up settings](speed-up-mode.md#5-write-the-settings-files) has the schema and link setup.
 The older recording command in that guide is a diagnostic path; ordinary 1.0.0 loading uses the direct-checkpoint command above.
 
 ## Access, context and updates

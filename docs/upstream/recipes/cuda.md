@@ -1,10 +1,10 @@
 # CUDA implementation
 
 CUDA families read supported checkpoints through PyTorch loaders and execute family-specific Triton and
-CUDA kernels. Use the [runbook](../../RUNBOOK.md#nvidia-gpus) for the container and two-rank setup.
+CUDA kernels. Use the [runbook](https://github.com/ashhart/TensorFold/blob/v0.6.6/RUNBOOK.md#nvidia-gpus) for the container and two-rank setup.
 
 Native Windows is experimental, one GPU a process and not yet run on Windows hardware: see the
-[runbook](../../RUNBOOK.md#windows-with-an-nvidia-card).
+[runbook](https://github.com/ashhart/TensorFold/blob/v0.6.6/RUNBOOK.md#windows-with-an-nvidia-card).
 
 | Family | CUDA execution |
 | --- | --- |

@@ -48,7 +48,7 @@ quality comparisons are TBD [release-0.3.5].
 
 On CUDA the 27B serves NVFP4 and EXL3 checkpoints, and the MLX 4-bit checkpoint as the portable option: the same
 files a Mac serves, and the only format two ranks read. `tensorfold serve` loads the checkpoint you name; it picks
-none by itself. Use the [CUDA container setup](../../RUNBOOK.md#dgx-spark) for any of them. Prompts take bf16
+none by itself. Use the [CUDA container setup](https://github.com/ashhart/TensorFold/blob/v0.6.6/RUNBOOK.md#nvidia-gpus) for any of them. Prompts take bf16
 activations by default; what that costs against the FP8 prompt path (`--prefill-fp8`) depends on the format
 ([prompt precision](cuda.md#prompt-precision)):
 
@@ -144,7 +144,7 @@ tensorfold serve TensorFold/Qwen3.8-27B-MLX-4bit --tp 2 --rank 0 --master 192.0.
 The verify matmul fixes reduction order by weight shape. Tree attention reads only committed keys and the
 node's own path; recurrent commits replay that path. Two-rank reductions gather fp32 partials and add in
 rank order. Each rank count has its own serial reference. See the
-[CUDA kernel map](../../src/tensorfold/families/qwen3_5/cuda/README.md).
+[CUDA kernel map](https://github.com/ashhart/TensorFold/blob/v0.6.6/src/tensorfold/families/qwen3_5/cuda/README.md).
 
 ### Concurrent requests
 
@@ -168,7 +168,7 @@ serves 147.5 and 112.0 tok/s. `tools/shared_prefix_prompts.py` builds the worklo
 
 With `pip install 'tensorfold[grammar]'` (xgrammar), serving on one or two GPUs enforces `response_format` and the
 `guided_*` fields: drafts the grammar rejects are cut and rows are masked by their paths' grammar before sampling, so
-drafted, serial and concurrent replies stay equal. See [the API reference](../api.md#structured-output).
+drafted, serial and concurrent replies stay equal. See [the API reference](../../api.md#structured-output).
 
 ### Historical public-fixture results
 

@@ -33,7 +33,7 @@ cuts, so cold and resumed prompts use the same chunks; templates without markers
 CUDA reads this model's MLX 4-bit checkpoint only; NVFP4 and EXL3 exports of it are not read yet. Its prompt matmuls
 have no FP8 kernel, so prompt precision does not change and `--prefill-fp8` is refused.
 
-Use the [CUDA container setup](../../RUNBOOK.md#nvidia-gpus). One or two ranks are supported.
+Use the [CUDA container setup](https://github.com/ashhart/TensorFold/blob/v0.6.6/RUNBOOK.md#nvidia-gpus). One or two ranks are supported.
 Pull the checkpoint on each rank and start rank 1 first:
 
 ```bash
