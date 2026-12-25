@@ -10,11 +10,13 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 /// One request on a fake family through the host's own `serve`, which reads the settings from the environment.
 const Reply = struct {
     tokens: std.ArrayList(u32) = .empty,
+    telemetry: std.ArrayList(u8) = .empty,
     drafted: u64 = 0,
     done: std.atomic.Value(bool) = .init(false),
 
     fn deinit(r: *Reply) void {
         r.tokens.deinit(std.testing.allocator);
+        r.telemetry.deinit(std.testing.allocator);
     }
 
     fn release(_: *anyopaque) void {}
@@ -25,6 +27,7 @@ const Reply = struct {
             .tokens => |t| r.tokens.appendSlice(std.testing.allocator, t) catch {},
             .finished => |f| {
                 r.drafted = f.stats.drafted;
+                r.telemetry.appendSlice(std.testing.allocator, f.stats.telemetry_json) catch {};
                 r.done.store(true, .release);
             },
             else => {},
@@ -67,4 +70,29 @@ test "COPY_MATCH from its variable to the copier: the same reply, copies from 8 
     try std.testing.expectEqual(replies[0].drafted, replies[1].drafted);
     try std.testing.expect(replies[0].drafted > replies[2].drafted and replies[2].drafted > 0);
     try std.testing.expectEqual(@as(u64, 0), replies[3].drafted);
+}
+
+test "COPY_TAIL from its variable to the reply's counts, through this host's table" {
+    const gpa = std.testing.allocator;
+    const Sure = struct {
+        fn of(_: *anyopaque, _: *lanes.Stream, out: []f64) void {
+            for (out, 0..) |*o, j| o.* = 0.99 - 0.01 * @as(f64, @floatFromInt(j));
+        }
+    };
+    const Said = struct { tail_found: u64, tail_rounds: u64, tail_rows: u64, tail_kept: u64 };
+    var replies: [2]Reply = @splat(.{});
+    defer for (&replies) |*r| r.deinit();
+    defer _ = unsetenv("TF_LANES_COPY_TAIL");
+    for (&replies, [_][*:0]const u8{ "0", "5" }) |*r, v| { // COPY_MATCH as it is by default
+        _ = setenv("TF_LANES_COPY_TAIL", v, 1);
+        var target: lanes.fake.Fake = .{ .gpa = gpa, .cycle_after = 20, .probe_prompt = 11, .pattern = &.{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 }, .wrong_every = 17, .chance = Sure.of, .chance_ctx = r };
+        defer target.deinit();
+        try r.get(&target, true);
+    }
+    try std.testing.expectEqualSlices(u32, replies[0].tokens.items, replies[1].tokens.items);
+    try std.testing.expectEqual(@as(usize, 0), replies[0].telemetry.items.len);
+    const said = try std.json.parseFromSlice(Said, gpa, replies[1].telemetry.items, .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    const n = said.value;
+    try std.testing.expect(n.tail_found >= n.tail_rounds and n.tail_rounds > 0 and n.tail_rows >= n.tail_kept and n.tail_kept > 0);
 }
