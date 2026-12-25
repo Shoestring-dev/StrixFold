@@ -130,6 +130,9 @@ serve_load() {
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
   INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
   case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
+  DRAFT_PREFETCH=${DRAFT_PREFETCH:-0}
+  case $DRAFT_PREFETCH in 0|1|2) ;; *) die "DRAFT_PREFETCH must be 0, 1 or 2, not $DRAFT_PREFETCH";; esac
+  [ "$DRAFT_PREFETCH" = 0 ] || [ "$L2_PREFETCH" = 1 ] || die "DRAFT_PREFETCH=$DRAFT_PREFETCH needs L2_PREFETCH=1: it forks onto the rounds' prefetch stream"
   DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
   case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
   [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
@@ -382,6 +385,8 @@ serve_env() {
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
   if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
+  # the drafter pass's weight prefetch, each rank its own (it writes nothing: not in the handshake)
+  if [ "$DRAFT_PREFETCH" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_PREFETCH="$DRAFT_PREFETCH"); fi
   # the drafter's head on the rows its steps read, both ranks (1 changes no gather; check's are in the handshake's plan)
   if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
   # the drafter's confidences from aux.draft_conf, each rank its own (hipBLAS's bits: not in the handshake)
