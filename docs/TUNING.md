@@ -19,6 +19,20 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   At MTU 1500 a striped 2,048-row prompt chunk went from 942 ms to 512 ms, and DwarfStar's prompt reading rose 13%
   (from 264 and 255 tok/s to 292 and 296 at 8,159 tokens). Set it on both boxes' network profiles so it survives a
   reboot.
+- **A fast link can still lose packets.** With AMD's host-to-host setting on, a pair of Minisforum MS-S1 MAXes (Linux
+  7.2.7, MTU 1500) lost 582–975 of every million packets with both cables busy both ways. `thunderbolt_net` uses rings of
+  256 frames. With 1,024 these counts stayed at 0 in seven 6-second runs (one of them limited to 22 Gb/s), and a cable
+  carried 22.7 Gb/s each way on average instead of 18.3. With the small ring at 16 Gb/s a cable nothing was
+  lost either, so a slower link has no use for this. To see whether you lose packets, compare the counts before and
+  after some traffic, on both boxes:
+
+  ```bash
+  grep . /sys/class/net/thunderbolt*/statistics/rx_{missed,length}_errors
+  ```
+
+  The size is fixed in the driver. [tbnet-ring](https://github.com/dturini12/tbnet-ring) has the one-line patch
+  and scripts to build, install and undo it. It is optional and tested only on that pair, and you build it again after
+  every kernel update. What it does to StrixFold's own speed isn't measured.
 - **Split the traffic over both cables.** A second proxy thread and a 16 KiB stripe (`COLL_PROXY_STRIPE_KIB=16`) gave
   one chat +6.6% and four chats +8.9%, with identical output.
 - **Both directions share the bandwidth.** Expect about 44.5 Gb/s in total, both directions together, not twice the
