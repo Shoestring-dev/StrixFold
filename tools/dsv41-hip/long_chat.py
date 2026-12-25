@@ -11,10 +11,12 @@ with a key, and every fifth turn asks for an earlier part's key. A turn is wrong
       --only 7:26 7:31 7:36
   python3 tools/dsv41-hip/long_chat.py compare base.jsonl keep.jsonl nodraft.jsonl
 
---history: what the prompt holds of the earlier turns' thinking. Every request sends it back as reasoning_content. drop:
-the server's default, DeepSeek's own rule for a chat without tools. keep: the first message carries "tools": [{}], which
-the chat template never writes out but which makes it keep all thinking, as in a chat with tools; the run stops if the
-server's /tokenize shows it did not.
+--history: what the prompt holds of the earlier turns' thinking. Every request sends it back as reasoning_content, and
+the setting is in the request, so one server start covers all three. drop: nothing is sent, the server's default and
+DeepSeek's own rule for a chat without tools. keep: chat_template_kwargs {"drop_thinking": false}, for a server and a
+chat template that know it. tools: the first message carries "tools": [{}], which the template never writes out but
+which makes it keep all thinking, as in a chat with tools; it needs neither. keep and tools stop if the
+server's /tokenize shows the thinking is not in the prompt.
 --from FILE: every turn's history holds FILE's replies, not this run's, so two servers get the same prompts, turn by
 turn. Without it a run's own replies are its history, and two runs' prompts part at the first differing reply.
 
@@ -82,13 +84,15 @@ def call(url, body=None, timeout=3600):
 def ask(args, model, messages):
     """The reply to `messages`: content, reasoning, finish, and what the server says about it."""
     chat = {"messages": messages, "reasoning_effort": args.effort}
-    if args.history == "keep":
-        plain, chat = chat, {**chat, "messages": [{**messages[0], "tools": [{}]}, *messages[1:]]}
+    if args.history != "drop":
+        plain = chat
+        chat = {**plain, "chat_template_kwargs": {"drop_thinking": False}} if args.history == "keep" else \
+            {**plain, "messages": [{**messages[0], "tools": [{}]}, *messages[1:]]}
         if any(m.get("reasoning_content") for m in messages):
             kept, dropped = (call(args.base + "/tokenize", c)["count"] for c in (chat, plain))
             if kept <= dropped:
-                sys.exit(f"--history keep: the prompt is {kept} tokens with the earlier thinking, {dropped} without, "
-                         "so this server's template does not keep it")
+                sys.exit(f"--history {args.history}: the prompt is {kept} tokens, {dropped} without the setting, so "
+                         "this server does not keep the earlier thinking")
     body = {**chat, "model": model, "max_tokens": args.max_tokens, "temperature": args.temperature}
     if args.temperature > 0:
         body.update(seed=args.sample_seed, top_k=20)
@@ -238,7 +242,7 @@ def main(argv=None):
     r.add_argument("out")
     r.add_argument("--label", default="")
     r.add_argument("--model", help="default: the server's first")
-    r.add_argument("--history", choices=("drop", "keep"), default="drop")
+    r.add_argument("--history", choices=("drop", "keep", "tools"), default="drop")
     r.add_argument("--effort", choices=("low", "high", "max"), default="high")
     r.add_argument("--seeds", type=int, nargs="+", default=[7, 0, 11])
     r.add_argument("--turns", type=int, default=39)

@@ -27,7 +27,7 @@ class Server(BaseHTTPRequestHandler):
     thinking is not in the prompt, issue #134's failure."""
     chats = []
     fail_at = None
-    keeps = True
+    keeps = ("keep", "tools")  # the settings this server knows
 
     def log_message(self, *_):
         pass
@@ -43,8 +43,10 @@ class Server(BaseHTTPRequestHandler):
         self.send({"data": [{"id": "stand-in"}]})
 
     def do_POST(self):
-        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
-        kept = Server.keeps and any(m.get("tools") for m in messages)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = body["messages"]
+        kept = "tools" in Server.keeps and any(m.get("tools") for m in messages) or \
+            "keep" in Server.keeps and body.get("chat_template_kwargs") == {"drop_thinking": False}
         size = sum(len(m["content"]) + len(m.get("reasoning_content", "") if kept else "") for m in messages)
         if self.path == "/tokenize":
             return self.send({"count": size})
@@ -66,7 +68,7 @@ class Server(BaseHTTPRequestHandler):
 
 class LongChat(unittest.TestCase):
     def setUp(self):
-        Server.chats, Server.fail_at, Server.keeps = [], None, True
+        Server.chats, Server.fail_at, Server.keeps = [], None, ("keep", "tools")
         server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -97,8 +99,11 @@ class LongChat(unittest.TestCase):
     def test_dropped_thinking_fails_after_a_recall_and_kept_does_not(self):
         path, _, drop = self.run_chat("drop.jsonl", "--label", "base")
         kept, _, keep = self.run_chat("keep.jsonl", "--history", "keep", "--label", "kept")
+        self.assertFalse(any(m.get("tools") for chat in Server.chats for m in chat))
+        _, _, marked = self.run_chat("tools.jsonl", "--history", "tools")
         self.assertEqual(self.wrong(drop), {6: "stale", 11: "stale"})
         self.assertEqual(self.wrong(keep), {})
+        self.assertEqual(self.wrong(marked), {})
         self.assertEqual({m["reasoning_content"] for chat in Server.chats for m in chat[1::2]}, {"Some thought."})
         text = self.run_tool("compare", path, kept)
         self.assertRegex(text, r"base +drop +high +2/12 +2 +0 +0 ")
@@ -133,9 +138,10 @@ class LongChat(unittest.TestCase):
         self.assertEqual(Server.chats[1][11]["content"], first[(7, 6)]["content"])
 
     def test_a_server_that_does_not_keep_the_thinking_is_refused(self):
-        Server.keeps = False
-        with self.assertRaisesRegex(SystemExit, "does not keep it"):
+        Server.keeps = ("tools",)  # main at e7495f52: the switch is not read
+        with self.assertRaisesRegex(SystemExit, "--history keep: .* does not keep the earlier thinking"):
             self.run_chat("keep.jsonl", "--history", "keep")
+        self.assertEqual(len(self.run_chat("tools.jsonl", "--history", "tools")[2]), 12)
 
     def test_the_servers_settings_are_kept_without_paths_addresses_and_keys(self):
         conf = self.dir / "resolved.json"
