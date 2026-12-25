@@ -449,6 +449,10 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_DRAFT_HEAD_ROWS is 0, or on a HIP build 1 or check", .{});
             return err;
         };
+        const draft_prefetch = draft.PrefetchMode.parse(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null, gpu.backend == .hip) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_PREFETCH is 0, or on a HIP build 1 or 2", .{});
+            return err;
+        };
         const draft_conf = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DRAFT_CONF")) |v| std.mem.span(v) else null);
         // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2; elsewhere the full gather is the only path)
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
@@ -698,6 +702,10 @@ pub const Model = struct {
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
             try m.dr.?.useHeadRows(m.draft_head, m.streams);
             try m.dr.?.useConfKernel(&m.eng, &m.arena, draft_conf);
+            m.dr.?.usePrefetch(&m.eng, &m.rd, draft_prefetch) catch |err| {
+                std.log.err("dsv41: TF_DS_DRAFT_PREFETCH needs TF_DS_L2_PREFETCH=1 (rank 1: --prefetch 1) on TP2", .{});
+                return err;
+            };
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;

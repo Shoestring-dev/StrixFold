@@ -144,6 +144,12 @@ cheaper. Each is off by default, and the replies stay the same.
   From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
   `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
   five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
+- **`DRAFT_PREFETCH=2` loads the pass's weights ahead of use.** `L2_PREFETCH=1` makes the decode rounds read the next
+  kernels' weights into the 32 MB memory-side cache while they wait for the other box. `DRAFT_PREFETCH` does the same in
+  the drafter pass: 1 under each stage's two exchanges, 2 also ahead of each stage's two output matrices. It needs
+  `L2_PREFETCH=1` and is refused without it. On two MS-S1 MAXes (1214 pack), going from 1 to 2 took a pass from 4.50 to
+  4.35 ms. That is 0.148 ms, from one start of each, so take it as a hint. The gain of 1 over 0 may be zero: we have no
+  figure for it. The prefetch only reads, so it can't change a result.
 
 ## Prompt reading and the drive
 
