@@ -95,6 +95,8 @@ serve_load() {
   case $RATE_BLEND in 0|1) ;; *) die "RATE_BLEND must be 0 or 1, not $RATE_BLEND";; esac
   COPY_MATCH=${COPY_MATCH:-8}
   [[ $COPY_MATCH =~ ^([4-9]|[1-5][0-9]|6[0-4]|off)$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off, not $COPY_MATCH"
+  COPY_TAIL=${COPY_TAIL:-0}
+  [[ $COPY_TAIL =~ ^[0-5]$ ]] || die "COPY_TAIL must be 0 to 5 copied rows, not $COPY_TAIL"
   FILL_SLICE_MS=${FILL_SLICE_MS:-0}
   [[ $FILL_SLICE_MS =~ ^[0-9]{1,6}$ ]] || die "FILL_SLICE_MS must be a whole number of ms up to 999999 (0: whole prompt passes)"
   [[ ${QUEUE_MAX:-} =~ ^([0-9]{1,6}|off)?$ ]] || die "QUEUE_MAX must be empty, a whole number of requests up to 999999, or off"
@@ -324,6 +326,7 @@ serve_env() {
   [ "$RANK" = 0 ] && [ "$KEEP_DRAFTS" = 1 ] && SERVE_ENV+=(TF_LANES_KEEP_DRAFTS=1)
   [ "$RANK" = 0 ] && [ "$RATE_BLEND" = 1 ] && SERVE_ENV+=(TF_LANES_RATE_BLEND=1)
   [ "$RANK" = 0 ] && [ "$COPY_MATCH" != 8 ] && SERVE_ENV+=(TF_LANES_COPY_MATCH="$COPY_MATCH")
+  [ "$RANK" = 0 ] && [ "$COPY_TAIL" != 0 ] && SERVE_ENV+=(TF_LANES_COPY_TAIL="$COPY_TAIL")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")

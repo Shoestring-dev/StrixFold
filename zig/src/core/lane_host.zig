@@ -380,6 +380,7 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         job.freeKey();
         const s = &job.stream;
+        if (job.started) h.noteTails(s);
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
@@ -387,6 +388,21 @@ pub const LaneHost = struct {
             job.proposer.deinit();
         }
         h.gpa.destroy(job);
+    }
+
+    /// With COPY_TAIL set, the reply's telemetry also has its tails' counts (stream.Tails).
+    fn noteTails(h: *LaneHost, s: *lanes.Stream) void {
+        if (h.core.cfg.copy_tail == 0) return;
+        const t = &s.tails;
+        var text: [160]u8 = undefined;
+        const own = std.fmt.bufPrint(&text, "\"tail_found\": {d}, \"tail_rounds\": {d}, \"tail_rows\": {d}, \"tail_kept\": {d}}}", .{ t.found, t.rounds, t.rows, t.kept }) catch return;
+        // the backend's object, its last brace replaced; one of its own where the backend wrote none
+        const lead: []const u8 = if (s.telemetry_len > 2) ", " else "{";
+        const at = if (s.telemetry_len > 2) s.telemetry_len - 1 else 0;
+        if (at + lead.len + own.len > s.telemetry_buf.len) return;
+        @memcpy(s.telemetry_buf[at..][0..lead.len], lead);
+        @memcpy(s.telemetry_buf[at + lead.len ..][0..own.len], own);
+        s.telemetry_len = at + lead.len + own.len;
     }
 
     fn noteDecoded(h: *LaneHost, n: usize) void {
@@ -1004,3 +1020,4 @@ test { _ = @import("lane_host_cut_test.zig"); }
 test { _ = @import("lane_host_rounds_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
+test { _ = @import("lane_host_copy_test.zig"); }

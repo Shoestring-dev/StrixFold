@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Table = @import("table.zig").Table;
 const alloc = @import("allocate.zig");
 const Constants = @import("depth.zig").Constants;
+const copy_tail = @import("copy_tail.zig");
 
 pub const Cost = alloc.Cost;
 
@@ -68,6 +69,7 @@ pub const Config = struct {
     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
     mtp_step_ms: f64,
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+    copy_tail: u32 = 0, // COPY_TAIL: copied rows behind a stream's five drafts at most (copy_tail.zig); 0: no tails
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     k: Constants = .{},
 
@@ -149,6 +151,15 @@ pub const Config = struct {
         return c.rate_blend == on;
     }
 
+    /// COPY_TAIL, 0 to 5; above 0 no copy window opens. False, and no tails, without a head of five drafts and chances.
+    pub fn setCopyTail(c: *Config, v: []const u8) error{BadSetting}!bool {
+        if (v.len != 1 or v[0] < '0' or v[0] > '0' + copy_tail.most) return error.BadSetting;
+        const rows: u32 = v[0] - '0';
+        const can = c.family_mtp and c.node_probabilities and !c.speculate_early and !c.head_trees and c.fill_lanes == 0 and c.most_drafts == copy_tail.after;
+        c.copy_tail = if (can) rows else 0;
+        return can or rows == 0;
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -215,4 +226,23 @@ test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared 
     try std.testing.expect(!plain.setKeepDrafts(true) and !plain.keep_drafts);
     try std.testing.expect(!plain.setRateBlend(true) and !plain.rate_blend);
     try std.testing.expect(plain.setKeepDrafts(false) and plain.setRateBlend(false));
+}
+
+test "COPY_TAIL: 0 to 5, whatever COPY_MATCH is, only behind a head of five drafts with chances" {
+    const gpa = std.testing.allocator;
+    var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
+    var c = try Config.init(gpa, m, 16, 15);
+    defer c.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), c.copy_tail);
+    try std.testing.expect(try c.setCopyTail("3"));
+    for ([_][]const u8{ "", "6", "-1", "05", "off", "0,5" }) |v| try std.testing.expectError(error.BadSetting, c.setCopyTail(v));
+    try std.testing.expectEqual(@as(u32, 3), c.copy_tail); // a refused value changes nothing
+    try std.testing.expect(try c.setCopyTail("0"));
+    try std.testing.expectEqual(@as(u32, 0), c.copy_tail);
+    try std.testing.expectEqual(@as(i64, 8), c.enter_match); // COPY_MATCH's, as it was
+    m.drafts = 4;
+    var four = try Config.init(gpa, m, 16, 15);
+    defer four.deinit(gpa);
+    try std.testing.expect(!try four.setCopyTail("5"));
+    try std.testing.expectEqual(@as(u32, 0), four.copy_tail);
 }

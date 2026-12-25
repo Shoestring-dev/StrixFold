@@ -177,6 +177,14 @@ pub const Spec = struct {
     structure: ?Structure = null, // the grammar every reply token keeps to (a backend's draws enforce it)
 };
 
+/// What a request's copied tails did (copy_tail.zig).
+pub const Tails = struct {
+    found: u64 = 0, // rounds whose five drafts went on with an earlier text
+    rounds: u64 = 0, // of those, rounds that verified a tail
+    rows: u64 = 0, // the tails' rows
+    kept: u64 = 0, // rows that landed
+};
+
 pub const Stream = struct {
     id: []const u8,
     prompt_len: usize,
@@ -185,6 +193,7 @@ pub const Stream = struct {
     sampling: ?Sampling,
     drafts: bool,
     proposer: ?Proposer,
+    tails: Tails = .{}, // what its copied tails did (COPY_TAIL)
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
     think_budget: u32,

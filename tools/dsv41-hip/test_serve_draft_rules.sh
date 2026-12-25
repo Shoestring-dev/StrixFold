@@ -1,7 +1,8 @@
 #!/bin/bash
 # test_serve_draft_rules.sh: serve_lib.sh's keys for the drafts a round verifies. KEEP_DRAFTS and RATE_BLEND (empty, 0 or
 # 1): TF_LANES_KEEP_DRAFTS=1 and TF_LANES_RATE_BLEND=1 to rank 0 when on, nothing when off. COPY_MATCH
-# (empty, 4 to 64 or off): TF_LANES_COPY_MATCH to rank 0, nothing at 8. Host only: serve.conf with its paths at a scratch
+# (empty, 4 to 64 or off): TF_LANES_COPY_MATCH to rank 0, nothing at 8. COPY_TAIL (empty, 0 to 5, beside any
+# COPY_MATCH): TF_LANES_COPY_TAIL to rank 0, nothing at 0. Host only: serve.conf with its paths at a scratch
 # deploy (DEPLOY.json and sparse RoPE tables), resolved by serve_load + serve_env (+ rank 1's argv) in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_rules.sh (exit 0 when every case passes).
 set -u
@@ -70,6 +71,16 @@ for v in 4 16 64 off; do
   check "$key=$v leaves rank 1 alone" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 1 "$key=$v"
 done
 for v in 0 3 65 08 on 8,16; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 "$key=$v"; done
+
+key=COPY_TAIL
+check "$key is 0 by default and exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0
+check "a conf written before $key: nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "unset $key"
+for v in "" 0; do check "$key=$v exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "$key=$v"; done
+for v in 1 5; do check "$key=$v reaches rank 0" 0 "ENV TF_LANES_$key=$v" '' 0 "$key=$v"; done
+check "$key=5 leaves rank 1 alone" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 1 "$key=5"
+for v in 6 -1 05 off 0,5; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 "$key=$v"; done
+for v in 8 16 off; do check "$key=5 beside COPY_MATCH=$v" 0 "ENV TF_LANES_$key=5" '' 0 "COPY_MATCH=$v" "$key=5"; done
+check "$key=0 leaves COPY_MATCH as set" 0 'ENV TF_LANES_COPY_MATCH=16' "ENV TF_LANES_$key.*" 0 COPY_MATCH=16 "$key=0"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

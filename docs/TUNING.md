@@ -150,6 +150,16 @@ DeepSeek-V4.1-Flash-1214 pack.
   fewer copies, and those land more often; `off` turns copying off and leaves every round to the drafter.
   `COPY_MATCH=16` gave +3.67% on 12 turns with much copied text, one chat at a time. For ordinary traffic that works out
   to +1.49%, derived from the same runs and not timed. Several chats at once were not measured.
+- `COPY_TAIL=5` copies behind the drafter instead of in its place. When a round's five drafts go on with an earlier text
+  (8 matching tokens or more, the five included), up to five tokens that followed there join the same round. One chat's
+  rounds then have up to 6 + `COPY_TAIL` rows instead of 6, so 11 with `COPY_TAIL=5`. While it is above 0, no round
+  copies in the way `COPY_MATCH` sets; at 0, `COPY_MATCH` works as set. A token joins only where its modelled chance of
+  landing is 0.7 or more, from a table counted on our own coding sessions, so other work may gain less. With several
+  chats those rows then compete with the other chats' drafts at a price no higher than the fifth draft's own chance, so
+  a row below 0.7 can still be verified. Against `COPY_MATCH=16` it gave +3.40% on turns with much copied text, one chat
+  at a time; for ordinary traffic that works out to +1.2% to +1.8%, derived and not timed. The first round of each new
+  size after a start is slower, so warm the pair up before you time it. A reply's `speculative.proposer` counts the
+  tails: `tail_found`, `tail_rounds`, `tail_rows` and `tail_kept`.
 
 ## Prompt reading and the drive
 
