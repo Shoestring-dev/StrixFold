@@ -65,7 +65,7 @@ def main():
         ids = (tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True,
                  add_generation_prompt=True, enable_thinking=False) if fixture["kind"] == "chat" else tok.encode(text))
         cases.append((fixture["name"], np.array(ids, np.uint32)))
-    text = (ROOT / "CONTRIBUTING.md").read_text()
+    text = (ROOT / "docs/upstream/CONTRIBUTING.md").read_text().replace("](../../", "](")  # the text from before the file moved
     cases.append(("public-contribution-guide-512", np.array(tok.encode(text)[:512], np.uint32)))
     import prefill_cold
     text = prefill_cold.corpus()

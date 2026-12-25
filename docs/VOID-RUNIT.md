@@ -252,8 +252,9 @@ three runs; prompt reading is cold, a unique prompt per run so no kept state can
 | Prompt reading, 5,839 tokens | 1,423 tok/s | |
 | Prompt reading, 11,637 tokens | 1,462 tok/s | 1,543 tok/s at 11,594 |
 
-Cold prefill at the lengths `CONTRIBUTING.md` asks for, with `PROMPT_CACHE_GIB=0` and `PROMPT_DISK_GIB=0` on both
-boxes, exact token arrays, a unique prompt per run, three runs, median. `cached_tokens` was 0 on every run.
+Cold prefill at the lengths TensorFold's [CONTRIBUTING.md](upstream/CONTRIBUTING.md#performance-receipts) asks for,
+with `PROMPT_CACHE_GIB=0` and `PROMPT_DISK_GIB=0` on both boxes, exact token arrays, a unique prompt per run, three
+runs, median. `cached_tokens` was 0 on every run.
 
 | Prompt tokens | Cold prefill |
 |---|---:|

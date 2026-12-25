@@ -14,6 +14,7 @@ StrixFold started from. For current versions, see TensorFold's own repository.
 | [RUNBOOK.md](RUNBOOK.md) | Installing TensorFold 1.0.0 on macOS and Linux with CUDA |
 | [RELEASE-NOTES-1.0.0.md](RELEASE-NOTES-1.0.0.md), [CHANGELOG.md](CHANGELOG.md) | TensorFold's releases up to 1.0.2 |
 | [ZIG-PREVIEW.md](ZIG-PREVIEW.md) | The preview of the Zig engine |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute to TensorFold. StrixFold has [its own](../../CONTRIBUTING.md) |
 | [vision.md](vision.md) | Image input on MLX and CUDA |
 | [control.md](control.md) | The macOS service and dashboard |
 | [speed-up-mode.md](speed-up-mode.md), [n-link-speed-up.md](n-link-speed-up.md) | One model on two Macs |
