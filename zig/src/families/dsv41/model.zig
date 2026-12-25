@@ -267,6 +267,7 @@ pub const Model = struct {
     index_min_keys: usize = index_rows.default_min_keys,
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
+    draft_margin: bool = false, // TF_DS_DRAFT_MARGIN as this rank runs it (draft.marginMode; the handshake compares it)
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles by the top-k (HIP; same bits, not in the plan)
     engram_readahead: bool = false, // TF_DS_ENGRAM_READAHEAD: an Engram row's scale page asked for before its weight is read
@@ -496,6 +497,7 @@ pub const Model = struct {
         _ = try resolveCollFoldHcPre2();
         m.phase_timer = o.phase_timer;
         const race_parts = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_MARKOV_RACE_PARTS")) |v| std.mem.span(v) else null);
+        m.draft_margin = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_DRAFT_MARGIN")) |v| std.mem.span(v) else null);
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
@@ -550,6 +552,14 @@ pub const Model = struct {
         errdefer m.w.deinit();
         logPhase(io, t_w, "weights load", m.w.bytes);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+
+        // TF_DS_DRAFT_MARGIN's mode, settled before the handshake compares it
+        var margin_kernels: ?tri_markov.MarginKernels = null;
+        if (m.draft_margin) {
+            if (gpu.backend == .hip) margin_kernels = try hip_load.marginKernels(m.kit);
+            m.draft_margin = draft.marginMode(true, o.drafts, o.world, margin_kernels != null);
+            if (!m.draft_margin) std.log.warn("dsv41: TF_DS_DRAFT_MARGIN=1: no TP2 drafter or no aux.markov_race_top2 in the kit, draft depths from the confidences alone", .{});
+        }
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
@@ -749,6 +759,7 @@ pub const Model = struct {
             if (race_parts) m.dr.?.useRaceParts(&m.eng);
             try m.dr.?.useHeadRows(m.draft_head, m.streams);
             try m.dr.?.useConfKernel(&m.eng, &m.arena, draft_conf);
+            if (m.draft_margin) try m.dr.?.useMargin(&m.eng, &m.arena, margin_kernels.?);
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -924,7 +935,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;

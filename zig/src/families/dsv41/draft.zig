@@ -150,6 +150,11 @@ pub fn confRows(t: tri.Tri, f: gpu.Function, a: tri_aux.DraftConfArgs) !void {
     return t.runHipBlock("aux.draft_conf", f, .{ tri.cdiv(n, tri_aux.draft_conf_block), 1, 1 }, tri_aux.draft_conf_block, a);
 }
 
+/// Whether a rank keeps TF_DS_DRAFT_MARGIN's margins: asked, a TP2 drafter, a kit with `kernels`. Both must agree.
+pub fn marginMode(asked: bool, drafts: bool, world: u32, kernels: bool) bool {
+    return asked and drafts and world == 2 and kernels;
+}
+
 /// An absorb_many item: a drafting stream's slot, its window rows' taps (bf16 [n, taps * D], contiguous rows) and the
 /// window's first position.
 pub const Item = struct { slot: usize, taps: u64, n: usize, start: usize };
@@ -292,6 +297,7 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    margin: ?tri_markov.RaceMargin = null, // TF_DS_DRAFT_MARGIN: every pass races, and keeps each draft's margin
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -299,6 +305,7 @@ pub const Drafter = struct {
     steps: usize = 0,
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
+    margins: [max_streams][max_block]f32 = undefined, // the race's best value less the runner-up's; NaN: not measured
 
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
@@ -328,6 +335,7 @@ pub const Drafter = struct {
         dr.conf_checked = 0;
         dr.head_mode = .off;
         dr.head_checked = 0;
+        dr.margin = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -547,6 +555,20 @@ pub const Drafter = struct {
         std.log.info("dsv41: TF_DS_DRAFT_CONF={s}: the drafter's confidences from aux.draft_conf", .{if (mode == .check) "check" else "1"});
     }
 
+    /// marginMode's kernels, before any pass is captured. The peer was told the mode: a drafter without a race fails.
+    pub fn useMargin(dr: *Drafter, e: *const Engine, a: *prompt.Arena, k: tri_markov.MarginKernels) !void {
+        if (!dr.races(e)) {
+            std.log.err("dsv41: TF_DS_DRAFT_MARGIN=1: the drafter's Markov loop cannot keep the margins the handshake named", .{});
+            return error.BadSetting;
+        }
+        dr.margin = .{
+            .k = k,
+            .pr = try a.take(max_streams * dr.mk.n_part * 4),
+            .out = try a.take(max_streams * max_block * 4),
+        };
+        std.log.info("dsv41: TF_DS_DRAFT_MARGIN=1: draft depths from the confidences and the drafts' race margins", .{});
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
@@ -586,19 +608,22 @@ pub const Drafter = struct {
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
-        // one host read: the drafts and the confidences
+        // one host read: the drafts, the confidences and (TF_DS_DRAFT_MARGIN) the margins
         try e.s.synchronize();
         var hc: [max_streams * max_block]f32 = undefined;
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
+        var hm: [max_streams * max_block]f32 = @splat(std.math.nan(f32));
+        if (race) if (dr.margin) |mg| try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hm[0 .. N * steps]), mg.out);
         for (0..N) |i| for (0..steps) |j| {
             dr.drafts[i][j] = ho[i * ts + 1 + j];
             dr.confs[i][j] = hc[i * steps + j];
+            dr.margins[i][j] = hm[i * steps + j];
         };
         dr.streams = N;
         dr.steps = steps;
         const block = if (probe == null) dr.head_mode.block(N, n, steps) else n; // a probe reads the whole head
-        if (dr.head_mode == .check and block < n) try dr.checkHead(e, N, block, ts);
+        if (dr.head_mode == .check and block < n) try dr.checkHead(e, N, block, ts, race);
         if (dr.conf_lib != null) try dr.checkConf(e, N * steps, dr.head_mode == .check and block < n);
     }
 
@@ -697,11 +722,15 @@ pub const Drafter = struct {
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts } else null;
+        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts, .margin = dr.margin } else null;
         if (check) {
             // the whole head's drafts beside them, from the same last tokens
             try e.ops.copyRows(e.s, dr.out, N * ts * 8, dr.wholeOut(), N * ts * 8, N * ts * 8, 1);
-            try dr.mk.steps(t, dr.local, dr.wholeOut(), ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+            var whole = rc;
+            if (whole) |*x| if (x.margin) |*mg| {
+                mg.out = wholeMargins(mg.*);
+            };
+            try dr.mk.steps(t, dr.local, dr.wholeOut(), ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, whole);
         }
         try dr.mk.steps(t, local, dr.out, ts, N, block, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
@@ -768,14 +797,19 @@ pub const Drafter = struct {
         return dr.conf + max_rows / 2 * 4;
     }
 
+    /// check: where the whole head's margins go, the later half of the pass's own.
+    fn wholeMargins(m: tri_markov.RaceMargin) u64 {
+        return m.out + max_streams / 2 * max_block * 4;
+    }
+
     /// check: where the whole head's drafts go, the later half of `out`.
     fn wholeOut(dr: *const Drafter) u64 {
         return dr.out + max_streams / 2 * (max_block + 1) * 8;
     }
 
     /// TF_DS_DRAFT_HEAD_ROWS=check, after a synchronized pass: a difference, or a failed comparison, ends the pair.
-    fn checkHead(dr: *Drafter, e: *const Engine, N: usize, block: usize, ts: usize) !void {
-        dr.compareHeads(e, N, block, ts) catch |err| {
+    fn checkHead(dr: *Drafter, e: *const Engine, N: usize, block: usize, ts: usize, race: bool) !void {
+        dr.compareHeads(e, N, block, ts, race) catch |err| {
             std.log.warn("dsv41: TF_DS_DRAFT_HEAD_ROWS=check: {d} streams, {d} steps: {s}; collectives aborted", .{ N, block, @errorName(err) });
             e.comm.abort(.device_fault);
             return error.CollectiveFailed;
@@ -785,7 +819,7 @@ pub const Drafter = struct {
     }
 
     /// This rank's logits, then the drafts and the confidences, against the whole head's bytes.
-    fn compareHeads(dr: *Drafter, e: *const Engine, N: usize, block: usize, ts: usize) !void {
+    fn compareHeads(dr: *Drafter, e: *const Engine, N: usize, block: usize, ts: usize, race: bool) !void {
         const R = N * dr.n;
         const row_bytes: usize = @as(usize, e.w.head.n) * 4;
         const gpa = std.heap.page_allocator;
@@ -793,7 +827,8 @@ pub const Drafter = struct {
         defer gpa.free(host);
         try gpu.copyD2H(e.d, host, dr.local);
         if (headRowDiff(host[0 .. R * row_bytes], host[R * row_bytes ..], row_bytes, N, dr.n, block) != null) return error.HeadRowsDiffer;
-        inline for (.{ .{ i64, dr.out, dr.wholeOut(), N * ts, error.DraftsDiffer }, .{ u32, dr.conf, dr.wholeConf(), N * block, error.ConfidencesDiffer } }) |x| {
+        const mg: [2]u64 = if (race) (if (dr.margin) |m| .{ m.out, wholeMargins(m) } else .{ 0, 0 }) else .{ 0, 0 };
+        inline for (.{ .{ i64, dr.out, dr.wholeOut(), N * ts, error.DraftsDiffer }, .{ u32, dr.conf, dr.wholeConf(), N * block, error.ConfidencesDiffer }, .{ u32, mg[0], mg[1], if (mg[0] != 0) N * block else 0, error.MarginsDiffer } }) |x| {
             var a: [max_streams * (max_block + 1)]x[0] = undefined;
             var b: [max_streams * (max_block + 1)]x[0] = undefined;
             try gpu.copyD2H(e.d, std.mem.sliceAsBytes(a[0..x[3]]), x[1]);
@@ -1061,11 +1096,29 @@ test "TF_DS_DRAFT_HEAD_ROWS=check: a trimmed pass that differs from the whole he
             try std.testing.expectEqual(@intFromBool(replayed), f.launches);
         }
     }
+    // DRAFT_MARGIN beside it: a margin that differs alone ends the pair too
+    const kernel = dr.conf_kernel.?;
+    const ax: tri_aux.Aux = .{ .markov_race = kernel };
+    f.e.t.aux = &ax;
+    try f.keepGraph(2, 3, true);
+    dr.margin = .{ .k = .{ .race = kernel, .part = kernel, .finish = kernel, .margin = kernel }, .pr = 0, .out = try f.memory(max_streams * max_block * 4) };
+    PassFake.at(f32, dr.wholeConf())[2 * 3 - 1] = 0;
+    const keys: [2]SampleKey = @splat(std.mem.zeroes(SampleKey));
+    try std.testing.expect(dr.races(&f.e));
+    for ([_]f32{ 0, 1 }) |x| {
+        whole[0..8].* = .{ 7, 0, 0, 0, 9, 0, 0, 0 };
+        PassFake.at(f32, Drafter.wholeMargins(dr.margin.?))[2 * 3 - 1] = x;
+        f.aborts = 0;
+        const got = dr.pass(&f.e, &f.ch, &f.pool, &tokens, &.{ 100, 200 }, &.{ 0, 1 }, 3, &keys, null);
+        if (x == 0) try got else try std.testing.expectError(error.CollectiveFailed, got);
+        try std.testing.expectEqual(@intFromBool(x != 0), f.aborts);
+    }
+    dr.margin = null;
     // a pass of all five steps trims nothing and compares nothing
     dr.graphs = null;
     const checked = dr.head_checked;
     try dr.pass(&f.e, &f.ch, &f.pool, &tokens, &.{ 100, 200 }, &.{ 0, 1 }, 5, null, null);
-    try std.testing.expectEqual(@as(u64, 2), checked);
+    try std.testing.expectEqual(@as(u64, 3), checked);
     try std.testing.expectEqual(checked, dr.head_checked);
 }
 

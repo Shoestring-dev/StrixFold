@@ -190,7 +190,7 @@ that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 
 ## The drafter pass
 
 Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. These settings make the pass
-cheaper. Each is off by default, and the replies stay the same.
+cheaper. Each is off by default. All but `DRAFT_MARGIN` leave the drafts and the replies as they are.
 
 - **`DRAFT_CONF=1` computes the drafts' confidences in one kernel.** The confidence of a draft decides whether a round
   verifies it. By default it is an hipBLAS product, with copies and conversions of the rows before it. The kernel adds up
@@ -209,6 +209,15 @@ cheaper. Each is off by default, and the replies stay the same.
   From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
   `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
   five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
+- **`DRAFT_MARGIN=1` picks how many drafts to verify from one more signal.** By default that choice reads only the
+  drafter's own confidence in each draft. With 1 it also reads how far the draft led the second-best token when the
+  drafter picked it. From the same input a pass still drafts the same tokens, and the model still picks every reply
+  token. What changes is how many drafts a round verifies, and so where the next pass starts. On two MS-S1 MAXes (1214
+  pack) with one chat, rounds verified about 7 to 8 % fewer drafts and gave about 1.4 % fewer tokens each, in a run that
+  had other switches on too. A replay with measured round times puts the gain at +0.88 % decode speed: that is a model's
+  figure, not a tok/s measurement. The rule is a fit made for the 1214 pack's drafter on generated prompts, so another
+  model or drafter needs its own; leave it off there. Both boxes must run the same setting, or the pair refuses to start
+  with a line that says which box has it. Without the kernels in the kit it stays off, and the log says so.
 
 ## Prompt reading and the drive
 
