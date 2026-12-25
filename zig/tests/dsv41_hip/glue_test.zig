@@ -20,6 +20,7 @@ const ops_mod = dsv41.ops;
 const hip_load = dsv41.hip_load;
 const sampling = dsv41.sampling;
 const Blas = dsv41.blas.Blas;
+const lin = dsv41.exl3_linear;
 
 const Fail = error{CheckFailed};
 
@@ -1226,6 +1227,98 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
+/// One launch of a group and the linear reading its rows against the two launches: the served shapes, random weights.
+fn glinearPair(r: *Receipt, e: *const Env) !void {
+    const groups = 4;
+    const K = 4096;
+    const GN = 1024;
+    const N = 5120;
+    const canary: u8 = 0xa5;
+    var k = try hip_load.exl3Linear(e.kit);
+    defer k.unload();
+    var arena = std.heap.ArenaAllocator.init(e.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scales = try a.alloc(f16, K + N);
+    for (scales, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i) % 2048)) - 1023.5) / 1024.0);
+    const xs = try a.alloc(f16, groups * lin.pair_rows * K);
+    for (xs, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i ^ 0x77) % 4096)) - 2047.5) / 512.0);
+    var sc = try upload(e, scales);
+    defer sc.free();
+    var x = try upload(e, xs);
+    defer x.free();
+    const ub = lin.pair_rows * K * 2; // the group's bf16 outputs, side by side
+    const yb = lin.pair_rows * N * 4;
+    const guard = 256;
+    var compared: usize = 0;
+    for (lin.pair_k2s) |k2| {
+        // four groups of K x GN, then K x N: every word its own
+        var ls: [groups + 1]dsv41.weights.Linear = undefined;
+        var words: [groups + 1]gpu.DeviceBuffer = undefined;
+        var held: usize = 0;
+        defer for (words[0..held]) |*w| w.free();
+        for (&ls, 0..) |*l, g| {
+            const n: u32 = if (g < groups) GN else N;
+            l.* = .{ .words = 0, .suh = sc.ptr, .svh = sc.ptr + K * 2, .k = K, .n = n, .k2 = k2 };
+            const bytes = n / 128 * @as(usize, @intCast(lin.strides(l.*)[1])) * 4;
+            words[g] = try upload(e, try pattern(a, bytes, 0x9000 + g + 16 * @as(u64, k2)));
+            held += 1;
+            l.words = words[g].ptr;
+        }
+        const f = lin.pairOf(&k, ls[0..groups], ls[groups]) orelse return r.expect(false, "no kernel for K2 {d}", .{k2});
+        const cnt = 8 * N / 128 * 4; // a layer's counters
+        const zeros = try a.alloc(u8, (groups + 1) * cnt + lin.pair_ctl_bytes);
+        @memset(zeros, 0);
+        var counters = try upload(e, zeros);
+        defer counters.free();
+        const ctl = counters.ptr + (groups + 1) * cnt;
+        var z = try gpu.DeviceBuffer.alloc(e.d, 4 * 8 * lin.pair_rows * (groups * GN + N));
+        defer z.free();
+        const blank = try a.alloc(u8, 2 * ub + yb + guard);
+        @memset(blank, canary);
+        const want = try a.alloc(u8, blank.len);
+        const got = try a.alloc(u8, blank.len);
+        const left = try a.alloc(u8, zeros.len);
+        for (1..lin.pair_rows + 1) |m| {
+            var out: [4]gpu.DeviceBuffer = undefined; // the two launches', one pair launch's alone, two back to back
+            var n_out: usize = 0;
+            defer for (out[0..n_out]) |*b| b.free();
+            for (0..out.len) |_| {
+                out[n_out] = try upload(e, blank);
+                n_out += 1;
+            }
+            for (out, 0..) |o, which| {
+                // rotated rows for the last layer, the group's outputs, the last layer's outputs, a guard
+                var calls: [groups]lin.Call = undefined;
+                for (&calls, 0..) |*c, g| c.* = .{ .layer = ls[g], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = x.ptr + g * lin.pair_rows * K * 2, .y = o.ptr + ub + g * GN * 2, .ldy = groups * GN, .y_dtype = .bf16, .counters = counters.ptr + g * cnt, .rot = .{ .suh = ls[groups].suh, .xh = o.ptr, .ldr = K, .off = @intCast(g * GN) } };
+                const last: lin.Call = .{ .layer = ls[groups], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = o.ptr, .y = o.ptr + 2 * ub, .ldy = N, .y_dtype = .f32, .counters = counters.ptr + groups * cnt };
+                if (which == 0) {
+                    try lin.glinear(&k, e.s, &calls, m, z.ptr, true, true);
+                    try lin.glinear(&k, e.s, &.{last}, m, z.ptr, true, true);
+                } else {
+                    try r.expect(lin.pairKernel(&k, &calls, last, m) != null, "K2 {d}, {d} rows: not a pair", .{ k2, m });
+                    try lin.glinearPair(f, e.s, &calls, last, m, z.ptr, ctl); // the last one right behind the one before
+                }
+                if (which != 1) continue;
+                try download(e, counters, 0, left);
+                try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: one launch left counters or ctl not zero", .{ k2, m });
+            }
+            try download(e, out[0], 0, want);
+            try r.expect(!std.mem.eql(u8, want[2 * ub ..][0 .. m * N * 4], blank[0 .. m * N * 4]), "K2 {d}, {d} rows: the two launches wrote nothing", .{ k2, m });
+            try r.expect(std.mem.allEqual(u8, want[2 * ub + m * N * 4 ..], canary), "K2 {d}, {d} rows: a write past the last row", .{ k2, m });
+            for ([_]usize{ 0, ub }) |at| try r.expect(std.mem.allEqual(u8, want[at + m * K * 2 .. at + ub], canary), "K2 {d}, {d} rows: a write past the group's last row", .{ k2, m });
+            for (out[1..], 1..) |o, which| {
+                try download(e, o, 0, got);
+                if (std.mem.indexOfDiff(u8, want, got)) |i| try r.expect(false, "K2 {d}, {d} rows, launch {d}: byte {d} differs", .{ k2, m, which, i });
+                compared += 1;
+            }
+            try download(e, counters, 0, left);
+            try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: counters or ctl not left zero", .{ k2, m });
+        }
+    }
+    r.note("{d} launches equal to the group's and then the last layer's (K2 8, 10, 12; 1 to {d} rows; one alone, two back to back), ctl left zero", .{ compared, lin.pair_rows });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1273,6 +1366,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("glinear_pair", glinearPair, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };
