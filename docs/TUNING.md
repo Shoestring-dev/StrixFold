@@ -100,6 +100,9 @@ The boxes serve at the default balanced power setting. The CPU's performance set
 With drafting on, identical prompts decode in lockstep, and leftover drafts break that. Turning drafting off from six
 chats at once (`DRAFT_BYPASS_AT=6`) raised eight chats from 97.8 to 108 tok/s, with the output unchanged.
 
+How many drafts a round checks follows from `ROUND_MS`, what a round costs by its rows. `./strixfold calibrate` measures it on
+your boxes ([CALIBRATE.md](CALIBRATE.md)).
+
 A long new prompt beside chats that are answering is read in slices (`FILL_SLICE_MS`, 1,000 by default), with a round
 for the others between slices. Beside three answering chats, a 100K prompt left them waiting at most 2 s at a time,
 against 71 s when read whole, and itself took 76 s instead of 72. A shorter slice gives the others more rounds, down to
