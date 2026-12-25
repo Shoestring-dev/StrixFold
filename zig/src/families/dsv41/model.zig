@@ -31,6 +31,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const tri_index = @import("tri_index.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
@@ -266,6 +267,9 @@ pub const Model = struct {
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
+    tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles by the top-k (HIP; same bits, not in the plan)
+    engram_readahead: bool = false, // TF_DS_ENGRAM_READAHEAD: an Engram row's scale page asked for before its weight is read
+    experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; same bits, not in the plan)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -444,6 +448,27 @@ pub const Model = struct {
         m.engram_pipe = if (std.c.getenv("TF_DS_ENGRAM_PIPE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip and o.world == 2);
         if (m.engram_pipe and (gpu.backend != .hip or o.world != 2)) m.engram_pipe = false;
         m.engram_prefetch = if (std.c.getenv("TF_DS_ENGRAM_PREFETCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (gpu.backend == .hip);
+        m.tile_select = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_INDEX_TILE_SELECT")) |v| std.mem.span(v) else null);
+        if (m.tile_select != .off and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT needs a HIP build", .{});
+            return error.BadSetting;
+        }
+        m.experts_split = exl3_experts.SplitRows.parse(if (std.c.getenv("TF_DS_EXPERTS_SPLIT_ROWS")) |v| std.mem.span(v) else null) catch {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS is 0 or L,D: the least rows of the 3-bit layers and of the drafter, each 0 (never) to {d}", .{exl3_experts.exact_rows - 1});
+            return error.BadSetting;
+        };
+        if (m.experts_split.on() and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
+        if (m.experts_split.idle(if (std.c.getenv("TF_DS_EXPERTS_FUSED")) |v| std.mem.span(v) else null)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_FUSED=0 splits the experts at every row count: TF_DS_EXPERTS_SPLIT_ROWS must be 0", .{});
+            return error.BadSetting;
+        }
+        m.engram_readahead = readaheadFrom(if (std.c.getenv("TF_DS_ENGRAM_READAHEAD")) |v| std.mem.span(v) else null) catch |err| {
+            std.log.err("dsv41: TF_DS_ENGRAM_READAHEAD must be empty, 0 or 1", .{});
+            return err;
+        };
         // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2; elsewhere the full gather is the only path)
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
         if (gpu.backend != .hip or o.world != 2) {
@@ -581,6 +606,8 @@ pub const Model = struct {
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
+            if (m.experts_split.on()) std.log.info("dsv41: TF_DS_EXPERTS_SPLIT_ROWS={d},{d}: gate / up and down in two launches from so many rows in the 3-bit layers, in the drafter (0: never)", .{ m.experts_split.layers, m.experts_split.drafter });
+            if (m.tile_select != .off) std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT={s}: decode rounds pick {d} to {d} index tiles with aux.topk_i64", .{ if (m.tile_select == .check) "check" else "1", tri_index.tile_select_min, tri_index.topk_fused_max });
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
@@ -656,7 +683,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -715,6 +742,8 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
+            m.epool.?.readahead = m.engram_readahead;
+            if (m.engram_readahead) std.log.info("dsv41: TF_DS_ENGRAM_READAHEAD=1: an Engram row's scale page is asked for before its weight is read", .{});
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.prefill_chunk);
             if (try rowCacheMib()) |mib| {
                 m.ecache = try engramCache(gpa, io, &m.tables.?, c, mib, m.prefill_chunk * (m.eh.?.hi - m.eh.?.lo));
@@ -1903,6 +1932,7 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
+        if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {
@@ -2110,6 +2140,12 @@ test "with reply states a dropped kept state's buffer serves the next one; witho
     try std.testing.expect(m.snap_spare == null);
 }
 
+test "TF_DS_ENGRAM_READAHEAD: unset, empty and 0 are off, 1 is on, anything else is refused" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try readaheadFrom(v));
+    try std.testing.expect(try readaheadFrom("1"));
+    for ([_][]const u8{ "2", "on", "check", "01", " 1" }) |v| try std.testing.expectError(error.BadSetting, readaheadFrom(v));
+}
+
 test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(null));
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(""));
@@ -2266,6 +2302,13 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+/// TF_DS_ENGRAM_READAHEAD: 1: on; unset, empty or 0: off.
+fn readaheadFrom(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    return if (std.mem.eql(u8, s, "1")) true else error.BadSetting;
 }
 
 /// TF_DS_ENGRAM_ROW_CACHE_MIB: the dense Engram row cache's MiB on this rank; unset, empty or 0: none.

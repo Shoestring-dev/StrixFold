@@ -680,7 +680,9 @@ pub const Drafter = struct {
         // routed(): fewer than EXACT_ROWS rows take the decode window's fused path, more the chunk's (13+ streams)
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
-        if (R < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, dr.xsd, dr.x, c.hidden, dr.pick, dr.mw, pm, R, c.swiglu_limit);
+        var xsd = dr.xsd;
+        xsd.split_rows = e.experts_split.drafter;
+        if (R < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, xsd, dr.x, c.hidden, dr.pick, dr.mw, pm, R, c.swiglu_limit);
         try exl3_experts.prompt(e.ex, e.s, lay.experts, dr.xs, dr.x, c.hidden, dr.pick, dr.mw, pm, R, c.swiglu_limit);
     }
 };
@@ -774,4 +776,34 @@ test "draft depths and pass steps as multi.py takes them" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "a drafter pass splits its experts from TF_DS_EXPERTS_SPLIT_ROWS's second number on" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var f: exl3_experts.FakeDecode = undefined;
+    f.init();
+    defer f.deinit();
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.routed_scaling = 1;
+    c.swiglu_limit = 10;
+    var e: Engine = undefined;
+    f.engine(&e, &c, &log);
+    var blocks = [_]weights.Layer{.{ .idx = 0, .ratio = 1, .experts = exl3_experts.FakeDecode.table }};
+    var dr: Drafter = undefined;
+    dr.ds.blocks = &blocks;
+    dr.topk = 6;
+    dr.slots_moe = 7;
+    dr.xsd = exl3_experts.FakeDecode.scratch;
+    inline for (.{ "x", "gl", "pick", "mw", "pm", "gm" }, 1..) |name, i| @field(dr, name) = i << 24;
+    // the widths alternate on the one scratch; the rounds' number changes nothing here
+    for ([_]exl3_experts.SplitRows{ .{ .layers = 1, .drafter = 8 }, .{ .layers = 1 } }) |split| {
+        e.experts_split = split;
+        for ([_]usize{ 7, 8, 1, 16, 7 }) |R| {
+            try dr.moe(&e, 0, R);
+            try f.expect(split.drafter != 0 and R >= split.drafter);
+        }
+    }
 }

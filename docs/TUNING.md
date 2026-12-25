@@ -60,6 +60,40 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+## Faster decode rounds, same output
+
+Settings that make a decode round shorter and leave its bits as they are. Each has its own key, off by default. The times
+are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
+
+- **`INDEX_TILE_SELECT=1` picks the index's tiles without a full sort.** At long contexts an index layer first picks the
+  512 best of its 64-key tiles, then the 512 best keys inside them. With 2,048 or 4,096 tiles that first step sorts all of
+  them; with 8,192 it already takes a top-k. The key makes decode rounds take the top-k at 2,048 and 4,096 too. Prompt reading
+  keeps the sort.
+
+  Which layers that is follows from the round's bucket: the deepest stream's length rounded up to a power of two, at most
+  `CONTEXT`. A layer has one tile per 64 bucket positions divided by its compression ratio (1 in layer 20, 2 in layers 2,
+  8 and 14). So a 128K bucket changes layer 20, 256K layers 2, 8, 14 and 20, and 512K layers 2, 8 and 14. These ranges are
+  worked out from the code, not timed one by one. The count, rounded up, must be exactly 2,048 or 4,096: where `CONTEXT`
+  cuts a bucket to another count, the layer runs as before.
+
+  Measured on one box in a timing run that swept the caches before each launch: 57–59 µs less a selection at 4,096
+  tiles, 18–20 µs at 2,048. The GPU test's own times (`tf-dsv41-hip-glue-test --only index_tiles`) are of warm replays,
+  where it saves less. No tok/s was measured for it alone.
+
+  `INDEX_TILE_SELECT=check` runs both ways in the rounds and layers the key changes, and a tile or an id that differs ends
+  the pair. It is slower, so never use it in a speed run. As with every key here, `serve.conf` must be the same file on
+  both boxes.
+
+- **`EXPERTS_SPLIT_ROWS=L,D` splits the experts' launch again in wide rounds.** A decode round runs an expert layer's
+  gate, up and down products in one persistent launch (`EXPERTS_FUSED`). With few rows that is faster than two launches;
+  with many rows it isn't, in layers whose experts all have 3 bits or more. From L rows a round those layers go back to
+  two launches. From D rows a pass the drafter's stages do too, in passes of fewer than 64 rows; wider ones take the
+  prompt kernels either way. Each is 0 (never) to 63.
+
+  Measured on one box, `12,0` takes 11.2 µs less a layer at 12 rows and 12.3 µs less at 16. Rounds that wide come mostly
+  with several chats. No tok/s was measured for it alone. D has no measured value yet: leave it at 0. The key is
+  refused with `EXPERTS_FUSED=0`, which splits at every width, and without `WORLD=2`.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
@@ -130,6 +164,15 @@ page cache has them, so a drive whose random reads slow down, or a box with litt
 question on a long document, a turn whose kept state went) skips the drive: on a pair with DRAM-less drives a 25K
 re-read took 14.0 s with it against 23.6 s without, the same logits either way. It costs that much host memory on each
 rank and does little for a text read for the first time. Empty or 0: off.
+
+`ENGRAM_READAHEAD=1` can shorten a read that misses the page cache. A row's weight and its scale lie on two pages, and a
+reader thread waits for one and then for the other. With the key it first asks the kernel for the scale's page, then reads
+the weight, so the two reads can overlap. The kernel may ignore the request; the bytes are the same either way.
+
+On a pair of MS-S1 MAXes, a cold gather's median went from 2.27 to 2.01 ms on one box and from 1.144 to 1.125 ms on the
+other. From those medians we project 0.2 to 0.4% faster decode; no tok/s was measured. Rows already in the page cache gain
+nothing, and each costs one more system call. The key acts on prompt reading too, which was not timed, and does nothing for
+reads under `ENGRAM_AIO=1`. Off by default.
 
 ## Pictures
 
