@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 import verify_inputs  # noqa: E402
 
 TABLES = verify_inputs.ROPE_TABLES
+BEFORE = "c282975e81949382a878e06060d1ef3e6e7b22628f9b51ee2188b2dfbcc7e217"
 
 
 class RopeReference(unittest.TestCase):
@@ -49,6 +50,19 @@ class RopeReference(unittest.TestCase):
             self.assertEqual(len({ref[n] for n in TABLES}), 4)
         full = json.loads((HERE / "assets" / f"rope_reference_{creator['rows']}.json").read_text())
         self.assertEqual({n: full[n] for n in TABLES}, {n: creator[n] for n in TABLES})
+
+
+class Template(unittest.TestCase):
+    def test_the_shipped_template_is_the_pinned_one_in_every_lock(self):
+        shipped = verify_inputs.file_sha256(HERE / "assets" / "chat_template.jinja")
+        self.assertEqual(shipped, verify_inputs.TEMPLATE_SHA256)
+        for lock in [HERE / "source_lock.json", *sorted(HERE.glob("locks/*.json"))]:
+            self.assertEqual(json.loads(lock.read_text())["chat_template"]["sha256"], shipped, lock.name)
+
+    def test_a_bundle_may_hold_this_template_or_the_one_before(self):
+        self.assertTrue(verify_inputs.known_template(verify_inputs.TEMPLATE_SHA256))
+        self.assertTrue(verify_inputs.known_template(BEFORE))
+        self.assertFalse(verify_inputs.known_template("0" * 64))
 
 
 class Lock(unittest.TestCase):

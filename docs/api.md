@@ -102,6 +102,7 @@ For decisions, `chat_template_kwargs` may be omitted, null, or an object contain
 | `stream` | Server-sent events; the last event carries usage | Both |
 | `stream_options.include_usage` | Usage in its own final event with `"choices": []`, not on the finish event | Both |
 | `chat_template_kwargs.enable_thinking` | Template thinking toggle; `chat_template_kwargs.thinking` (`true`/`false` or `{"type": "enabled"}`/`{"type": "disabled"}`, as DeepSeek-V4 clients send it) is read the same way when `enable_thinking` is absent; other values are ignored | Both |
+| `chat_template_kwargs.drop_thinking` | `false` keeps earlier turns' `reasoning_content` in the prompt, when thinking is on and the template reads the switch (DeepSeek-V4.1's does; a bundle prepared before it did ignores it); absent, null or `true`: dropped unless tools are offered; other values are a 400 | Both |
 | `draft` | False selects the serial reference; CUDA rejects it if the engine has no serial switch | Both |
 | `draft_temperature` | 0 to 100; absent or null takes the server's `--draft-temperature` (default 0, off). A sampled request's drafts are drawn with the noise its verify rows use, at `temperature` × this, so more of them are accepted; the reply's tokens don't change. Used by the AMD two-box engine; other backends accept it and ignore it | Both |
 | `response_format`, `guided_json`, `guided_regex`, `guided_choice`, `guided_grammar`, `structured_outputs` | A JSON schema, any JSON object, a regex, a choice or an EBNF grammar the reply must match | Both |
@@ -366,8 +367,9 @@ in `serve.conf` (off as shipped; it needs `PROMPT_CACHE_GIB` above 0) also keeps
 (a conversation holds its newest two and the ones at 2,048-token boundaries), so the next turn re-reads little of the
 previous reply. The client must send the reply back unchanged, its thinking and tool calls included: a state is used
 only when its tokens are an exact prefix of the new prompt. With thinking on and no tools in the request, the chat
-template leaves earlier thinking out, so such a chat gains nothing. It is not bit-exact: a reply can differ depending on
-whether its conversation resumed from such a state.
+template leaves earlier thinking out, so such a chat gains nothing, unless `chat_template_kwargs.drop_thinking` is
+false: the thinking then stays in the prompt, and the states inside the reply can be used. It is not bit-exact: a reply
+can differ depending on whether its conversation resumed from such a state.
 
 The chat template (`tools/dsv41-hip/assets/chat_template.jinja`) writes the prompt in this order:
 
@@ -383,7 +385,8 @@ So each of these re-reads the whole conversation:
 - changing the system text, even only a date or a time in it;
 - adding, removing or reordering tools, or changing a tool's definition;
 - `tool_choice: "none"`: the server drops the tools before it renders the prompt, so the tools block goes. With thinking
-  on, the template then also drops the thinking of earlier turns, which it keeps only while tools are offered;
+  on, the template then also drops the thinking of earlier turns, which it keeps only while tools are offered or
+  `chat_template_kwargs.drop_thinking` is false;
 - a `tool_choice` that names one function: the template then offers only that tool.
 
 `tool_choice: "required"` keeps every tool, so it doesn't change the prompt.

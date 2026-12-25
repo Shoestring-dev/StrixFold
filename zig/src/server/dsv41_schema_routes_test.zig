@@ -80,24 +80,38 @@ const Capture = struct {
 };
 
 /// A server over the deployed template with the switch `on`, and what its engine was given.
-const Served = struct {
+pub const Served = struct {
     rig: Rig,
     capture: Capture,
     srv: *server.Server = undefined,
 
-    fn start(s: *Served, a: std.mem.Allocator, on: bool, vision: bool) !void {
+    pub fn start(s: *Served, a: std.mem.Allocator, on: bool, vision: bool) !void {
         s.rig = try Rig.init(a, assets.chat_template);
         s.capture = .{ .vision = vision };
         s.srv = try server.Server.init(std.testing.allocator, std.testing.io, s.capture.engine(), s.rig.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .use_drafts = false, .enable_thinking = false, .dsv41_schema_prompt = on }, null);
     }
 
-    fn stop(s: *Served) void {
+    pub fn stop(s: *Served) void {
         s.srv.deinit();
         s.capture.deinit();
     }
 
-    /// The whole HTTP reply to one POST, its JSON body parsed.
-    fn post(s: *Served, a: std.mem.Allocator, path: []const u8, body: Value) !Value {
+    /// One POST's reply, its JSON body parsed.
+    pub fn post(s: *Served, a: std.mem.Allocator, path: []const u8, body: Value) !Value {
+        const got = try s.reply(a, path, body);
+        const at = std.mem.indexOf(u8, got, "\r\n\r\n") orelse return error.BadReply;
+        if (!std.mem.startsWith(u8, got, "HTTP/1.1 200")) {
+            std.debug.print("{s} answered {s}\n", .{ path, got });
+            return error.NotOk;
+        }
+        return switch (try json.parse(a, got[at + 4 ..])) {
+            .ok => |v| v,
+            .err => error.BadJson,
+        };
+    }
+
+    /// The whole HTTP reply to one POST.
+    pub fn reply(s: *Served, a: std.mem.Allocator, path: []const u8, body: Value) ![]const u8 {
         const text = try json.stringify(a, body, .{});
         var pair: [2]std.c.fd_t = undefined;
         if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
@@ -127,18 +141,10 @@ const Served = struct {
             if (n == 0) break;
             try got.appendSlice(a, tmp[0..n]);
         }
-        const at = std.mem.indexOf(u8, got.items, "\r\n\r\n") orelse return error.BadReply;
-        if (!std.mem.startsWith(u8, got.items, "HTTP/1.1 200")) {
-            std.debug.print("{s} answered {s}\n", .{ path, got.items });
-            return error.NotOk;
-        }
-        return switch (try json.parse(a, got.items[at + 4 ..])) {
-            .ok => |v| v,
-            .err => error.BadJson,
-        };
+        return got.items;
     }
 
-    fn decoded(s: *Served, a: std.mem.Allocator) ![]u8 {
+    pub fn decoded(s: *Served, a: std.mem.Allocator) ![]u8 {
         return s.rig.text().decode(a, s.capture.prompt);
     }
 };

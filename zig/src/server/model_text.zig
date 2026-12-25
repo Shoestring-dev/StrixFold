@@ -9,6 +9,8 @@ pub const RenderOptions = struct {
     add_generation_prompt: bool = true,
     /// Also ``thinking_mode`` ("thinking" or "chat") for templates that read that switch.
     enable_thinking: bool = false,
+    /// ``drop_thinking`` false: earlier turns' thinking stays in the prompt (a template that reads that switch).
+    keep_thinking: bool = false,
     reasoning_effort: ?[]const u8 = null,
     /// The family's number for that effort (Info.efforts): the template hears the number instead of the name.
     reasoning_effort_value: ?i64 = null,

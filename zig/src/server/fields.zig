@@ -194,6 +194,14 @@ fn thinkingSwitch(v: ?Value) ?bool {
     return null;
 }
 
+/// ``chat_template_kwargs.drop_thinking`` (DeepSeek's encoder's switch): false keeps earlier turns' thinking; or a 400.
+pub fn keepThinking(cx: *Cx, body: Value) errors.Refused!bool {
+    const kwargs = body.field("chat_template_kwargs") orelse return false;
+    const v = kwargs.field("drop_thinking") orelse return false;
+    if (v != .bool) return cx.refuse("'chat_template_kwargs.drop_thinking' must be a boolean or null");
+    return !v.bool;
+}
+
 pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null };
 
 /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
