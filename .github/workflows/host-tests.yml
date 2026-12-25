@@ -1,8 +1,9 @@
 name: host tests
 
-# Everything that needs no GPU, no model and no second box, on GitHub's own Linux machines. It runs the pull request's
+# What needs no GPU, no hipcc, no model and no second box, on GitHub's own Linux machines. It runs the pull request's
 # code, so it is given nothing worth taking: a read-only token, no secrets, no cache shared with main, and never
-# pull_request_target. A green run does not replace the two-box gate.
+# pull_request_target. Not here: `zig build test-dsv41-hip-host`, the HIP backend's and the TCP and RDMA proxies' host
+# tests, which needs hipcc. A green run does not replace that or the two-box gate.
 on:
   pull_request:
   push:
@@ -53,8 +54,9 @@ jobs:
           persist-credentials: false
       - name: Shell tests
         run: |
+          shopt -s nullglob # a folder without a test yet is not a failure
           failed=()
-          for t in packaging/podman/test_*.sh tools/dsv41-hip/test_*.sh; do
+          for t in packaging/podman/test_*.sh tools/dsv41-hip/test_*.sh tools/m5-usb4/test_*.sh; do
             echo "== $t"
             bash "$t" || failed+=("$t")
           done
