@@ -58,6 +58,7 @@ pub const Rule = struct {
     batch_rows: u32,
     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
+    keep_drafts: bool = false, // KEEP_DRAFTS: a shared round's streams keep every step their batch computes
 
     pub fn deinit(r: *Rule) void {
         r.round_ms.deinit(r.gpa);
@@ -193,6 +194,14 @@ pub const Rule = struct {
                 const inner = try r.headDepth(w, null, probe);
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
                 o.* = try r.headDepth(w, @min(inner, granted + r.k.draft_slack), probe);
+            }
+            if (r.keep_drafts) {
+                // the batch runs the deepest stream's steps for every drafting stream: each keeps what it has room for
+                var steps: i64 = 0;
+                for (out) |d| steps = @max(steps, d);
+                for (whos, out) |w, *o| {
+                    if (o.* > 0) o.* = @max(o.*, @min(steps, w.draft_room - 1));
+                }
             }
             return;
         }
@@ -345,4 +354,38 @@ test "a shared round's budgets: a stream with a copy ahead drafts nothing, the o
         try std.testing.expectEqual(@as(u32, if (node) 2 else 1), stubs[0].asked);
         try std.testing.expectEqual(@as(u32, 1), stubs[1].asked);
     }
+}
+
+/// A rule over flat shared costs (30 ms and 5 a row) for the tests of shared rounds; the caller deinits both.
+fn sharedRule(gpa: Allocator, family: *const Table, shared: *Table) !Rule {
+    for (1..17) |w| try shared.put(gpa, @intCast(w), 30.0 + 5.0 * @as(f64, @floatFromInt(w)));
+    return .{ .gpa = gpa, .prior = &.{ 0.9, 0.85, 0.8, 0.75, 0.7 }, .most_drafts = 5, .family_costs = family, .shared_costs = shared, .mtp_step_ms = 0.0, .plain_guard = false, .node_probabilities = true, .batch_rows = 16 };
+}
+
+test "KEEP_DRAFTS: every drafting stream of a shared round keeps the steps the batch computes" {
+    const gpa = std.testing.allocator;
+    const fc: Table = .{};
+    var shared: Table = .{};
+    defer shared.deinit(gpa);
+    var rule = try sharedRule(gpa, &fc, &shared);
+    defer rule.deinit();
+    var states: [6]?State = @splat(null);
+    var stubs: [6]ProbeStub = @splat(.{});
+    stubs[3].copy = true;
+    var whos: [6]Who = undefined;
+    for (&whos, &states, &stubs) |*w, *s, *p| w.* = .{ .state = s, .draft_room = 100, .finished = false, .forced = false, .granted = 0, .stream = p };
+    whos[1].granted = 2; // offers 4: the pass runs 4 steps
+    whos[2].draft_room = 4; // room for 3
+    whos[4].forced = true;
+    whos[5].finished = true;
+    const probe: Probe = .{ .ptr = undefined, .copy = ProbeStub.ahead };
+    var out: [6]i64 = undefined;
+    try rule.budgets(&whos, probe, &out);
+    try std.testing.expectEqualSlices(i64, &.{ 2, 4, 2, 0, 0, 0 }, &out);
+    const asked = stubs[0].asked;
+    rule.keep_drafts = true;
+    try rule.budgets(&whos, probe, &out);
+    try std.testing.expectEqualSlices(i64, &.{ 4, 4, 3, 0, 0, 0 }, &out);
+    try std.testing.expectEqual(2 * asked, stubs[0].asked); // the proposer is asked as before
+    try rule.budgets(&.{}, probe, &.{}); // a shared round whose requests all have drafts off
 }

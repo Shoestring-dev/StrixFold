@@ -88,6 +88,9 @@ serve_load() {
     || die "DRAFT_TEMPERATURE must be a number from 0 (off) to 100, not $DRAFT_TEMPERATURE"
   DRAFT_BYPASS_AT=${DRAFT_BYPASS_AT:-0}
   [[ $DRAFT_BYPASS_AT =~ ^(0|[2-8])$ ]] || die "DRAFT_BYPASS_AT must be 0 or 2..8"
+  # which drafts a round verifies (rank 0; unset, empty or 0: off, nothing exported)
+  KEEP_DRAFTS=${KEEP_DRAFTS:-0}
+  case $KEEP_DRAFTS in 0|1) ;; *) die "KEEP_DRAFTS must be 0 or 1, not $KEEP_DRAFTS";; esac
   FILL_SLICE_MS=${FILL_SLICE_MS:-0}
   [[ $FILL_SLICE_MS =~ ^[0-9]{1,6}$ ]] || die "FILL_SLICE_MS must be a whole number of ms up to 999999 (0: whole prompt passes)"
   [[ ${QUEUE_MAX:-} =~ ^([0-9]{1,6}|off)?$ ]] || die "QUEUE_MAX must be empty, a whole number of requests up to 999999, or off"
@@ -313,6 +316,8 @@ serve_env() {
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
+  # rank 0 alone reads it, rank 1 follows its frames; the handshake compares serve.conf whole: the same file on both
+  [ "$RANK" = 0 ] && [ "$KEEP_DRAFTS" = 1 ] && SERVE_ENV+=(TF_LANES_KEEP_DRAFTS=1)
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")

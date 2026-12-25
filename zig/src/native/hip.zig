@@ -192,6 +192,9 @@ const Host = struct {
         // TF_LANES_FROZEN_TIMING=1: widths from the tables only, never from measured round times (repeatable runs)
         if (getenv("TF_LANES_FROZEN_TIMING")) |v| h.cfg.frozen_timing = !std.mem.eql(u8, v, "0");
         if (getenv("TF_DS_DRAFT_BYPASS_AT")) |v| try h.cfg.setDraftBypassAt(try std.fmt.parseInt(u32, v, 10));
+        // TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computed; no reply changes
+        if (!h.cfg.setKeepDrafts(try lanes.config.switchSetting(getenv("TF_LANES_KEEP_DRAFTS")))) std.log.warn("lanes: TF_LANES_KEEP_DRAFTS needs shared rounds with batched drafts and their chances: off", .{});
+        if (h.cfg.keep_drafts) std.log.info("lanes: TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computes", .{});
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
