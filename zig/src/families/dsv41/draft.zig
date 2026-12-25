@@ -25,6 +25,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const index_rows = @import("prefill_index_rows.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -106,6 +107,12 @@ pub const Probe = struct {
         return f(p.ctx, stage, h, pre);
     }
 };
+
+/// aux.draft_conf over its rows, a lane each.
+pub fn confRows(t: tri.Tri, f: gpu.Function, a: tri_aux.DraftConfArgs) !void {
+    const n: usize = @intCast(a.n_rows);
+    return t.runHipBlock("aux.draft_conf", f, .{ tri.cdiv(n, tri_aux.draft_conf_block), 1, 1 }, tri_aux.draft_conf_block, a);
+}
 
 /// An absorb_many item: a drafting stream's slot, its window rows' taps (bf16 [n, taps * D], contiguous rows) and the
 /// window's first position.
@@ -234,6 +241,9 @@ pub const Drafter = struct {
     conf_in: u64, // fp32 [max_rows, D + rank]
     confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
     conf: u64, // fp32 [max_rows]
+    conf_kernel: ?gpu.Function = null, // TF_DS_DRAFT_CONF: aux.draft_conf in place of hipBLAS and the copies before it
+    conf_lib: ?u64 = null, // its check: hipBLAS's confidences, fp32 [max_rows] laid out as conf
+    conf_checked: u64 = 0, // check: the passes compared so far
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
     at: u64,
@@ -273,6 +283,9 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.conf_kernel = null;
+        dr.conf_lib = null;
+        dr.conf_checked = 0;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -457,6 +470,22 @@ pub const Drafter = struct {
         return ax.markov_race != null and dr.mk.races();
     }
 
+    /// TF_DS_DRAFT_CONF, before any pass is captured. No kernel for this drafter: 1 keeps hipBLAS, check is refused.
+    pub fn useConfKernel(dr: *Drafter, e: *const Engine, a: *prompt.Arena, mode: index_rows.Mode) !void {
+        if (mode == .off) return;
+        const f = if (e.t.aux) |x| x.draft_conf else null;
+        if (f == null or e.c.hidden != tri_aux.conf_d or e.c.markov_rank != tri_aux.conf_rank) {
+            if (mode == .check) {
+                std.log.err("dsv41: TF_DS_DRAFT_CONF=check: no aux.draft_conf in the kit for this drafter", .{});
+                return error.BadSetting;
+            }
+            return std.log.warn("dsv41: TF_DS_DRAFT_CONF=1: no aux.draft_conf in the kit for this drafter, keeping hipBLAS", .{});
+        }
+        if (mode == .check) dr.conf_lib = try a.take(max_rows * 4);
+        dr.conf_kernel = f;
+        std.log.info("dsv41: TF_DS_DRAFT_CONF={s}: the drafter's confidences from aux.draft_conf", .{if (mode == .check) "check" else "1"});
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
@@ -506,6 +535,7 @@ pub const Drafter = struct {
         };
         dr.streams = N;
         dr.steps = steps;
+        if (dr.conf_lib != null) try dr.checkConf(e, N * steps);
     }
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
@@ -572,18 +602,58 @@ pub const Drafter = struct {
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
-        // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
+        try dr.confidences(e, ch, dr.xc, n, dr.out, dr.conf, N, steps);
+    }
+
+    /// The confidence head into conf fp32 [N * steps], from each stream's first steps rows of its `block` in xc.
+    pub fn confidences(dr: *Drafter, e: *const Engine, ch: *const Chunk, xc: u64, block: usize, out: u64, conf: u64, N: usize, steps: usize) !void {
+        const f = dr.conf_kernel orelse return dr.confLibrary(e, ch, xc, block, out, conf, N, steps);
+        if (dr.conf_lib) |lib| try dr.confLibrary(e, ch, xc, block, out, lib + (conf - dr.conf), N, steps);
+        try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
+        try confRows(e.t, f, .{
+            .xc = xc, .emb = dr.ds.markov_embed, .tok = out, .w = dr.confw, .out = conf, .invalid = ch.invalid,
+            .n_rows = @intCast(N * steps), .steps = @intCast(steps), .block = @intCast(block), .vocab = @intCast(e.c.vocab),
+        });
+    }
+
+    /// The same by hipBLAS: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T (TF_DS_DRAFT_CONF off).
+    fn confLibrary(dr: *Drafter, e: *const Engine, ch: *const Chunk, xc: u64, block: usize, out: u64, conf: u64, N: usize, steps: usize) !void {
+        const c = e.c;
+        const d = c.hidden;
+        const ts = steps + 1;
         const rank = c.markov_rank;
         const w = d + rank;
         try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
         for (0..N) |i| {
-            try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-            try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
+            try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
+            try e.ops.toF32(e.s, xc + i * block * d * 2, dr.xcf + i * steps * d * 4, steps * d);
         }
         try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
-        try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+        try e.blas.xv(dr.conf_in, dr.confw, conf, N * steps, w);
+    }
+
+    /// TF_DS_DRAFT_CONF=check, after a synchronized pass: a difference, or a comparison that cannot run, ends the pair.
+    fn checkConf(dr: *Drafter, e: *const Engine, rows: usize) !void {
+        dr.compareConf(e, rows) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_CONF=check: {d} rows: {s}", .{ rows, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
+        dr.conf_checked += 1;
+        if (dr.conf_checked == 1 or dr.conf_checked % 256 == 0) std.log.info("dsv41: TF_DS_DRAFT_CONF=check: {d} passes equal hipBLAS's (last: {d} rows)", .{ dr.conf_checked, rows });
+    }
+
+    fn compareConf(dr: *const Drafter, e: *const Engine, rows: usize) !void {
+        var a: [max_rows]u32 = undefined;
+        var b: [max_rows]u32 = undefined;
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(a[0..rows]), dr.conf);
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(b[0..rows]), dr.conf_lib.?);
+        for (a[0..rows], b[0..rows], 0..) |x, y, r| if (x != y) {
+            std.log.err("dsv41: TF_DS_DRAFT_CONF=check: row {d}: {x:0>8}, hipBLAS {x:0>8}", .{ r, x, y });
+            return error.ConfidencesDiffer;
+        };
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare

@@ -2863,6 +2863,36 @@ test "draft chances are the prefix survivals chooseK sums" {
     try std.testing.expectApproxEqAbs(0.25 / (1.0 + @exp(@as(f64, -2.0))), out[2], 1e-12);
 }
 
+test "a NaN confidence drafts nothing from its place on, at any round costs, and leaves the other streams' drafts alone" {
+    const gpa = std.testing.allocator;
+    const good = [_]f32{ 3, 2.5, 2, 1.5 };
+    var b: [4]f64 = undefined;
+    survivals(&good, &b);
+    // a wider round that costs more, and one that costs less: there even a draft with no chance pays
+    for ([_]f64{ 5, -2 }) |row_ms| {
+        var costs: lanes.table.Table = .{};
+        defer costs.deinit(gpa);
+        for (1..17) |rows| try costs.put(gpa, @intCast(rows), 50.0 + row_ms * @as(f64, @floatFromInt(rows)));
+        for (0..4) |at| {
+            var bad = good;
+            bad[at] = std.math.nan(f32);
+            var a: [4]f64 = undefined;
+            survivals(&bad, &a);
+            // the NaN's stream first, last and alone: the counts of its drafts before the NaN
+            const Case = struct { [2][]const f64, [2][]const f64, usize };
+            for ([_]Case{ .{ .{ &a, &b }, .{ a[0..at], &b }, 0 }, .{ .{ &b, &a }, .{ &b, a[0..at] }, 1 }, .{ .{ &a, &.{} }, .{ a[0..at], &.{} }, 0 } }) |x| {
+                const got = try lanes.allocate.allocate(gpa, &.{ 1, 1 }, &x[0], &costs, 1.0, 16);
+                defer gpa.free(got);
+                const want = try lanes.allocate.allocate(gpa, &.{ 1, 1 }, &x[1], &costs, 1.0, 16);
+                defer gpa.free(want);
+                try std.testing.expectEqualSlices(u32, want, got);
+                try std.testing.expect(got[x[2]] <= at);
+                if (row_ms < 0) try std.testing.expectEqual(at, got[x[2]]);
+            }
+        }
+    }
+}
+
 test "extents take the first chunk-aligned gap" {
     const used = [_][2]usize{ .{ 0, 4096 }, .{ 6144, 8192 } };
     try std.testing.expectEqual(@as(?usize, 4096), place(&used, 2048, 1 << 20));
