@@ -105,7 +105,18 @@ of `verify_inputs.sh`, for the default 65,536 rows. On node1, from your checkout
    BUNDLE_SHA256=<$H>
    ENGRAM_DIR='$HOME/models/tf-port/ds1214-1589ebaa'
    VISION_DIR='$HOME/models/tf-port/vision-nixlab1214-31507125'
+   VISION_SUMS_SHA256=<$V>
    ```
+
+   where `$V` is the sha256 of the tower sidecar's `SHA256SUMS`, the same value on both boxes:
+
+   ```bash
+   V=$(ssh node0 sha256sum models/tf-port/vision-nixlab1214-31507125/SHA256SUMS | cut -d' ' -f1); echo $V
+   ```
+
+   A picture setup without it does not start (`MODALITIES=text_image needs VISION_SUMS_SHA256`). It goes into the plan
+   text with the routing biases' hash, so sf-disk keeps prompt states made with another tower apart. A new tower needs a
+   new value.
 
    and `CONTEXT` at most `R - 49`. sf-disk keeps each bundle's prompt states apart (its namespace holds the bundle's
    and the Engram's identities), so `PROMPT_DISK_DIR` can stay; a new folder only makes the old states easy to delete.

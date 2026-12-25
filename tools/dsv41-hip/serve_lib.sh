@@ -35,6 +35,10 @@ serve_load() {
   # (the value is not printed: someone may have put the key itself here)
   case $API_KEY_FILE in ""|/*) ;; *) die "API_KEY_FILE must be the absolute path of a file with the keys in it, not a key or a relative path (value not shown)";; esac
   case $MODALITIES in text|text_image) ;; *) die "MODALITIES must be text or text_image, not $MODALITIES";; esac
+  # both ranks, before any file is read: the value goes into the plan text (TF_DS_VISION_ID)
+  if [ "$MODALITIES" = text_image ]; then
+    [[ $VISION_SUMS_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "rank $1: MODALITIES=text_image needs VISION_SUMS_SHA256, the sha256 of the tower sidecar's SHA256SUMS: on node0, sha256sum ${VISION_DIR:-<VISION_DIR>}/SHA256SUMS | cut -d' ' -f1 (the same value on both boxes; a new tower needs a new value)"
+  fi
   BIN=$DEPLOY_DIR/native-hip/bin
   KIT=$DEPLOY_DIR/$KIT_SUBDIR
   [ "$PARALLEL" -ge 1 ] && [ "$PARALLEL" -le "$STREAMS" ] || die "PARALLEL $PARALLEL must be 1 .. STREAMS ($STREAMS)"
@@ -191,7 +195,6 @@ serve_check() {
       sum=$(sha256sum "$VISION_DIR/SHA256SUMS" | cut -d' ' -f1)
       [ "$sum" = "$VISION_SUMS_SHA256" ] || die "rank 0: $VISION_DIR/SHA256SUMS is $sum, the config pins VISION_SUMS_SHA256='$VISION_SUMS_SHA256'"
     fi
-    [[ $VISION_SUMS_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "rank $RANK: MODALITIES=text_image needs VISION_SUMS_SHA256 (the sha256 of the tower sidecar's SHA256SUMS)"
   fi
   if [ -n "$EDIT" ]; then
     [ -f "$EDIT" ] || die "rank $RANK: missing the edit $EDIT (tools/dsv41-hip/make_edit.py)"
