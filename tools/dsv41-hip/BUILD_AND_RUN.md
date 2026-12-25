@@ -1,11 +1,11 @@
 # Build and run: DeepSeek-V4.1-Flash-1017 (EXL3 2.9 bpw) on two Strix Halo boxes
 
 These are the commands this port runs, in order: build, prepare the inputs, deploy, serve, check and benchmark. The two
-boxes are called `node0` (rank 0, the server) and `node1` (rank 1, also the build box); give them those ssh names, or
-change `RANK0_HOST` / `RANK1_HOST` in `serve.conf`. Everything lives under `~/tfp` on both boxes (sources, deployments,
-runs) and `~/models/tf-port` (checkpoints and inputs); the scripts and `serve.conf` use those paths, so keep them or
-edit `serve.conf` in one place. The addresses below are the two boxes' USB4 links: copy the commands, not the
-addresses.
+boxes are called `node0` (rank 0, the server) and `node1` (rank 1, also the build box). node1 must reach node0 by ssh
+under the name `node0`: the deploy, check and benchmark scripts use that name. (`RANK0_HOST` in `serve.conf` changes it
+for `first_light.sh` only.) Everything lives under `~/tfp` on both boxes (sources, deployments, runs) and
+`~/models/tf-port` (checkpoints and inputs); the scripts and `serve.conf` use those paths, so keep them or edit
+`serve.conf` in one place. The addresses below are the two boxes' USB4 links: copy the commands, not the addresses.
 
 ## 1. What you need
 

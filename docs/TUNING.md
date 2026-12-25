@@ -1,7 +1,7 @@
 # Tuning the two boxes
 
-What we changed on two Ryzen AI Max+ 395 boxes linked by two USB4 cables, and what each change measured. The engine's
-settings named here are in `tools/dsv41-hip/serve.conf`.
+What we changed on two Ryzen AI Max+ 395 boxes linked by two USB4 cables, and what each change measured. This page covers
+the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) explains every setting beside its key.
 
 ## The link
 
@@ -63,9 +63,9 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
-same short floor (`TCP_RTO_MIN_US=8000`) on a socket carrying 42 MB prompt exchanges, three of five 8K prompt reads
-stalled: the receiver ended 3–7 MB short and hit its deadline. The fix is a short floor for the small messages
-(`COLL_RTO_MIN_US=8000`) and a 200 ms floor during bulk phases.
+same short floor (the kernel's `TCP_RTO_MIN_US` socket option at 8000) on a socket carrying 42 MB prompt exchanges,
+three of five 8K prompt reads stalled: the receiver ended 3–7 MB short and hit its deadline. The fix is a short floor for
+the small messages (`COLL_RTO_MIN_US=8000`) and a 200 ms floor during bulk phases.
 
 ## When a pair exits with `Timeout`
 
