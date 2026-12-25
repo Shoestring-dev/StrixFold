@@ -1,0 +1,13 @@
+[Unit]
+Description=Minisforum MS-S1 MAX: apply the USB4 host-to-host setting to the front ports (ms-s1-usb4)
+After=systemd-modules-load.service systemd-udev-settle.service systemd-networkd.service NetworkManager.service
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=240
+ExecStart=/usr/local/sbin/ms-s1-usb4 on
+
+[Install]
+WantedBy=multi-user.target

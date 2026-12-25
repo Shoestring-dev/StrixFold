@@ -14,7 +14,7 @@ for on each.
 | 2 × Bosgame M5 | Measured by us: the December numbers | [BOSGAME-M5.md](BOSGAME-M5.md) | Links train at Gen 2 until replugged; 85 W sustained in the stock power mode |
 | Framework Desktop + Minisforum MS-S1 Max | Measured by a user, in a container on Fedora | [FEDORA-PODMAN.md](FEDORA-PODMAN.md) | Cable the Framework to the MS-S1 Max's rear USB4 v2 ports |
 | 2 × Framework Desktop | Measured by a user, with 1M-token context | [FRAMEWORK-DESKTOP.md](FRAMEWORK-DESKTOP.md) | BIOS 3.06 and `amd_iommu=pt` before the link comes up; rear USB-C ports only; a load-wedge workaround on the stock Ubuntu kernel (guide §9) |
-| 2 × Minisforum MS-S1 Max | Reported working, with 1M-token context | | |
+| 2 × Minisforum MS-S1 Max | Reported working, with 1M-token context | | Front USB4 ports: the [host-to-host setting](../tools/ms-s1-usb4/README.md) gave up to 3% more decode |
 | 2 × GMKtec EVO-X2 | Measured by two users, with the links at Gen 2 and at Gen 3 | | One USB4 port on the front and one on the back: cable front to front and back to back |
 | 2 × Beelink GTR9 Pro | Reported working, two USB4 cables | | |
 | Acemagic F9A + Bosgame M5 | Measured by a user, on Void Linux | [ACEMAGIC-F9A.md](ACEMAGIC-F9A.md) | Links train at Gen 2; UMA frame buffer to its smallest value; ships in Performance power mode, set Balance; no suspend item in the firmware at all; Wi-Fi needs `ieee80211w=2` against a WPA3-SAE-only AP |
@@ -32,7 +32,8 @@ Not every USB4 port will link to another computer. The interface only appears on
 link, and a port that works for a USB4 drive may still refuse one. What owners have found:
 
 - **Minisforum MS-S1 Max:** its rear USB4 v2 ports (an Intel controller) link to other boxes at once. Its front USB4
-  ports (AMD) found no link to a Framework Desktop, and linked at 20 Gb/s to a GMKtec EVO-X2.
+  ports (AMD) found no link to a Framework Desktop, and linked at 20 Gb/s to a GMKtec EVO-X2. Two MS-S1 Max cabled
+  front to front link at Gen 3 (20 Gb/s per lane) on both cables.
 - **Framework Desktop:** only the rear USB-C ports are USB4; the front ones are USB 3.2. On BIOS 3.05 no port made an
   interface; BIOS 3.06 together with the kernel option `amd_iommu=pt` fixed it (the kernel refuses host-to-host links
   with the IOMMU off).
@@ -60,10 +61,12 @@ still measured close to ours.
 
 ## Firmware
 
-- **AMD's USB4 host-to-host setting** lifts one TCP stream per cable from about 9 to about 30 Gb/s. It is a BIOS
+- **AMD's USB4 host-to-host setting** lifts one TCP stream per cable from about 9 to about 30 Gb/s on M5s, and
+  from about 11.5 to about 29 on MS-S1 Maxes. It is a BIOS
   setting, so it depends on your box's BIOS: Bosgame's BIOS 1.10 carries it, and Framework has announced it for its
   Desktops. On older BIOSes, M5 owners can turn it on from Linux
-  ([BOSGAME-M5.md](BOSGAME-M5.md#optional-the-host-to-host-setting)). It changes StrixFold's speed by a few percent at
+  ([BOSGAME-M5.md](BOSGAME-M5.md#optional-the-host-to-host-setting)), and so can MS-S1 Max owners, for the front ports
+  ([ms-s1-usb4](../tools/ms-s1-usb4/README.md)). It changes StrixFold's speed by a few percent at
   most (above).
 - **Memory for the GPU** is set by kernel options, not the BIOS: keep the BIOS's own GPU memory (UMA frame buffer) at
   its smallest value and give the GPU 124 GiB as in [BOSGAME-M5.md step 5](BOSGAME-M5.md#5-give-the-gpu-124-gib).
