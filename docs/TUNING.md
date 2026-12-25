@@ -60,6 +60,30 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+## Faster decode rounds, same output
+
+Settings that make a decode round shorter and leave its bits as they are. Each has its own key, off by default. The times
+are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
+
+- **`INDEX_TILE_SELECT=1` picks the index's tiles without a full sort.** At long contexts an index layer first picks the
+  512 best of its 64-key tiles, then the 512 best keys inside them. With 2,048 or 4,096 tiles that first step sorts all of
+  them; with 8,192 it already takes a top-k. The key makes decode rounds take the top-k at 2,048 and 4,096 too. Prompt reading
+  keeps the sort.
+
+  Which layers that is follows from the round's bucket: the deepest stream's length rounded up to a power of two, at most
+  `CONTEXT`. A layer has one tile per 64 bucket positions divided by its compression ratio (1 in layer 20, 2 in layers 2,
+  8 and 14). So a 128K bucket changes layer 20, 256K layers 2, 8, 14 and 20, and 512K layers 2, 8 and 14. These ranges are
+  worked out from the code, not timed one by one. The count, rounded up, must be exactly 2,048 or 4,096: where `CONTEXT`
+  cuts a bucket to another count, the layer runs as before.
+
+  Measured on one box in a timing run that swept the caches before each launch: 57–59 µs less a selection at 4,096
+  tiles, 18–20 µs at 2,048. The GPU test's own times (`tf-dsv41-hip-glue-test --only index_tiles`) are of warm replays,
+  where it saves less. No tok/s was measured for it alone.
+
+  `INDEX_TILE_SELECT=check` runs both ways in the rounds and layers the key changes, and a tile or an id that differs ends
+  the pair. It is slower, so never use it in a speed run. As with every key here, `serve.conf` must be the same file on
+  both boxes.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
