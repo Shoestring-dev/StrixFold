@@ -902,6 +902,8 @@ pub const Model = struct {
             .index_min_keys = m.index_min_keys,
             .engram_pipe = m.engram_pipe,
             .reply_states = o.reply_states,
+            .hipblaslt = if (gpu.backend == .hip) try @import("hipblaslt.zig").solutionFromEnv() orelse 0 else 0,
+            .vision = if (o.modalities == .text_image) visionId(if (std.c.getenv("TF_DS_VISION_ID")) |v| std.mem.span(v) else null) else "",
             .head_argmax = m.head_argmax,
         });
         return id;
@@ -938,10 +940,12 @@ pub const Model = struct {
         engram_pipe: bool = false,
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
+        hipblaslt: i32 = 0, // TF_DS_HIPBLASLT's solution: " hipblaslt=N" after reply_states=, only when set (another prompt GEMM kernel)
+        vision: []const u8 = "", // text_image: TF_DS_VISION_ID (serve_lib.sh: the routing bias's and the tower sidecar's hashes) as " vision=<id>"
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
     };
 
-    pub const plan_text_max = 640; // the longest planText, every optional setting in it
+    pub const plan_text_max = 704; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -959,7 +963,9 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        var lb: [32]u8 = undefined;
+        const lt = if (p.hipblaslt != 0) try std.fmt.bufPrint(&lb, " hipblaslt={d}", .{p.hipblaslt}) else "";
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -967,6 +973,8 @@ pub const Model = struct {
             img,
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
             if (p.reply_states) " reply_states=1" else "",
+            lt,
+            if (p.vision.len > 0) " vision=" else "", p.vision,
             ha,
         });
     }
@@ -991,6 +999,14 @@ pub const Model = struct {
     /// A launch identity from the environment (launchWord).
     fn launchId(name: [*:0]const u8) []const u8 {
         return launchWord(if (std.c.getenv(name)) |v| std.mem.span(v) else null);
+    }
+
+    /// TF_DS_VISION_ID (serve_lib.sh: "<bias 16 hex>-<sidecar SHA256SUMS 16 hex>"): at most 33 characters up to the
+    /// first space, "-" when unset or empty (a text_image launch outside serve_lib.sh).
+    fn visionId(v: ?[]const u8) []const u8 {
+        const s = v orelse return "-";
+        const end = @min(33, std.mem.indexOfScalar(u8, s, ' ') orelse s.len);
+        return if (end == 0) "-" else s[0..end];
     }
 
     /// At most 16 characters up to the first space (one key=value token of the plan), "-" when unset or empty.
@@ -2203,9 +2219,11 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .engram_pipe = true,
         .moe_atomic = true,
         .reply_states = true,
+        .hipblaslt = std.math.maxInt(i32),
+        .vision = "0123456789abcdef-0123456789abcdef",
         .head_argmax = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
@@ -2312,4 +2330,21 @@ test "split index rows leave the original plan intact when off and isolate both 
     const matom = try Model.planText(&b, p);
     try std.testing.expect(std.mem.endsWith(u8, matom, " prefill_moe_atomic=1"));
     _ = engram_prefetch;
+}
+
+test "the plan text names TF_DS_HIPBLASLT's solution and the vision files' hashes only when set" {
+    var gb: [128]u8 = undefined;
+    var buf: [Model.plan_text_max]u8 = undefined;
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = true, .pool = 8192, .streams = 4, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = try Model.gatherOrder(&gb, chunk_rows, false, false), .engram_rows = true, .deploy = "a", .bundle = "b", .conf = "c", .strict = false, .disk = true };
+    const stock = try std.testing.allocator.dupe(u8, try Model.planText(&buf, p));
+    defer std.testing.allocator.free(stock);
+    try std.testing.expect(std.mem.indexOf(u8, stock, "hipblaslt") == null and std.mem.indexOf(u8, stock, "vision") == null);
+    p.hipblaslt = 1251;
+    var want: [Model.plan_text_max]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s} hipblaslt=1251", .{stock}), try Model.planText(&buf, p));
+    p.vision = Model.visionId("0123456789abcdef-fedcba9876543210 rest");
+    try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " hipblaslt=1251 vision=0123456789abcdef-fedcba9876543210"));
+    p.hipblaslt = 0;
+    p.vision = Model.visionId(null);
+    try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " vision=-"));
 }
