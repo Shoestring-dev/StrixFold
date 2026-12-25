@@ -135,10 +135,6 @@ rank and does little for a text read for the first time. Empty or 0: off.
 
 Five settings for requests with images, all off by default; each leaves the output unchanged.
 
-**Don't set `IMAGE_ROWS_CACHE_MIB` and `IMAGE_ROWS_BUDGET_MIB` together for now.** With both on, a request whose pictures
-are partly in the cache can reserve memory ahead of an earlier one, and then neither goes on until a client gives up
-([#136](https://github.com/Shoestring-dev/StrixFold/issues/136)). Either one alone can't stall this way.
-
 - `FILL_IMAGES=1` reads a prompt with pictures in `FILL_SLICE_MS` slices like a text prompt, so the chats that are
   answering keep getting rounds while it is read, and a short request (`FILL_CUT_IN`) may cut in on it. Off, such a
   prompt is read whole and the others wait for it. It needs `FILL_SLICE_MS` above 0.
@@ -150,6 +146,6 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
 - `IMAGE_ROWS_BUDGET_MIB=1280` bounds the tower output that rank 0's encoder holds for requests: an encode that would
   pass it waits, holding no memory, until earlier requests' rows are freed (one request alone, or one a prompt pass
   waits for, always runs). It bounds host memory when several screenshot-heavy requests arrive at once.
-  Without the fix for #136, set only one of this and `IMAGE_ROWS_CACHE_MIB`: with both, picture requests can stall.
+  Builds before #146: set only one of this and `IMAGE_ROWS_CACHE_MIB`; with both, picture requests can stall.
 - `IMAGE_MEMO=65536` makes the server remember each picture's preparation by its bytes, and prepare a picture's
   payload only when the tower encodes it, which saves time and host memory on long screenshot histories.
