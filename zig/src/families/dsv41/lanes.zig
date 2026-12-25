@@ -2470,6 +2470,7 @@ test "a GPU failure that left the device faulted ends the follower, any other re
     try refused(&other, error.MissingTritonVariant);
     try refused(&other, error.OutOfDeviceMemory);
     try std.testing.expectError(error.DeviceFault, refused(&other, error.DeviceFault)); // a sticky fault: broken already
+    try std.testing.expectError(error.TileSelectMismatch, refused(&other, error.TileSelectMismatch));
     try std.testing.expectEqual(@as(usize, 0), other.asked);
 }
 
@@ -2480,6 +2481,7 @@ fn broken(err: anyerror) bool {
         error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong => true,
         // a sticky device fault (illegal address, launch failure): every later call fails, so the pair restarts
         error.DeviceFault => true,
+        error.TileSelectMismatch => true, // TF_DS_INDEX_TILE_SELECT=check: the collectives are aborted
         error.GpuContextFailed => true, // (refused: a failed GPU call that left the device faulted)
         else => false,
     };

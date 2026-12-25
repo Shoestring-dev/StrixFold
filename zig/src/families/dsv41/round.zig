@@ -20,6 +20,7 @@ const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_index = @import("tri_index.zig");
+const index_rows = @import("prefill_index_rows.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
@@ -256,6 +257,7 @@ pub const Round = struct {
     cblk: u64, // int32 [R, candidate_blocks]
     has_cblk: bool = false,
     cidx: u64, // int64 [R, index_topk]
+    tile_ref: u64 = 0, // TF_DS_INDEX_TILE_SELECT=check: int64 [index layers, 2 forms, tpos | ids, R, index_topk] (tileRef)
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
     tmax: u64, // int64 [R, nb / 64]: each 64-key tile's largest key (past TOPK_FUSED_MAX keys)
@@ -347,6 +349,13 @@ pub const Round = struct {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
     }
 
+    /// Index layer li's block of tile_ref: form 0 _topk_sel's, 1 the top-k's; what 0 the tiles (tpos), 1 the final ids.
+    fn tileRef(rd: *const Round, e: *const Engine, li: usize, form: usize, what: usize) u64 {
+        var n: usize = 0;
+        for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
+        return rd.tile_ref + (4 * n + 2 * form + what) * e.round_rows * e.c.index_topk * 8;
+    }
+
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
         const c = e.c;
         const w = e.w;
@@ -408,6 +417,12 @@ pub const Round = struct {
         rd.cblk = try a.take(R * c.candidate_blocks * 4);
         rd.has_cblk = false;
         rd.cidx = try a.take(R * c.index_topk * 8);
+        rd.tile_ref = 0;
+        if (e.tile_select == .check) {
+            var n: usize = 0;
+            for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
+            rd.tile_ref = try a.take(n * 4 * R * c.index_topk * 8);
+        }
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
         rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
@@ -737,6 +752,52 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
     return if (lay.ratio != 0) e.compressed else e.plain;
 }
 
+/// topkSelectPruned of rd.keys; a check runs both tile selections over poisoned buffers for checkTileSelect.
+fn selectPruned(e: *const Engine, rd: *const Round, li: usize, nb: usize, kk: usize, vis: u64, out: u64, top: tri_index.TopK, rows: usize) !void {
+    if (e.tile_select != .check or !tri_index.tileTakes(nb, kk)) return tri_index.topkSelectPruned(e.t, rd.keys, nb, rd.tmax, kk, vis, out, rd.pbufs, top, rows, nb);
+    const row = kk * 8;
+    for ([_]bool{ false, true }, 0..) |tiles, form| {
+        var x = top;
+        x.tiles = tiles;
+        for ([_]u64{ rd.pbufs.tpos, out }) |at| try prompt.fill(e, at, 0x55, rows * row);
+        try tri_index.topkSelectPruned(e.t, rd.keys, nb, rd.tmax, kk, vis, out, rd.pbufs, x, rows, nb);
+        for ([_]u64{ rd.pbufs.tpos, out }, 0..) |at, what| try e.ops.copyRows(e.s, at, row, rd.tileRef(e, li, form, what), row, row, rows);
+    }
+}
+
+var tile_checked: bool = false; // the first round compared has been logged
+
+/// TF_DS_INDEX_TILE_SELECT=check, after a synchronized round: the top-k's tiles and final ids against _topk_sel's.
+pub fn checkTileSelect(e: *const Engine, rd: *const Round) !void {
+    var layers: usize = 0;
+    for (e.w.layers, 0..) |lay, li| {
+        // (the layers after the candidate source score its pool: no tiles)
+        if (lay.idx_wq_b == null or li > e.c.candidate_source or !tri_index.tileTakes(rd.bucket / lay.ratio, e.c.index_topk)) continue;
+        layers += 1;
+        for ([_][]const u8{ "tile", "id" }, 0..) |what, j| try sameTiles(e, li, what, rd.tileRef(e, li, 0, j), rd.tileRef(e, li, 1, j), rd.r);
+    }
+    if (!tile_checked and layers > 0) {
+        std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT=check: rank {d}: {d} layers of its {d} rows equal", .{ e.comm.rank, layers, rd.r });
+        tile_checked = true;
+    }
+}
+
+/// Compares a check's two kept blocks (int64 [rows, index_topk]); a difference is logged and aborts the collectives.
+fn sameTiles(e: *const Engine, li: usize, what: []const u8, want_at: u64, got_at: u64, rows: usize) !void {
+    const a = std.heap.page_allocator;
+    const row = e.c.index_topk * 8;
+    const want = try a.alloc(u8, rows * row);
+    defer a.free(want);
+    const got = try a.alloc(u8, rows * row);
+    defer a.free(got);
+    try gpu.copyD2H(e.d, want, want_at);
+    try gpu.copyD2H(e.d, got, got_at);
+    const i = std.mem.indexOfDiff(u8, want, got) orelse return;
+    std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT=check: rank {d} layer {d} row {d} of {d}: {s} {d} differs between the top-k and _topk_sel", .{ e.comm.rank, li, i / row, rows, what, i % row / 8 });
+    e.comm.abort(.device_fault);
+    return error.TileSelectMismatch;
+}
+
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
 /// layer's attention partial pa [R, D] fp32 from its mixed rows x.
 fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, sh: *prompt.Shared, li: usize) !void {
@@ -866,7 +927,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const kk = @min(c.index_topk, nb);
             const pow2 = kk & (kk - 1) == 0;
             const after_src = c.candidate_source < li;
-            const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk };
+            const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk, .tiles = e.tile_select != .off };
             if (pow2 and after_src and rd.has_cblk) {
                 // past the pool's width: the pool's blocks scored alone (the same keys there; the -inf keys elsewhere
                 // left out: the same top-k), then the selection
@@ -881,7 +942,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                     // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
                     // top-k of every key when there are no more tiles than k)
                     try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
-                    try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    try selectPruned(e, rd, li, nb, kk, vis, rd.cidx, top, R);
                 } else {
                     try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
@@ -905,7 +966,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 }
                 if (nb > tri_index.topk_fused_max) {
                     try tri_index.scoreKeys(t, rd.score, rd.tmax, rd.keys, R, nb);
-                    try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    try selectPruned(e, rd, li, nb, kk, vis, rd.cidx, top, R);
                 } else {
                     try tri_index.scoreKeys(t, rd.score, null, rd.keys, R, nb);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
@@ -1631,6 +1692,88 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
             try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
         }
     }
+}
+
+test "TF_DS_INDEX_TILE_SELECT: a round's index layer picks its tiles with the top-k; check keeps both forms' tiles and ids" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        const Op = struct { f: usize, rows: c_uint };
+        var ops: [16]Op = undefined;
+        var n: usize = 0;
+        var fills: usize = 0;
+        var driver: gpu.Driver = undefined;
+        fn launch(f: gpu.abi.Function, x: c_uint, y: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            const h = @intFromPtr(f.?);
+            ops[n] = .{ .f = h, .rows = if (h == 0x500) y else x }; // copy16 has a row a grid y, topk_i64 one a grid x
+            n += 1;
+            return 0;
+        }
+        fn memset(_: ?*anyopaque, _: u8, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            fills += 1;
+            return 0;
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = null;
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    F.driver.api.hipMemsetD8Async = F.memset;
+    const d = &F.driver;
+    const tri_aux = @import("tri_aux.zig");
+    var c: @import("config.zig").Config = undefined;
+    c.index_topk = 512;
+    var layers: [3]weights.Layer = undefined;
+    for (&layers) |*lay| lay.idx_wq_b = @as(weights.Linear, undefined);
+    layers[1].idx_wq_b = null;
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    var o: ops_mod.Ops = undefined;
+    o.topk_i64 = .{ .d = d, .handle = @ptrFromInt(0x400) };
+    o.copy16 = .{ .d = d, .handle = @ptrFromInt(0x500) };
+    const aux: tri_aux.Aux = .{ .topk_i64_tiles = @as(gpu.Function, undefined) }; // (a logging Tri launches nothing)
+    var e: Engine = undefined;
+    e.s = .{ .d = d, .handle = null };
+    e.d = d;
+    e.ops = &o;
+    e.c = &c;
+    e.w = &w;
+    e.round_rows = default_rows;
+    var rd: Round = undefined;
+    rd.keys = 1 << 40;
+    rd.tmax = 2 << 40;
+    rd.ktop = 3 << 40;
+    rd.tile_ref = 4 << 40;
+    rd.pbufs = .{ .tpos = 5 << 40, .cand = 6 << 40, .every = 7 << 40 };
+    // the blocks kept for a check: one after another, a layer without an index left out
+    try std.testing.expectEqual(rd.tile_ref + 4 * default_rows * 512 * 8, rd.tileRef(&e, 2, 0, 0));
+    try std.testing.expectEqual(rd.tile_ref + 7 * default_rows * 512 * 8, rd.tileRef(&e, 2, 1, 1));
+    // 1,024, 2,048, 4,096 and 8,192 tiles
+    for ([_]usize{ 65536, 131072, 262144, 524288 }) |nb| for (1..default_rows + 1) |rows| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| {
+        var l: tri.Log = .{ .gpa = std.testing.allocator };
+        defer l.deinit();
+        F.n = 0;
+        F.fills = 0;
+        e.t = .{ .log = &l, .aux = &aux };
+        e.tile_select = mode;
+        const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(&e), .run = prompt.torchTopk, .tiles = mode != .off };
+        try selectPruned(&e, &rd, 2, nb, 512, 8 << 40, 9 << 40, top, rows);
+        const takes = nb == 131072 or nb == 262144;
+        const twice = takes and mode == .check;
+        const got = l.items.items;
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 2), got.len);
+        if (twice) try std.testing.expectEqualStrings("_topk_sel", got[0].name);
+        const tiles_by_topk = nb == 524288 or (takes and mode != .off);
+        try std.testing.expectEqualStrings(if (tiles_by_topk) "_topk_finish" else "_topk_sel", got[got.len - 2].name);
+        try std.testing.expectEqualStrings("aux.topk_i64_tiles", got[got.len - 1].name);
+        var topks: usize = 0;
+        for (F.ops[0..F.n]) |x| {
+            topks += @intFromBool(x.f == 0x400);
+            try std.testing.expectEqual(rows, x.rows);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(tiles_by_topk)), topks);
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 0), F.n - topks);
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 0), F.fills);
+    };
 }
 
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
