@@ -94,6 +94,10 @@ pub const Kernels = struct {
     glinear: [17][3][2]?gpu.Function = @splat(@splat(@splat(null))),
     /// exl3.glinear_pair by K2 (mul1, 4 warps; HIP): a group and the linear that reads its rotated outputs, one launch.
     glinear_pair: [17]?gpu.Function = @splat(null),
+    /// TF_DS_DENSE_KERNEL=1: the kernels of launches above low_rows rows, by K2 (mul1) and warps; null: glinear's.
+    glinear_over: [17][2]?gpu.Function = @splat(@splat(null)),
+    /// Likewise the pair's; null: glinear_pair's.
+    glinear_pair_over: [17]?gpu.Function = @splat(null),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
 
@@ -117,6 +121,13 @@ pub const Kernels = struct {
         }
         if (!found_rot) return error.MissingKernel;
         return k;
+    }
+
+    /// The glinear kernel of a launch of m rows (mul1).
+    pub fn one(k: *const Kernels, k2: usize, wk: u32, m: usize) ?gpu.Function {
+        const w: usize = if (wk == 8) 1 else 0;
+        if (m > low_rows) if (k.glinear_over[k2][w]) |f| return f;
+        return k.glinear[k2][codebook_mul1][w];
     }
 
     pub fn unload(k: *Kernels) void {
@@ -221,7 +232,7 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
             any_z = any_z or pj.sk > 1;
         }
         a.discard = @intFromBool(discard and any_z);
-        const f = k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
+        const f = k.one(first.layer.k2, pf.wk, m) orelse return error.MissingKernel;
         var args: gpu.Args = .{};
         args.add(a);
         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
@@ -236,6 +247,24 @@ pub const pair_ctl_bytes = 64;
 
 /// The K2s exl3.glinear_pair is built for; a layer of any other keeps two launches.
 pub const pair_k2s = [_]u32{ 8, 10, 12 };
+
+/// The K2s TF_DS_DENSE_KERNEL has kernels for, the pair's; a layer of any other keeps its kernel.
+pub const form_k2s = pair_k2s;
+/// The most rows a launch of its exl3.glinear_rp (16-bit decode) takes; above them that decode gains nothing.
+pub const low_rows = 8;
+
+/// Whether DENSE_KERNEL's kernels run `l`: an EXL3 linear of one of their K2.
+pub fn formed(l: weights.Linear) bool {
+    return l.dense == 0 and std.mem.indexOfScalar(u32, &form_k2s, l.k2) != null;
+}
+
+/// TF_DS_DENSE_KERNEL: unset, "" or 0 off, 1 on, anything else refused.
+pub fn denseKernelSetting(value: ?[]const u8) error{BadSetting}!bool {
+    const v = value orelse return false;
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return error.BadSetting;
+}
 
 /// TF_DS_DENSE_FUSE: off, one launch where pairShape allows, or both ways compared.
 pub const FuseMode = enum {
@@ -282,7 +311,8 @@ pub fn pairKernel(k: *const Kernels, calls: []const Call, last: Call, m: usize) 
         group[i] = c.layer;
         cols += c.layer.n;
     }
-    return pairOf(k, group[0..calls.len], last.layer);
+    const f = pairOf(k, group[0..calls.len], last.layer) orelse return null;
+    return if (m > low_rows) k.glinear_pair_over[last.layer.k2] orelse f else f;
 }
 
 /// `calls`, then `last`, in one launch of pairKernel's f: glinear's programs; z holds both launches' partials.
@@ -320,6 +350,12 @@ test "TF_DS_DENSE_FUSE's values, and the K2s one launch takes" {
         const b: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = @intCast(k2) };
         try std.testing.expectEqual(k2 == 8 or k2 == 10 or k2 == 12, pairShape(&.{ a, a, a, a }, b));
     }
+}
+
+test "TF_DS_DENSE_KERNEL's values" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try denseKernelSetting(v));
+    try std.testing.expect(try denseKernelSetting("1"));
+    for ([_][]const u8{ "2", "on", "1 ", "r", "rp", "rows", "check" }) |v| try std.testing.expectError(error.BadSetting, denseKernelSetting(v));
 }
 
 test "plans as linear.py makes them" {
