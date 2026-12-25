@@ -122,6 +122,21 @@ it needs a free stream slot and room in the pool like any request. The others wa
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
+## The drafter pass
+
+Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. The rounds then verify as many
+of them as look worth their time.
+
+- **`DRAFT_MARGIN=1` picks how many drafts to verify from one more signal.** By default that choice reads only the
+  drafter's own confidence in each draft. With 1 it also reads how far the draft led the second-best token when the
+  drafter picked it. From the same input a pass still drafts the same tokens, and the model still picks every reply
+  token. What changes is how many drafts a round verifies, and so where the next pass starts. On two MS-S1 MAXes (1214
+  pack) with one chat, rounds verified about 7 to 8 % fewer drafts and gave about 1.4 % fewer tokens each, in a run that
+  had other switches on too. A replay with measured round times puts the gain at +0.88 % decode speed: that is a model's
+  figure, not a tok/s measurement. The rule is a fit made for the 1214 pack's drafter on generated prompts, so another
+  model or drafter needs its own; leave it off there. Both boxes must run the same setting, or the pair refuses to start
+  with a line that says which box has it. Without the kernels in the kit it stays off, and the log says so.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the

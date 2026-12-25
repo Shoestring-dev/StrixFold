@@ -81,6 +81,12 @@ pub const MarkovRacePartsArgs = extern struct { a: MarkovRaceArgs, pv: u64, pi: 
 pub const markov_race_part_block = 256;
 pub const markov_race_finish_block = 64;
 
+/// tf_ds_aux_markov_race_top2_args: the tiles' race with their runner-ups, pr fp32 [n_rows, n_part].
+pub const MarkovRaceTop2Args = extern struct { p: MarkovRacePartsArgs, pr: u64 };
+/// tf_ds_aux_markov_margin_args: each row's margin of the ranks' gathered bests g fp32 [world, n_rows, 4] into out.
+pub const MarkovMarginArgs = extern struct { g: u64, out: u64, o_stride: i64, n_rows: i32, world: i32 };
+pub const markov_margin_block = 32;
+
 /// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
 pub const RoutePartsArgs = extern struct {
     s: u64,
