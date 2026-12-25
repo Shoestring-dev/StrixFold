@@ -57,8 +57,8 @@ USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix H
 
 ## Built with the community
 
-Most of what has made StrixFold steadier and more capable since November came from its contributors: 74 pull
-requests from people other than us so far.
+Most of what has made StrixFold steadier and more capable since November came from its contributors: 78 merged
+pull requests from people other than us, up to 21 December.
 
 - **A pair that fails cleanly instead of hanging.** A lost or failed box now ends the pair rather than leaving the other
   one waiting: rank 0 watches the control links while idle ([derekwheel](https://github.com/derekwheel)), keepalive probes on the control link
@@ -70,10 +70,11 @@ requests from people other than us so far.
 - **Safer inputs.** Pictures checked and size-bounded before they are decoded, and a refused Engram row that no longer
   leaks its buffers ([dturini12](https://github.com/dturini12)).
 - **More to run.** 1214 support, images on the GPU, prompt states on disk and inside replies, and a longer-reaching
-  thinking-loop guard ([dturini12](https://github.com/dturini12)); RDMA ([TheBeaninator](https://github.com/TheBeaninator)), with Intel E810 cards and both cables at once
+  thinking-loop guard ([dturini12](https://github.com/dturini12)); EXL3 packs with odd bit widths, such as 2.5 bpw
+  ([jonathanbweeks](https://github.com/jonathanbweeks)); RDMA ([TheBeaninator](https://github.com/TheBeaninator)), with Intel E810 cards and both cables at once
   ([tibcsi0407](https://github.com/tibcsi0407)).
 - **Faster and leaner.** Faster decode, a faster start-up and about a quarter less GPU memory for prompt reading
-  ([derekwheel](https://github.com/derekwheel)), plus prompt and decode trims ([dturini12](https://github.com/dturini12), [jabata](https://github.com/jabata), [StormstoutLau](https://github.com/StormstoutLau)) and
+  ([derekwheel](https://github.com/derekwheel), with Oren Aksakal and Jose Mejia-Perez), plus prompt and decode trims ([dturini12](https://github.com/dturini12), [jabata](https://github.com/jabata), [StormstoutLau](https://github.com/StormstoutLau)) and
   idle proxy threads that stop burning CPU ([cc-bjojac](https://github.com/cc-bjojac), [dturini12](https://github.com/dturini12)).
 - **More places to run it.** Fedora in rootless Podman ([derekwheel](https://github.com/derekwheel)), Framework Desktops on Ubuntu
   ([dineshr93](https://github.com/dineshr93)), Void Linux and the Acemagic F9A ([enncoded](https://github.com/enncoded)), and the cache and timing counters that help

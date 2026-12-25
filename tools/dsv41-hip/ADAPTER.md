@@ -4,6 +4,17 @@ Owner: w-arch. Status: v1 approved by the integration owner on 2026-10-19 with t
 below was read from the sources or measured read-only on node1 on 2026-10-18 (PDT), and is marked where it is a decision
 rather than a fact.
 
+This is the design as written in October, kept for its reasons. Some files it names are not in this repository, or have
+another name now:
+
+| Named below | Today |
+|---|---|
+| `zig/src/gpu/gpu.zig` | `zig/src/gpu/hip_facade.zig` and `cuda_facade.zig`, checked against `interface.zig` |
+| `zig/src/gpu/hip/runtime.zig`, `args.zig`, `graph_split.zig` | not here; that folder has the backend's files |
+| `tools/dsv41-hip/kernels.zon` | `zig/kernels/hip/dsv41/registry.json` |
+| `inventory_cuda.py`, `CUDA-SITES.md`, `cuda_sites.json` | not here |
+| `rename_cuda_to_gpu.py` | not here: the rename is done |
+
 Inputs read:
 - baseline tree `1beea23831603b98242311979137e91da4e92f25` (bertholomus/TensorFold 3ff3b2ac + TP2 patches 0001-0003), the
   copy in `tf-port/critic-a/wt-am` (same tree hash as node1 `~/tfp/src/TensorFold` branch `strix-port-base`);

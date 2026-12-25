@@ -1,13 +1,11 @@
 # Images for DeepSeek: describe, then ask
 
-DeepSeek-V4.1-Flash on StrixFold reads text only. We give it images the way you'd describe a photo to someone on the
+StrixFold can read images itself, with the model's own vision tower on the GPU: set `MODALITIES=text_image`
+([ADAPTER.md 8.1](../tools/dsv41-hip/ADAPTER.md) has the setup and limits). It is off by default. This page is the other
+way, for a pair that serves text only. We give DeepSeek images the way you'd describe a photo to someone on the
 phone: a small vision model writes a factual description, DeepSeek answers from it, and when the description doesn't
 settle a detail, DeepSeek asks the vision model one narrower question with a `look_at_image` tool. It needs no change to
 the engine, and the vision model runs on your own machine in about 7 GB of memory.
-
-(Native image input in the engine is a different route, under review in two alternative pull requests:
-[#6](https://github.com/Shoestring-dev/StrixFold/pull/6) runs the vision tower in a CPU worker, and
-[#21](https://github.com/Shoestring-dev/StrixFold/pull/21) runs it on the GPU.)
 
 ## How it works
 

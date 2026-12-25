@@ -11,8 +11,8 @@ only reads.
 The two boxes play different parts. **node0** is rank 0 and serves the API. **node1** is rank 1, and it is also where
 you build and run the scripts. Pick which box is which before you start.
 
-Our published numbers come from a pair of AMD Ryzen AI Halo boxes (see [Tested on](../README.md#tested-on)). We've
-also run pairs of Bosgame M5s: their speed, cooling and USB4 links are in [BOSGAME-M5.md](BOSGAME-M5.md). To run
+Our own December numbers come from a pair of Bosgame M5s (see [Tested on](../README.md#tested-on)), October's from a
+pair of AMD Ryzen AI Halo boxes. The M5s' speed, cooling and USB4 links are in [BOSGAME-M5.md](BOSGAME-M5.md). To run
 StrixFold's userspace in a rootless Podman container on Fedora instead, see [FEDORA-PODMAN.md](FEDORA-PODMAN.md).
 
 ## 1. What you need
@@ -400,7 +400,7 @@ bundle. A full 1M window read cold takes about 16 minutes ([RESULTS.md](RESULTS.
 
 ### Benchmark
 
-The published numbers come from `qual/qual_bench.sh`, which runs the prompt set of the published two-DGX-Spark
+Our numbers in [RESULTS.md](RESULTS.md) come from `qual/qual_bench.sh`, which runs the prompt set of the published two-DGX-Spark
 benchmark ([RESULTS.md](RESULTS.md#how-we-measure)). It starts its own run, so stop the server first.
 
 It needs the benchmark's prompt file, from the repository and commit that `source_lock.json` names under `recipe`:
@@ -417,9 +417,12 @@ qual/qual_bench.sh bench '$HOME/tfp/run/conf/my.conf' first --reps 5 --prefill 2
 
 Results land in `~/tfp/qual/out/bench-first/`.
 
-Ours, from [Results](../README.md#results):
-- One chat writes 52.8 tok/s: the mean of the eight category medians, drafting on.
-- Prompt reading is 1,414 tok/s at 2,952 tokens and 1,543 tok/s at 11,594 tokens.
+Ours, from [RESULTS.md](RESULTS.md), with drafting on. One chat is the mean of the eight category medians:
+
+| Pair | One chat | Prompt reading, 2,952 tokens | Prompt reading, 11,594 tokens |
+|---|---:|---:|---:|
+| 2 × Bosgame M5, 18 December | 59.5 tok/s | 1,262 tok/s | 1,424 tok/s |
+| 2 × Ryzen AI Halo, 20 October | 52.8 tok/s | 1,414 tok/s | 1,543 tok/s |
 
 Prompts longer than about 8,000 tokens need a larger `CONTEXT` in your configuration
 ([Settings that matter](../tools/dsv41-hip/BUILD_AND_RUN.md#settings-that-matter)).

@@ -167,6 +167,7 @@ That evidence lives on the boxes it was measured on, so on yours the suites abov
 
 - A request whose prompt plus `max_tokens` exactly fills the context is refused with a 500; one token over is a 400,
   as it should be.
-- After the other rank fails, rank 0 stays up answering 500 while `/health` still says "ok": restart both ranks.
+- After the other rank fails, rank 0 answers 503 on `/health` for about half a second, then exits with status 3. Start
+  both ranks again.
 - With `MODALITIES=text` (the default) images are refused: the text capability never opens the vision tower. With
   `text_image`, a request's images are limited as ADAPTER.md 8.1 says, each limit a 400.
