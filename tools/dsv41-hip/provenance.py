@@ -26,7 +26,11 @@ def sha256_file(path, chunk=1 << 24):
 
 
 def _git(cwd, *args):
-    p = subprocess.run(["git", "-C", cwd, *args], capture_output=True)
+    """git's stdout, or None: not a checkout, or a box without git (then the DEPLOY.json rules apply)."""
+    try:
+        p = subprocess.run(["git", "-C", cwd, *args], capture_output=True)
+    except FileNotFoundError:
+        return None
     return p.stdout if p.returncode == 0 else None
 
 

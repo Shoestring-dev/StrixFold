@@ -4,6 +4,7 @@
     python3 -m unittest tools/dsv41-hip/test_verify_inputs.py
 """
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,12 +54,13 @@ class RopeReference(unittest.TestCase):
 class Lock(unittest.TestCase):
     NIXLAB = HERE / "locks" / "nixlab-1214-31507125.json"
 
-    def run_verify(self, tmp, *extra):
+    def run_verify(self, tmp, *extra, tools=HERE, env=None):
         out = Path(tmp) / "report.json"
         args = [sys.executable, str(HERE / "verify_inputs.py"), str(Path(tmp) / "bundle"), "--rank", "0",
                 "--expect-manifest-sha256", "0" * 64, "--model", tmp, "--engram-dir", tmp, "--check-bin", tmp,
-                "--tools", str(HERE), "--kit-commit", "0" * 40, "--output", str(out), *extra]
-        subprocess.run(args, capture_output=True, text=True)
+                "--tools", str(tools), "--kit-commit", "0" * 40, "--output", str(out), *extra]
+        p = subprocess.run(args, capture_output=True, text=True, env=env)
+        self.assertTrue(out.exists(), f"exit {p.returncode} and no report:\n{p.stderr}")
         return json.loads(out.read_text())
 
     def test_without_lock_the_1017_lock_is_used(self):
@@ -83,6 +85,21 @@ class Lock(unittest.TestCase):
         self.assertEqual(rep["checks"]["lock_in_pinned_tools"]["status"], "fail")
         self.assertEqual(rep["status"], "fail")
         self.assertNotIn("lock", rep)
+
+    def test_a_box_without_git_still_gets_a_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_git = dict(os.environ, PATH=tmp)
+            vendored = self.run_verify(tmp, env=no_git)
+            other = Path(tmp) / "kit"
+            other.mkdir()
+            unknown = self.run_verify(tmp, tools=other, env=no_git)
+        self.assertEqual(vendored["checks"]["lock_in_pinned_tools"]["status"], "pass")
+        self.assertIsNone(vendored["provenance"]["git_head"])
+        self.assertIsNone(vendored["provenance"]["script_committed"])
+        # tools whose commit nobody can read are not pinned
+        self.assertEqual(unknown["checks"], {"input_tools_pinned": unknown["checks"]["input_tools_pinned"]})
+        self.assertEqual(unknown["checks"]["input_tools_pinned"]["status"], "fail")
+        self.assertEqual(unknown["status"], "fail")
 
     def test_every_lock_pins_its_file_manifests(self):
         from snapshot_files import load_snapshot

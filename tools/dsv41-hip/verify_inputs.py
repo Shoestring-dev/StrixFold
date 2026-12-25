@@ -68,6 +68,14 @@ def rope_reference_path(given: Path | None, bundle: Path, rows: int) -> Path:
     return shipped if shipped.exists() else Path(f"{bundle.resolve()}.rope-reference.json")
 
 
+def git_text(cwd: Path, *args: str) -> str:
+    """git's stdout, or "" on a box without git: no commit is known then, so tools_identity does not call them pinned."""
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return ""
+
+
 def tools_identity(tools: Path, kit_commit: str) -> dict:
     """The input tools' source: this directory (vendored), a copy kept in this repository under it (a pack's own inputs: the
     kit's tools with another checkpoint's lock), or a clean kit checkout at kit_commit. A copy counts as pinned when its
@@ -85,15 +93,13 @@ def tools_identity(tools: Path, kit_commit: str) -> dict:
             bad = [str(p.relative_to(root)) for p in files if want.get(str(p.relative_to(root))) != file_sha256(p)]
             return {"path": str(tools.resolve()), "kind": "repository copy (deployment)", "commit": d.get("commit"),
                     "files": len(files), "unrecorded_or_changed": bad, "pinned": not bad and bool(files)}
-        git = lambda *a: subprocess.run(["git", "-C", str(tools), *a], capture_output=True, text=True)
-        head = git("rev-parse", "HEAD").stdout.strip()
-        dirty = git("status", "--porcelain", "--untracked-files=all", "--", ".").stdout.strip()
+        head = git_text(tools, "rev-parse", "HEAD").strip()
+        dirty = git_text(tools, "status", "--porcelain", "--untracked-files=all", "--", ".").strip()
         return {"path": str(tools.resolve()), "kind": "repository copy (checkout)", "commit": head or None,
                 "files": len(files), "clean": head != "" and dirty == "", "pinned": head != "" and dirty == "" and bool(files)}
-    git = lambda *a: subprocess.run(["git", "-C", str(tools), *a], capture_output=True, text=True)
-    top = git("rev-parse", "--show-toplevel").stdout.strip()
-    head = git("rev-parse", "HEAD").stdout.strip()
-    clean = top != "" and git("status", "--porcelain").stdout == ""
+    top = git_text(tools, "rev-parse", "--show-toplevel").strip()
+    head = git_text(tools, "rev-parse", "HEAD").strip()
+    clean = top != "" and git_text(tools, "status", "--porcelain") == ""
     is_tools_dir = top != "" and tools.resolve() == (Path(top) / "tools" / "dsv41-hip").resolve()
     return {"path": str(tools.resolve()), "kind": "component kit checkout", "checkout": top or None, "head": head or None,
             "expected": kit_commit, "clean": clean, "is_kit_tools_dir": is_tools_dir,
