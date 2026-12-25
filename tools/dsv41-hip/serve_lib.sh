@@ -145,6 +145,8 @@ serve_load() {
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
     die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB up to 65536 (empty or 0: none), not $ENGRAM_ROW_CACHE_MIB"
+  ENGRAM_READAHEAD=${ENGRAM_READAHEAD:-0}
+  case "$ENGRAM_READAHEAD" in 0|1) ;; *) die "ENGRAM_READAHEAD must be 0 or 1, not $ENGRAM_READAHEAD";; esac
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
     die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
@@ -364,6 +366,8 @@ serve_env() {
   if [ "$REPLY_STATES" = 1 ]; then SERVE_ENV+=(TF_DS_REPLY_STATES=1); fi
   # the Engram row cache, each rank its own (not in the handshake: the rows are the tables' bytes); nothing when off
   if [ "${ENGRAM_ROW_CACHE_MIB:-0}" -gt 0 ]; then SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB"); fi
+  # the Engram scale pages asked for ahead, both ranks alike (the same bytes); nothing when off
+  if [ "$ENGRAM_READAHEAD" = 1 ]; then SERVE_ENV+=(TF_DS_ENGRAM_READAHEAD=1); fi
   # each rank log line starts with its UTC time, both ranks alike; nothing at all when off
   if [ "$LOG_TIME" = 1 ]; then SERVE_ENV+=(TF_LOG_TIME=1); fi
   # a dense projection's prompt GEMM through hipBLASLt's solution 1251, both ranks alike (hipblaslt.zig): gfx1151's

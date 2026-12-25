@@ -268,6 +268,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles by the top-k (HIP; same bits, not in the plan)
+    engram_readahead: bool = false, // TF_DS_ENGRAM_READAHEAD: an Engram row's scale page asked for before its weight is read
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; same bits, not in the plan)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
@@ -464,6 +465,10 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_EXPERTS_FUSED=0 splits the experts at every row count: TF_DS_EXPERTS_SPLIT_ROWS must be 0", .{});
             return error.BadSetting;
         }
+        m.engram_readahead = readaheadFrom(if (std.c.getenv("TF_DS_ENGRAM_READAHEAD")) |v| std.mem.span(v) else null) catch |err| {
+            std.log.err("dsv41: TF_DS_ENGRAM_READAHEAD must be empty, 0 or 1", .{});
+            return err;
+        };
         // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2; elsewhere the full gather is the only path)
         m.head_argmax = try headArgmaxFrom(if (std.c.getenv("TF_DS_HEAD_ARGMAX")) |v| std.mem.span(v) else null);
         if (gpu.backend != .hip or o.world != 2) {
@@ -737,6 +742,8 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
+            m.epool.?.readahead = m.engram_readahead;
+            if (m.engram_readahead) std.log.info("dsv41: TF_DS_ENGRAM_READAHEAD=1: an Engram row's scale page is asked for before its weight is read", .{});
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.prefill_chunk);
             if (try rowCacheMib()) |mib| {
                 m.ecache = try engramCache(gpa, io, &m.tables.?, c, mib, m.prefill_chunk * (m.eh.?.hi - m.eh.?.lo));
@@ -2133,6 +2140,12 @@ test "with reply states a dropped kept state's buffer serves the next one; witho
     try std.testing.expect(m.snap_spare == null);
 }
 
+test "TF_DS_ENGRAM_READAHEAD: unset, empty and 0 are off, 1 is on, anything else is refused" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expect(!try readaheadFrom(v));
+    try std.testing.expect(try readaheadFrom("1"));
+    for ([_][]const u8{ "2", "on", "check", "01", " 1" }) |v| try std.testing.expectError(error.BadSetting, readaheadFrom(v));
+}
+
 test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(null));
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(""));
@@ -2289,6 +2302,13 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+/// TF_DS_ENGRAM_READAHEAD: 1: on; unset, empty or 0: off.
+fn readaheadFrom(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    return if (std.mem.eql(u8, s, "1")) true else error.BadSetting;
 }
 
 /// TF_DS_ENGRAM_ROW_CACHE_MIB: the dense Engram row cache's MiB on this rank; unset, empty or 0: none.

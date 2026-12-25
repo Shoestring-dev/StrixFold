@@ -165,6 +165,15 @@ question on a long document, a turn whose kept state went) skips the drive: on a
 re-read took 14.0 s with it against 23.6 s without, the same logits either way. It costs that much host memory on each
 rank and does little for a text read for the first time. Empty or 0: off.
 
+`ENGRAM_READAHEAD=1` can shorten a read that misses the page cache. A row's weight and its scale lie on two pages, and a
+reader thread waits for one and then for the other. With the key it first asks the kernel for the scale's page, then reads
+the weight, so the two reads can overlap. The kernel may ignore the request; the bytes are the same either way.
+
+On a pair of MS-S1 MAXes, a cold gather's median went from 2.27 to 2.01 ms on one box and from 1.144 to 1.125 ms on the
+other. From those medians we project 0.2 to 0.4% faster decode; no tok/s was measured. Rows already in the page cache gain
+nothing, and each costs one more system call. The key acts on prompt reading too, which was not timed, and does nothing for
+reads under `ENGRAM_AIO=1`. Off by default.
+
 ## Pictures
 
 Five settings for requests with images, all off by default; each leaves the output unchanged.
