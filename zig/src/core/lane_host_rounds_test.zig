@@ -27,6 +27,8 @@ const Seen = struct {
     short_decoded: [chunks]usize = @splat(0),
     long_at_short: ?usize = null, // the long pass's chunks read when the short pass began
     long_at_short_done: ?usize = null, // and when the short request ended
+    lanes_at_long_done: ?usize = null, // the backend's lanes when the long request ended
+    decoded_at_long_done: usize = 0, // and the decoding stream's tokens
     // the requests themselves outlive each submit call: the streams keep their eos and the engine reads them
     decoder_request: Request = .{ .prompt = &decoder, .max_tokens = 1, .drafts = false },
     long_request: Request = .{ .prompt = &long, .max_tokens = 1, .drafts = false },
@@ -63,6 +65,10 @@ const Seen = struct {
             .tokens => |t| q.tokens[i].appendSlice(std.testing.allocator, t) catch {},
             .finished => |f| {
                 q.done[i] = f.reason;
+                if (i == 2) {
+                    q.lanes_at_long_done = q.target.lanes.count();
+                    q.decoded_at_long_done = q.tokens[1].items.len;
+                }
                 if (i == 3) q.long_at_short_done = q.long_chunks;
             },
             else => {},
@@ -202,9 +208,8 @@ test "a paused pass cancelled between rounds frees its lane; the decoder goes on
         try std.testing.expectEqual(@as(?Reason, Reason.cancelled), r.seen.waitDone(2));
         try std.testing.expectEqual(@as(usize, 0), r.seen.tokens[2].items.len);
         try std.testing.expectEqual(@as(usize, 3), r.seen.long_chunks); // no slice after the chunk it was cancelled in
-        try std.testing.expectEqual(@as(usize, 1), r.target.lanes.count()); // its lane went, the decoder's stays
-        const before = r.seen.count(1);
-        while (r.seen.count(1) < before + 4) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        try std.testing.expectEqual(@as(?usize, 1), r.seen.lanes_at_long_done); // its lane went, the decoder's stays
+        while (r.seen.count(1) < r.seen.decoded_at_long_done + 4) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
         try r.finish();
         try expectReply(&decoder, r.seen.tokens[1].items);
     }
