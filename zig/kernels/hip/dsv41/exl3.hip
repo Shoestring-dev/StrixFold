@@ -206,11 +206,34 @@ __device__ __forceinline__ uint32_t mul1_hash(uint32_t w) {
 #endif
 }
 
+// The dense kernels' forms (TF_DS_DENSE_KERNEL), bits equal in all; FORM_PK16: decode_pair on 16-bit multiplies.
+constexpr int FORM_LANE = 1, FORM_PK16 = 2;
+
+// FORM_LANE: hides the 1-row path's lane, so its LaneWin is not hoisted and held in registers by the other path too.
+template <int FORM>
+__device__ __forceinline__ int form_lane(int lane) {
+    if constexpr (FORM & FORM_LANE) asm volatile("" : "+v"(lane));
+    return lane;
+}
+
 // Two consecutive values from the 32 stream bits u at the first window's start -> packed fp16 pair (low half the
 // first): MUL1's exact decode, fp16(0x6400 + bytesum(w * 0x83DCD12D)) * fp16(0x1EEE) + fp16(0xC931) in one fused fp16
 // multiply-add.
-template <int D>
+template <int D, int FORM = 0>
 __device__ __forceinline__ uint32_t decode_pair(uint32_t u) {
+    if constexpr (FORM & FORM_PK16) {
+        // w * 0x83DCD12D = w * 0xD12D + (w * 0x83DC << 16) mod 2^32: both second products in one multiply
+        typedef uint16_t us2 __attribute__((ext_vector_type(2)));
+        const uint32_t v1 = __builtin_amdgcn_ubfe(u, 16 - D, 16);
+        const us2 pv = __builtin_bit_cast(us2, (u & 0xffff0000u) | v1) * __builtin_bit_cast(us2, 0x83dc83dcu);  // bitcast-ok: whole u32 to u16x2
+        const uint32_t pw = __builtin_bit_cast(uint32_t, pv);  // bitcast-ok: a whole u16x2 to u32, no lane extract
+        const uint32_t h0 = (u >> 16) * 0xd12du + (pw & 0xffff0000u), h1 = v1 * 0xd12du + (pw << 16);
+        const uint32_t t0 = __builtin_amdgcn_sad_u8(h0, 0u, 0x64006400u);
+        const uint32_t t = __builtin_amdgcn_sad_hi_u8(h1, 0u, t0);
+        h2 tv = __builtin_bit_cast(h2, t);  // bitcast-ok: a whole u32 to f16x2, no lane extract
+        tv = __builtin_elementwise_fma(tv, __builtin_bit_cast(h2, 0x1eee1eeeu), __builtin_bit_cast(h2, 0xc931c931u));  // bitcast-ok: whole-vector constants
+        return __builtin_bit_cast(uint32_t, tv);  // bitcast-ok: a whole f16x2 to u32, no lane extract
+    }
     const uint32_t w0 = u >> 16;
     const uint32_t w1 = __builtin_amdgcn_ubfe(u, 16 - D, 16);
     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_hash(w0), 0u, 0x64006400u);   // low half: 0x6400 + bytesum
@@ -222,10 +245,10 @@ __device__ __forceinline__ uint32_t decode_pair(uint32_t u) {
 
 // This lane's 8 values of the tile at `tw` (words in LDS or global memory): k rows 8 h .. 8 h + 7 of column c, as four
 // packed pairs (rows 8 h + 2 q, 8 h + 2 q + 1).
-template <int K2>
+template <int K2, int FORM = 0>
 __device__ __forceinline__ void decode_own(const uint32_t* tw, const LaneWin<K2>& w, uint32_t (&own)[4]) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q) own[q] = decode_pair<LaneWin<K2>::D>(__builtin_amdgcn_alignbit(tw[w.hi[q]], tw[w.lo[q]], w.sh[q]));
+    for (int q = 0; q < 4; ++q) own[q] = decode_pair<LaneWin<K2>::D, FORM>(__builtin_amdgcn_alignbit(tw[w.hi[q]], tw[w.lo[q]], w.sh[q]));
 }
 
 // The tile's B fragment for column lane & 15: this lane's eight k (8 h .. 8 h + 7) from its own decode, then its
@@ -288,7 +311,7 @@ __device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, a), __builtin_bit_cast(h2, b), c, false);  // bitcast-ok: whole u32 to f16x2
 }
 
-template <int K2>
+template <int K2, int FORM = 0>
 __device__ __forceinline__ void strip_tiles_1row(const uint32_t* tiles, int64_t step, int kt0, int n, const _Float16* xrow,
                                                  uint32_t* st, int lane, f32x8 (&acc)[8]) {
     constexpr int TW = 4 * K2, LW = 8 * TW / 32;
@@ -320,7 +343,7 @@ __device__ __forceinline__ void strip_tiles_1row(const uint32_t* tiles, int64_t 
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             uint32_t own[4];
-            decode_own<K2>(st + t * TW, win, own);
+            decode_own<K2, FORM>(st + t * TW, win, own);
             float a = dot2(own[0], x.x, s[t]);
             a = dot2(own[1], x.y, a);
             a = dot2(own[2], x.z, a);
@@ -343,7 +366,7 @@ __device__ __forceinline__ void strip_tiles_1row(const uint32_t* tiles, int64_t 
 // lane: row lane / 2, k half lane % 2, from xlane; nothing past row R - 1) are loaded one step ahead and staged in xst
 // (32 uint4, the wave's own); each row's half is then read back as a broadcast. acc as WMMA's C layout: lane l,
 // float i -> row 2 i + (l >> 4), column 16 t + (l & 15).
-template <int K2, int RM, int TT, int t0>
+template <int K2, int RM, int TT, int t0, int FORM = 0>
 __device__ __forceinline__ void strip_rows_part(const uint32_t* tiles, int64_t step, int kt0, int n, const _Float16* xlane,
                                                 int R, uint32_t* st, uint4* xst, int lane, f32x8 (&acc)[8]) {
     constexpr int TW = 4 * K2, PW = TT * TW, RL = (PW + 31) / 32;
@@ -380,7 +403,7 @@ __device__ __forceinline__ void strip_rows_part(const uint32_t* tiles, int64_t s
         lds_fence();
         uint32_t own[TT][4];
 #pragma unroll
-        for (int t = 0; t < TT; ++t) decode_own<K2>(st + t * TW, win, own[t]);
+        for (int t = 0; t < TT; ++t) decode_own<K2, FORM>(st + t * TW, win, own[t]);
 #pragma unroll
         for (int r = 0; r < RM; ++r) {
             if (r < R) {
@@ -417,16 +440,16 @@ __device__ __forceinline__ void strip_rows_part(const uint32_t* tiles, int64_t s
     }
 }
 
-template <int K2>
+template <int K2, int FORM = 0>
 __device__ __forceinline__ void strip_tiles_rows(const uint32_t* tiles, int64_t step, int kt0, int n, const _Float16* xlane,
                                                  int R, uint32_t* st, uint4* xst, int lane, f32x8 (&acc)[8]) {
     if (n <= 0) return;
     if (R <= 8) {
-        strip_rows_part<K2, 8, 8, 0>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
+        strip_rows_part<K2, 8, 8, 0, FORM>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
     } else {
-        strip_rows_part<K2, 16, 4, 0>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
+        strip_rows_part<K2, 16, 4, 0, FORM>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
         __builtin_amdgcn_wave_barrier();   // the second part restages st and xst
-        strip_rows_part<K2, 16, 4, 4>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
+        strip_rows_part<K2, 16, 4, 4, FORM>(tiles, step, kt0, n, xlane, R, st, xst, lane, acc);
     }
 }
 
@@ -599,39 +622,79 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
     if (threadIdx.x == 0) counters[nb] = 0;                     // every program of the block has arrived
 }
 
+// glinear_body's PAIR: a wait's polls at most, each at least 128 clocks (s_sleep 2): 3 s or more at 2.9 GHz.
+constexpr int PAIR_POLLS = 1 << 26;
+
 // glinear for a block of any layer of the group (linear_grouped.cu glinear_kernel): blocks first_i ..
 // first_i + N_i / 128 * SK_i - 1 are layer i's, block b of them the 128-column block b % (N_i / 128) of K split
 // b / (N_i / 128); wave w of the WK takes k tiles split * per_warp * WK + w * per_warp .. + per_warp - 1. Rows run in
 // passes of 16; the waves' sums are added in wave order (rows 0-7, then 8-15) and, with SK > 1, the splits' partials
 // (Z [SK, M, N]) in split order by the block that completes the (pass, column block), which leaves its counter zero.
-template <int K2, int WK>
-__device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
+template <int K2, int WK, bool PAIR = false, int FORM = 0>
+__device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args, int32_t* ctl = nullptr) {
     constexpr int TW = 4 * K2;
     extern __shared__ __attribute__((aligned(16))) float red[];   // WK * min(M, 8) * 128 floats (the launcher's)
     __shared__ __attribute__((aligned(16))) uint32_t stage[WK][8 * TW];
     __shared__ int last_sh;
     const int M = args.M, RH = M < 8 ? M : 8;
+    int task = (int)blockIdx.x;
+    if constexpr (PAIR)
+        if (M < 1 || M > 16) __builtin_trap();                  // one pass: a second would count its blocks twice
+    // PAIR: tasks are tickets: a last-layer task waits only for tasks running blocks already hold, and those never wait
+    if constexpr (PAIR) {
+        if (threadIdx.x == 0) last_sh = atomicAdd(ctl, 1);
+        __syncthreads();
+        task = __builtin_amdgcn_readfirstlane(last_sh);
+        __syncthreads();                                        // last_sh is written again below
+    }
     int li = 0;
 #pragma unroll
     for (int q = 1; q < TF_DS_EXL3_GMAX; ++q)
-        if (q < args.n && (int)blockIdx.x >= args.l[q].first) li = q;
+        if (q < args.n && task >= args.l[q].first) li = q;
     const tf_ds_exl3_glayer& L = args.l[li];
     const _Float16* xh = reinterpret_cast<const _Float16*>(L.xh);
     float* Z = reinterpret_cast<float*>(L.Z);
     int* counters = reinterpret_cast<int*>(L.counters);
     const int K = L.K, N = L.N, SK = L.SK;
     const int NB = N >> 7;
-    const int b = (int)blockIdx.x - L.first;
+    const int b = task - L.first;
+    if constexpr (PAIR)
+        if (b < 0 || b >= NB * SK) __builtin_trap();            // tickets left by another launch
     const int nb = b % NB, split = b / NB;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int per_warp = (K >> 4) / SK / WK;
     const int kt0 = split * (per_warp * WK) + wave * per_warp;
     const uint32_t* tiles = reinterpret_cast<const uint32_t*>(L.T) + nb * L.stride_nb;
     const int col0 = nb * 128;
+    // PAIR's ctl, int32 [16], zero between launches: [0] tickets, [1] readers past their wait, [8 + split] blocks ready
+    const bool reader = PAIR && li == args.n - 1;
+    if constexpr (PAIR) {
+        if (reader) {
+            const int need = (K / SK) >> 7;                     // the column blocks its K range spans
+            if (threadIdx.x == 0) {
+                // a ctl that was not zero, or a launch that cannot finish, traps after seconds instead of hanging the GPU
+                int got, polls = 0;
+                while ((got = __hip_atomic_load(ctl + 8 + split, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) < need) {
+                    if (++polls > PAIR_POLLS) __builtin_trap();
+                    __builtin_amdgcn_s_sleep(2);
+                }
+                if (got != need) __builtin_trap();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                if (__hip_atomic_fetch_add(ctl + 1, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == NB * SK - 1) {
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) __hip_atomic_store(ctl + q, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            __threadfence();                                    // every wave's caches see the rows
+        }
+    }
 #if !defined(EXL3_WIDE) || EXL3_WIDE
-    if (M >= EXL3_WIDE_MIN) {
-        glinear_wide<K2, WK>(args, L, red, stage[wave], &last_sh);
-        return;
+    if constexpr (!PAIR) {
+        if (M >= EXL3_WIDE_MIN) {
+            glinear_wide<K2, WK>(args, L, red, stage[wave], &last_sh);
+            return;
+        }
     }
 #endif
 
@@ -643,10 +706,10 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
         // every row in the 1-row order (row invariance: a row's outputs do not depend on M); the rows' staging is the
         // wave's first 128 floats of red, free until the pass's reduction (its barrier)
         if (R == 1) {
-            strip_tiles_1row<K2>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)m0 * L.ldx, stage[wave], lane, acc);
+            strip_tiles_1row<K2, FORM>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)m0 * L.ldx, stage[wave], form_lane<FORM>(lane), acc);
         } else {
             const int ar = m0 + min(lane >> 1, R - 1);
-            strip_tiles_rows<K2>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)ar * L.ldx, R, stage[wave],
+            strip_tiles_rows<K2, FORM>(tiles, L.stride_k, kt0, per_warp, xh + (size_t)ar * L.ldx, R, stage[wave],
                                  reinterpret_cast<uint4*>(red + wave * 128), lane, acc);
         }
 
@@ -709,6 +772,15 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
                     finish_store(L, v, lane, (size_t)m0 + r, col0);
                 }
                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
+                if constexpr (PAIR) {
+                    if (!reader) {                              // its 128 columns are in rxh: count them for their split
+                        __threadfence();
+                        __syncthreads();
+                        const tf_ds_exl3_glayer& D = args.l[args.n - 1];
+                        if (threadIdx.x == 0)
+                            __hip_atomic_fetch_add(ctl + 8 + (L.roff + col0) / (D.K / D.SK), 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
             }
         }
         __syncthreads();                                        // red is reused in the next pass
@@ -752,6 +824,35 @@ TF_DS_EXL3_GLINEAR(12, 8)
 TF_DS_EXL3_GLINEAR(16, 4)
 TF_DS_EXL3_GLINEAR(16, 8)
 #undef TF_DS_EXL3_GLINEAR
+
+// a group, then the linear that reads its rotated outputs (wo_a, wo_b), in one launch of up to 16 rows
+#define TF_DS_EXL3_GLINEAR_PAIR(K2_)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_glinear_pair_k##K2_##_w4(tf_ds_exl3_gargs args, int32_t* ctl) { \
+        glinear_body<K2_, 4, true>(args, ctl);                                                                          \
+    }
+TF_DS_EXL3_GLINEAR_PAIR(8)
+TF_DS_EXL3_GLINEAR_PAIR(10)
+TF_DS_EXL3_GLINEAR_PAIR(12)
+#undef TF_DS_EXL3_GLINEAR_PAIR
+
+// TF_DS_DENSE_KERNEL's kernels: rp for launches of up to 8 rows, r above
+#define TF_DS_EXL3_FORM(NAME, F_, K2_)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_glinear_##NAME##_k##K2_##_w4(tf_ds_exl3_gargs args) {   \
+        glinear_body<K2_, 4, false, F_>(args);                                                                          \
+    }                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_glinear_##NAME##_k##K2_##_w8(tf_ds_exl3_gargs args) {   \
+        glinear_body<K2_, 8, false, F_>(args);                                                                          \
+    }                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_glinear_pair_##NAME##_k##K2_##_w4(tf_ds_exl3_gargs args, int32_t* ctl) { \
+        glinear_body<K2_, 4, true, F_>(args, ctl);                                                                      \
+    }
+TF_DS_EXL3_FORM(r, FORM_LANE, 8)
+TF_DS_EXL3_FORM(r, FORM_LANE, 10)
+TF_DS_EXL3_FORM(r, FORM_LANE, 12)
+TF_DS_EXL3_FORM(rp, FORM_LANE | FORM_PK16, 8)
+TF_DS_EXL3_FORM(rp, FORM_LANE | FORM_PK16, 10)
+TF_DS_EXL3_FORM(rp, FORM_LANE | FORM_PK16, 12)
+#undef TF_DS_EXL3_FORM
 
 // Row-tiled batched input rotation (16 rows per WG, up to 4 layers): holds suh in registers across all 16 rows
 // (16x fewer WGs and suh loads than rot_in) and reads shared x once when args.shared_x != 0 (e.g. wq_a + wkv).

@@ -266,6 +266,8 @@ pub const Model = struct {
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
+    dense_kernel: bool = false, // TF_DS_DENSE_KERNEL: the dense linears on kernels of fewer registers (HIP)
+    dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -453,6 +455,19 @@ pub const Model = struct {
             }
             m.head_argmax = .off;
         }
+        m.dense_fuse = try exl3_linear.FuseMode.parse(if (std.c.getenv("TF_DS_DENSE_FUSE")) |v| std.mem.span(v) else null);
+        if (m.dense_fuse != .off and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
+        m.dense_kernel = exl3_linear.denseKernelSetting(if (std.c.getenv("TF_DS_DENSE_KERNEL")) |v| std.mem.span(v) else null) catch |e| {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL must be 0 or 1", .{});
+            return e;
+        };
+        if (m.dense_kernel and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL needs a HIP build", .{});
+            return error.BadSetting;
+        }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
@@ -573,7 +588,7 @@ pub const Model = struct {
             m.ops = try hip_load.ops(m.kit, caps.wall_clock_hz);
             m.ex = try hip_load.exact(m.kit);
             m.pf = try hip_load.exl3Prefill(m.kit);
-            m.lg = try hip_load.exl3Linear(m.kit);
+            try m.bindDense();
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
             var nb: [32]u8 = undefined;
@@ -581,6 +596,7 @@ pub const Model = struct {
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
+            if (m.dense_fuse != .off) try hip_load.densePairs(&m.w, &m.lg);
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
@@ -656,7 +672,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .dense_fuse = m.dense_fuse };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -911,6 +927,17 @@ pub const Model = struct {
     fn resolveHcInline() error{BadSetting}!bool {
         tri_hc.inline_mix = try tri_hc.inlineSetting(if (std.c.getenv(tri_hc.inline_env)) |v| std.mem.span(v) else null);
         return tri_hc.inline_mix;
+    }
+
+    /// The dense linears' kernels from the kit, as TF_DS_DENSE_KERNEL says; logs how many layers take the new ones.
+    pub fn bindDense(m: *Model) !void {
+        m.lg = hip_load.exl3Linear(m.kit, m.dense_kernel) catch |e| {
+            if (e == error.NoDenseForm) std.log.err("dsv41: TF_DS_DENSE_KERNEL=1: the kit has not all of its exl3.glinear_r, _rp and exl3.glinear_pair_r, _rp: rebuild it", .{});
+            return e;
+        };
+        if (!m.dense_kernel) return;
+        const n = hip_load.denseForms(&m.w);
+        std.log.info("dsv41: TF_DS_DENSE_KERNEL=1: {d} dense linears of {d} of the {d} layers (the drafter's too){s} on exl3.glinear_rp up to {d} rows and exl3.glinear_r above", .{ n.linears, n.layers, n.of, if (n.head) " and the head" else "", exl3_linear.low_rows });
     }
 
     pub const PlanParts = struct {
@@ -1903,6 +1930,7 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
+        if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {
