@@ -60,6 +60,7 @@ pub const Config = struct {
     // the round loop learns nothing from the clock: the depth rule's costs, a shared round's overhead and the planner's
     // prices stay what the tables and defaults say, so a request's widths depend on its tokens only (repeatable runs)
     frozen_timing: bool = false,
+    keep_drafts: bool = false, // KEEP_DRAFTS: a shared round's streams keep every draft their batch computed (depth.zig)
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
@@ -130,6 +131,17 @@ pub const Config = struct {
         c.draft_bypass_at = at;
     }
 
+    /// Whether shared rounds draft every stream in one pass and size their windows by the head's chances.
+    fn batchedChances(c: *const Config) bool {
+        return c.family_streams and c.family_mtp and c.node_probabilities and c.draft_streams and !c.head_trees;
+    }
+
+    /// KEEP_DRAFTS, for the same backends; elsewhere it stays off (false when it was asked for).
+    pub fn setKeepDrafts(c: *Config, on: bool) bool {
+        c.keep_drafts = on and c.batchedChances();
+        return c.keep_drafts == on;
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -137,6 +149,14 @@ pub const Config = struct {
         c.lane_costs.deinit(gpa);
     }
 };
+
+/// A switch's environment value: unset or "0" off, "1" on, anything else refused.
+pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadSetting;
+}
 
 test "setup derives widths like Python" {
     const gpa = std.testing.allocator;
@@ -146,4 +166,23 @@ test "setup derives widths like Python" {
     try std.testing.expectEqual(@as(u32, 16), c.base_width);
     try std.testing.expectEqual(@as(u32, 4), c.most_drafts);
     try std.testing.expect(c.family_mtp and c.family_streams);
+}
+
+test "KEEP_DRAFTS: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {
+    try std.testing.expect(!try switchSetting(null));
+    try std.testing.expect(!try switchSetting("0"));
+    try std.testing.expect(try switchSetting("1"));
+    for ([_][]const u8{ "", "2", "on" }) |v| try std.testing.expectError(error.BadSetting, switchSetting(v));
+    const gpa = std.testing.allocator;
+    var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
+    var c = try Config.init(gpa, m, 6, 5);
+    defer c.deinit(gpa);
+    try std.testing.expect(!c.keep_drafts);
+    try std.testing.expect(c.setKeepDrafts(true) and c.keep_drafts);
+    try std.testing.expect(c.setKeepDrafts(false) and !c.keep_drafts);
+    m.mtp = false; // drafts off
+    var plain = try Config.init(gpa, m, 6, 5);
+    defer plain.deinit(gpa);
+    try std.testing.expect(!plain.setKeepDrafts(true) and !plain.keep_drafts);
+    try std.testing.expect(plain.setKeepDrafts(false));
 }
