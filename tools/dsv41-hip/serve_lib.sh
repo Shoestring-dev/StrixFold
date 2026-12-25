@@ -123,6 +123,11 @@ serve_load() {
     die "REPLY_STATES=1 needs PROMPT_CACHE_GIB > 0 (the prompt cache holds the states)"
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
+  DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
+  case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
+  [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
+  DRAFT_CONF=${DRAFT_CONF:-0}
+  case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -350,6 +355,10 @@ serve_env() {
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
+  # the drafter's head on the rows its steps read, both ranks (1 changes no gather; check's are in the handshake's plan)
+  if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
+  # the drafter's confidences from aux.draft_conf, each rank its own (hipBLAS's bits: not in the handshake)
+  if [ "$DRAFT_CONF" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_CONF="$DRAFT_CONF"); fi
   # the states inside replies, both ranks alike (the handshake's plan says reply_states=1); nothing at all when off
   if [ "$REPLY_STATES" = 1 ]; then SERVE_ENV+=(TF_DS_REPLY_STATES=1); fi
   # the Engram row cache, each rank its own (not in the handshake: the rows are the tables' bytes); nothing when off

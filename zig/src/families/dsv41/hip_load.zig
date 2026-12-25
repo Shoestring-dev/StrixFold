@@ -58,6 +58,7 @@ pub const params = struct {
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxDraftConf = extern struct { a: tri_aux.DraftConfArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
 
     // EXL3: exl3_prefill.zig
@@ -114,6 +115,8 @@ comptime {
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
     sameLayout(tri_aux.TopkTilesArgs, C.tf_ds_aux_topk_tiles_args);
+    sameLayout(tri_aux.DraftConfArgs, C.tf_ds_aux_draft_conf_args);
+    if (C.TF_DS_AUX_DRAFT_CONF_D != tri_aux.conf_d or C.TF_DS_AUX_DRAFT_CONF_RANK != tri_aux.conf_rank) @compileError("abi.h's aux.draft_conf widths are not tri_aux's");
     sameLayout(exl3_prefill.PRotItem, C.tf_ds_exl3_prot_item);
     sameLayout(exl3_prefill.PRotArgs, C.tf_ds_exl3_prot_args);
     sameLayout(exl3_prefill.PGemmItem, C.tf_ds_exl3_pgemm_item);
@@ -226,6 +229,7 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .route_parts = try optional(kit, "aux.route_parts", p.AuxRouteParts),
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
+        .draft_conf = try optional(kit, "aux.draft_conf", p.AuxDraftConf),
     };
 }
 
@@ -249,6 +253,7 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -601,7 +606,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .draft_conf = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -617,6 +622,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(norm.route(t, 16, 0, 32, 6, 2.5, 384, 48, 64, 2048, 384, 7), .{.{ ax.route_parts.?, p.AuxRouteParts }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    try expectPacked(@import("draft.zig").confRows(t, ax.draft_conf.?, .{ .xc = 16, .emb = 32, .tok = 48, .w = 64, .out = 80, .invalid = 96, .n_rows = 33, .steps = 3, .block = 5, .vocab = 129280 }), .{.{ ax.draft_conf.?, p.AuxDraftConf }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
