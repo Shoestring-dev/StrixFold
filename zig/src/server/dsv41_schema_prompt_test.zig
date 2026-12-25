@@ -263,6 +263,30 @@ test "TF_DSV41_SCHEMA_PROMPT off: every recorded conversation's prompt ids are t
     try std.testing.expectEqual(@as(usize, 43), compared);
 }
 
+test "a chat's earlier thinking is dropped, and kept when a message carries tools: a user message's are not written out (#134)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var off: Served = undefined;
+    try off.start(a, false);
+    defer off.srv.deinit();
+    const rest =
+        \\"content":"Part 1"},{"role":"assistant","content":"ok K1","reasoning_content":"R1."},
+        \\{"role":"user","content":"Which key?"},{"role":"assistant","content":"K1","reasoning_content":"R2."},
+        \\{"role":"user","content":"Part 2"}]
+    ;
+    const head = "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}System\u{ff5c}>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    const user = "<\u{ff5c}User\u{ff5c}>";
+    const reply = "<\u{ff5c}Assistant\u{ff5c}>";
+    const end = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+    const dropped = head ++ user ++ "Part 1" ++ reply ++ "</think>ok K1" ++ end ++ user ++ "Which key?" ++ reply ++ "</think>K1" ++ end ++ user ++ "Part 2" ++ reply ++ "<think>";
+    const kept = head ++ user ++ "Part 1" ++ reply ++ "<think>R1.</think>ok K1" ++ end ++ user ++ "Which key?" ++ reply ++ "<think>R2.</think>K1" ++ end ++ user ++ "Part 2" ++ reply ++ "<think>";
+    for ([_][]const u8{ "", "\"tools\":[{}]," }, [_][]const u8{ dropped, kept }) |mark, want| {
+        const messages = (try json.parse(a, try std.mem.concat(a, u8, &.{ "[{\"role\":\"user\",", mark, rest }))).ok;
+        try std.testing.expectEqualStrings(want, try bytesOf(a, try off.prepared(a, messages, &.{}, true, null)));
+    }
+}
+
 test "the switch on adds the block only to a request with a response_format, on an empty system message the encoder's way" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
