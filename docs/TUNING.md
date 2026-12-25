@@ -122,6 +122,21 @@ it needs a free stream slot and room in the pool like any request. The others wa
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
+## The drafter pass
+
+Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. These settings make the pass
+cheaper. Each is off by default, and the replies stay the same.
+
+- **`DRAFT_CONF=1` computes the drafts' confidences in one kernel.** The confidence of a draft decides whether a round
+  verifies it. By default it is an hipBLAS product, with copies and conversions of the rows before it. The kernel adds up
+  the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
+  chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
+  boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
+  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
+  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
+  `check` is refused.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the
