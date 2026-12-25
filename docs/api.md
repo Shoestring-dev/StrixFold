@@ -367,8 +367,9 @@ in `serve.conf` (off as shipped; it needs `PROMPT_CACHE_GIB` above 0) also keeps
 (a conversation holds its newest two and the ones at 2,048-token boundaries), so the next turn re-reads little of the
 previous reply. The client must send the reply back unchanged, its thinking and tool calls included: a state is used
 only when its tokens are an exact prefix of the new prompt. With thinking on and no tools in the request, the chat
-template leaves earlier thinking out, so such a chat gains nothing. It is not bit-exact: a reply can differ depending on
-whether its conversation resumed from such a state.
+template leaves earlier thinking out, so such a chat gains nothing, unless `chat_template_kwargs.drop_thinking` is
+false: the thinking then stays in the prompt, and the states inside the reply can be used. It is not bit-exact: a reply
+can differ depending on whether its conversation resumed from such a state.
 
 The chat template (`tools/dsv41-hip/assets/chat_template.jinja`) writes the prompt in this order:
 
