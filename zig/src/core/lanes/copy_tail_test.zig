@@ -1,0 +1,463 @@
+//! COPY_TAIL on the fake target: the rows it adds are its rule's, and no reply changes with them.
+const std = @import("std");
+const Config = @import("config.zig").Config;
+const Cost = @import("config.zig").Cost;
+const copy_off = @import("config.zig").copy_off;
+const Engine = @import("engine.zig").Engine;
+const Plan = @import("windows.zig").Plan;
+const allocate = @import("windows.zig").allocate;
+const sm = @import("stream.zig");
+const fake = @import("fake.zig");
+const ev = @import("events.zig");
+const SuffixLookup = @import("proposer.zig").SuffixLookup;
+const Sampling = @import("sampling.zig").Sampling;
+
+const gpa = std.testing.allocator;
+
+/// The served geometry: a block of five drafts, 16 rows a round, four streams.
+fn served(ms: *const [16]f64) !Config {
+    var costs: [16]Cost = undefined;
+    for (&costs, ms, 1..) |*c, v, w| c.* = .{ .width = @intCast(w), .ms = v };
+    var c = try Config.init(gpa, .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .window_costs = costs[0..6], .shared_costs = &costs, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true }, 16, 15);
+    errdefer c.deinit(gpa);
+    if (!try c.setCopyTail("5") or !c.setKeepDrafts(true) or !c.setRateBlend(true)) return error.RulesOff;
+    return c;
+}
+
+/// Made-up rounds: `match` and `tail` are a tail's matching tokens and rows, `granted` the drafts and rows to verify.
+const Rounds = struct {
+    ms: [16]f64,
+    rounds: []const struct {
+        overhead: f64,
+        rate: f64, // the long-run tokens a ms (0: not learned yet)
+        streams: []const struct { chances: []const f64, match: u32, tail: u32, granted: u32 },
+    },
+};
+
+test "the rows of a round with tails are a second implementation's, one to four streams" {
+    const parsed = try std.json.parseFromSlice(Rounds, gpa, @embedFile("fixtures/copy_tail_rounds.json"), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var cfg = try served(&parsed.value.ms);
+    defer cfg.deinit(gpa);
+    const Heads = struct {
+        streams: [4]sm.Stream = undefined,
+        chances: [4][]const f64 = undefined,
+
+        fn of(ctx: *anyopaque, s: *sm.Stream, out: []f64) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            for (&h.streams, h.chances) |*x, c| if (x == s) @memcpy(out, c[0..out.len]);
+        }
+    };
+    var heads: Heads = .{};
+    for (&heads.streams) |*s| s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &.{1}, .max_new = 100 });
+    defer for (&heads.streams) |*s| s.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa, .chance = Heads.of, .chance_ctx = &heads };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var wide: [5]usize = @splat(0);
+    var trimmed: usize = 0; // a held block of five cut below five, its tail gone
+    for (parsed.value.rounds) |r| {
+        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer engine.deinit();
+        const n = r.streams.len;
+        try engine.rule.overhead.append(gpa, .{ .streams = @intCast(n), .ms = r.overhead });
+        if (r.rate > 0) try engine.rule.pace.append(gpa, .{ .streams = @intCast(n), .rounds = 64, .tokens = r.rate, .ms = 1 });
+        const text = [_]u32{ 7, 8, 9, 10, 11 };
+        var plans: [4]Plan = undefined;
+        for (r.streams, 0..) |s, i| {
+            heads.chances[i] = s.chances;
+            const held: u32 = @intCast(s.chances.len);
+            const tail = held == 5 and s.match >= 8 and s.tail > 0;
+            plans[i] = .{ .stream = &heads.streams[i], .position = 1, .kind = if (held > 0) .head else .none, .held = held, .tokens = if (tail) text[0..s.tail] else &.{}, .tail = if (tail) s.match else 0 };
+        }
+        try allocate(&engine, plans[0..n]);
+        var rows = n;
+        for (plans[0..n], r.streams) |p, s| {
+            try std.testing.expectEqual(s.granted, p.count());
+            try std.testing.expectEqual(@min(s.granted, 5), p.held);
+            try std.testing.expectEqual(s.granted > 5, p.tail > 0);
+            try std.testing.expectEqualSlices(u32, text[0..s.granted -| 5], p.tokens);
+            if (s.chances.len > 0) try std.testing.expectEqual(@min(s.granted, 5), p.stream.granted.?);
+            rows += p.count();
+            wide[n] += @intFromBool(s.granted > 5);
+            trimmed += @intFromBool(s.match >= 8 and s.tail > 0 and s.granted < 5);
+        }
+        try std.testing.expect(rows <= 16);
+    }
+    for (wide[1..]) |w| try std.testing.expect(w > 10);
+    try std.testing.expect(trimmed > 10);
+}
+
+const served_ms = [_]f64{ 33.05, 38.07, 43.32, 48.51, 53.60, 58.86, 65.19, 71.20, 77.60, 83.49, 89.12, 94.56, 99.86, 105.05, 110.32, 115.60 };
+
+const phrase = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26 };
+/// A text that repeats itself and leaves its own copies at every joint.
+const wander = phrase ++ [_]u32{ 50, 51 } ++ phrase ++ [_]u32{ 52, 53, 54 } ++ phrase[3..].* ++ [_]u32{55};
+
+const Case = struct { max_new: u32 = 150, sampling: ?Sampling = null, think_budget: u32 = 0, drafts: bool = true };
+
+const Run = struct {
+    emitted: [4][]u32 = @splat(&.{}),
+    tails: [4]sm.Tails = @splat(.{}),
+    reasons: [4]sm.Reason = @splat(.none),
+    widest: usize = 0,
+    rows: usize = 0,
+    states: usize = 0,
+
+    fn deinit(r: Run) void {
+        for (r.emitted) |e| gpa.free(e);
+    }
+};
+
+/// Sure of its drafts but for one stretch in five.
+fn sure(_: *anyopaque, s: *sm.Stream, out: []f64) void {
+    var run: f64 = if (s.cache_len % 5 == 0) 0.4 else 0.99;
+    for (out) |*o| {
+        o.* = run;
+        run *= 0.985;
+    }
+}
+
+/// A state inside the reply, taken as its round ends: the cache's first `at` rows are the text's.
+const Marks = struct {
+    target: *fake.Fake,
+    seen: usize = 0,
+    bad: usize = 0,
+
+    fn at(ctx: *anyopaque, s: *sm.Stream, n: u32) void {
+        const m: *Marks = @ptrCast(@alignCast(ctx));
+        m.seen += 1;
+        const saved = m.target.save(s, n) catch {
+            m.bad += 1;
+            return;
+        };
+        defer m.target.drop(saved);
+        const rows: *std.ArrayList(u32) = @ptrCast(@alignCast(saved));
+        if (s.cache_len - n >= 11 or !std.mem.eql(u32, rows.items, s.context.items[0..n])) m.bad += 1;
+    }
+};
+
+fn play(prompt: []const u32, pattern: []const u32, start: usize, cases: []const Case, tail: u32) !Run {
+    return playBeside(copy_off, prompt, pattern, start, cases, tail);
+}
+
+/// `match`: COPY_MATCH, which opens copy windows only with `tail` 0.
+fn playBeside(match: i64, prompt: []const u32, pattern: []const u32, start: usize, cases: []const Case, tail: u32) !Run {
+    const copies = tail == 0 and match != copy_off;
+    var cfg = try served(&served_ms);
+    defer cfg.deinit(gpa);
+    cfg.copy_tail = tail;
+    cfg.enter_match = match;
+    var none: u8 = 0;
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = start, .probe_prompt = prompt.len, .pattern = pattern, .wrong_every = 13, .cycle_noise = true, .chance = sure, .chance_ctx = &none };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var log = ev.Log.init(gpa);
+    defer log.deinit();
+    engine.log = &log;
+    var marks: Marks = .{ .target = &target };
+    var lookups: [4]SuffixLookup = undefined;
+    var streams: [4]sm.Stream = undefined;
+    const ids = [_][]const u8{ "a", "b", "c", "d" };
+    for (cases, 0..) |c, i| {
+        lookups[i] = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+        streams[i] = try sm.Stream.init(gpa, .{ .id = ids[i], .prompt = prompt, .max_new = c.max_new, .eos = &.{96}, .sampling = c.sampling, .drafts = c.drafts, .proposer = lookups[i].proposer(), .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .reuse = .{ .reply_rows = 16, .reply_hook = .{ .ptr = &marks, .at = Marks.at } } });
+    }
+    defer for (streams[0..cases.len], lookups[0..cases.len]) |*s, *l| {
+        s.deinit(gpa);
+        l.deinit();
+    };
+    for (streams[0..cases.len]) |*s| try engine.addStream(s);
+    while (engine.activeCount() > 0) {
+        // no tail reaches past the reply's length or its thinking budget
+        const alone = engine.activeCount() == 1;
+        var room: i64 = 0;
+        if (alone) for (streams[0..cases.len]) |*s| {
+            if (!s.finished) room = s.draftRoom();
+        };
+        const before = target.verified_rows;
+        try engine.step();
+        const rows = target.verified_rows - before;
+        if (alone and rows > 6) try std.testing.expect(rows <= room);
+    }
+    var out: Run = .{ .widest = target.max_verify_rows, .rows = target.verified_rows, .states = marks.seen };
+    errdefer out.deinit();
+    try std.testing.expectEqual(@as(usize, 0), marks.bad);
+    for (streams[0..cases.len], 0..) |*s, i| {
+        out.emitted[i] = try gpa.dupe(u32, s.emitted());
+        out.tails[i] = s.tails;
+        out.reasons[i] = s.reason;
+        try std.testing.expectEqual(copies, lookups[i].judged_tokens > 0); // a tail is no copy window
+    }
+    if (!copies) for (log.events.items) |e| {
+        const kind = field(e, "ev").?.str;
+        if (std.mem.eql(u8, kind, "round")) {
+            // nothing behind an end-of-sequence token in a tail
+            const window = field(e, "window").?.u32s;
+            if (window.len > 6) if (std.mem.indexOfScalar(u32, window, 96)) |k| try std.testing.expectEqual(window.len - 1, k);
+        } else if (std.mem.eql(u8, kind, "overhead") and field(e, "streams").?.int == 1) {
+            try std.testing.expect(field(e, "rows").?.int <= 6);
+        }
+    };
+    return out;
+}
+
+fn field(e: []const ev.Field, k: []const u8) ?ev.Value {
+    for (e) |x| if (std.mem.eql(u8, x.k, k)) return x.v;
+    return null;
+}
+
+test "a tail changes no reply: alone and shared, greedy and sampled, through length limits, thinking budgets and plain streams" {
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    const hot: Sampling = .{ .seed = 3, .temperature = 0.8, .top_k = 0, .top_p = 0.95 };
+    const all = [_]Case{
+        .{ .max_new = 300 },
+        .{ .max_new = 217, .sampling = hot },
+        .{ .max_new = 251, .think_budget = 140 },
+        .{ .max_new = 190, .sampling = .{ .seed = 8, .temperature = 1.0, .top_k = 0, .top_p = 0.95 } },
+        .{ .max_new = 160 },
+        .{ .max_new = 90, .drafts = false },
+    };
+    const sets = [_][]const Case{ all[0..1], all[1..2], all[2..3], all[3..4], all[0..2], all[1..4], all[0..4], all[2..6] };
+    var widest: usize = 0;
+    var lost: u64 = 0; // tail rows that did not land
+    for (sets) |cases| {
+        const off = try play(&prompt, &wander, 0, cases, 0);
+        defer off.deinit();
+        try std.testing.expect(off.widest <= if (cases.len == 1) @as(usize, 6) else 16);
+        for ([_]u32{ 2, 5 }) |tail| {
+            const on = try play(&prompt, &wander, 0, cases, tail);
+            defer on.deinit();
+            var sum: sm.Tails = .{};
+            for (cases, 0..) |c, i| {
+                if (c.think_budget == 0) try std.testing.expectEqual(@as(usize, c.max_new), off.emitted[i].len);
+                try std.testing.expectEqualSlices(u32, off.emitted[i], on.emitted[i]);
+                try std.testing.expectEqual(off.reasons[i], on.reasons[i]);
+                try std.testing.expectEqual(sm.Tails{}, off.tails[i]);
+                const t = on.tails[i];
+                if (!c.drafts) try std.testing.expectEqual(sm.Tails{}, t);
+                try std.testing.expect(t.found >= t.rounds and t.rows >= t.rounds and t.rows >= t.kept);
+                inline for (@typeInfo(sm.Tails).@"struct".field_names) |name| @field(sum, name) += @field(t, name);
+            }
+            try std.testing.expect(sum.kept > 0 and on.states > 0);
+            lost += sum.rows - sum.kept;
+            try std.testing.expect(on.widest <= if (cases.len == 1) @as(usize, 6 + tail) else 16);
+            if (cases.len == 1) try std.testing.expect(on.widest > 6);
+            if (cases.len == 1) widest = @max(widest, on.widest);
+        }
+    }
+    try std.testing.expect(lost > 0 and widest == 11);
+}
+
+test "a tail that holds the reply's end stops there, wherever the end falls" {
+    var with_end: usize = 0;
+    for (24..56) |n| {
+        // the prompt has the answer and its end already; the reply says it again
+        var answer: [57]u32 = undefined;
+        for (answer[0..n], 0..) |*t, i| t.* = @intCast(10 + (i * 7) % 47);
+        answer[n] = 96;
+        var prompt: [60]u32 = undefined;
+        @memcpy(prompt[0 .. n + 1], answer[0 .. n + 1]);
+        prompt[n + 1 ..][0..3].* = .{ 80, 81, 82 };
+        const off = try play(prompt[0 .. n + 4], answer[0 .. n + 1], 0, &.{.{}}, 0);
+        defer off.deinit();
+        const on = try play(prompt[0 .. n + 4], answer[0 .. n + 1], 0, &.{.{}}, 5);
+        defer on.deinit();
+        try std.testing.expectEqualSlices(u32, answer[0 .. n + 1], off.emitted[0]);
+        try std.testing.expectEqualSlices(u32, off.emitted[0], on.emitted[0]);
+        try std.testing.expectEqual(sm.Reason.stop, on.reasons[0]);
+        with_end += @intFromBool(on.tails[0].kept > 0);
+    }
+    try std.testing.expect(with_end > 20);
+}
+
+/// Shared rounds of 40 ms, the first of each size 500 ms.
+const ColdClock = struct {
+    target: *fake.Fake,
+    before: usize = 0,
+    seen: [17]bool = @splat(false),
+    ms: f64 = 0,
+    sizes: usize = 0,
+
+    fn start(ptr: *anyopaque) void {
+        const c: *ColdClock = @ptrCast(@alignCast(ptr));
+        c.seen[c.target.verified_rows - c.before] = true; // the round before, timed or not
+        c.before = c.target.verified_rows;
+        c.ms = 0;
+    }
+
+    fn elapsed(ptr: *anyopaque, _: @import("backend.zig").Mark) f64 {
+        const c: *ColdClock = @ptrCast(@alignCast(ptr));
+        if (c.ms == 0) {
+            const rows = c.target.verified_rows - c.before;
+            c.ms = served_ms[rows - 1] + 3.0;
+            if (!c.seen[rows]) {
+                c.ms = 500;
+                c.sizes += 1;
+            }
+        }
+        return c.ms;
+    }
+};
+
+test "a round size's first launch stays out of the learned overhead with COPY_TAIL set, and is learned as ever without" {
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    for ([_]bool{ true, false }) |tails| {
+        var cfg = try served(&served_ms);
+        defer cfg.deinit(gpa);
+        if (!tails) cfg.copy_tail = 0;
+        cfg.enter_match = copy_off;
+        var none: u8 = 0;
+        var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &wander, .wrong_every = 13, .chance = sure, .chance_ctx = &none };
+        defer target.deinit();
+        var clock: ColdClock = .{ .target = &target };
+        var engine = Engine.init(gpa, &cfg, target.backend(), .{ .ptr = &clock, .vtable = &.{ .start = ColdClock.start, .elapsed_ms = ColdClock.elapsed } });
+        defer engine.deinit();
+        var lookups: [2]SuffixLookup = undefined;
+        var streams: [2]sm.Stream = undefined;
+        for (&streams, &lookups) |*s, *l| {
+            l.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &prompt, .max_new = 200, .proposer = l.proposer() });
+        }
+        defer for (&streams, &lookups) |*s, *l| {
+            s.deinit(gpa);
+            l.deinit();
+        };
+        for (&streams) |*s| try engine.addStream(s);
+        var most: f64 = 0;
+        while (engine.activeCount() > 0) {
+            try engine.step();
+            for (engine.rule.overhead.items) |o| most = @max(most, o.ms);
+        }
+        try std.testing.expect(clock.sizes > 3 and engine.rule.overhead.items.len > 0);
+        try std.testing.expectEqual(tails, engine.tailed);
+        if (tails) try std.testing.expectApproxEqAbs(@as(f64, 3.0), most, 1e-6) else try std.testing.expect(most > 50);
+    }
+}
+
+test "the rows a tail kept are the reply's: none past the token a stop ends it at" {
+    const Stop = struct {
+        fn at(ctx: *anyopaque, reply: []const u32) bool {
+            const n: *const usize = @ptrCast(@alignCast(ctx));
+            return reply.len >= n.*;
+        }
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    var cfg = try served(&served_ms);
+    defer cfg.deinit(gpa);
+    var inside: usize = 0; // replies that ended among a tail's rows
+    for (60..90) |end| {
+        var none: u8 = 0;
+        var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &phrase, .wrong_every = 1000, .chance = sure, .chance_ctx = &none };
+        defer target.deinit();
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer engine.deinit();
+        var lookup = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+        defer lookup.deinit();
+        var stop = end;
+        var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &prompt, .max_new = 200, .proposer = lookup.proposer(), .stop_check = .{ .ptr = &stop, .check = Stop.at } });
+        defer s.deinit(gpa);
+        try engine.addStream(&s);
+        while (engine.activeCount() > 0) {
+            const had = s.emitted().len;
+            const t = s.tails;
+            try engine.step();
+            const got = s.emitted().len - had;
+            // every tail here lands whole; the last round's is cut where the reply ends
+            if (s.tails.rounds > t.rounds) try std.testing.expectEqual(@min(got -| 5, s.tails.rows - t.rows), s.tails.kept - t.kept);
+            if (s.finished and s.tails.rounds > t.rounds and got > 5 and got - 5 < s.tails.rows - t.rows) inside += 1;
+        }
+        try std.testing.expectEqual(end, s.emitted().len);
+        try std.testing.expectEqual(sm.Reason.stop, s.reason);
+    }
+    try std.testing.expect(inside > 3);
+}
+
+test "COPY_TAIL alone turns the copy windows off, and 0 leaves them to COPY_MATCH" {
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    const both = [_]Case{ .{ .max_new = 300 }, .{ .max_new = 217 } };
+    for ([_][]const Case{ both[0..1], &both }) |cases| {
+        const want = try playBeside(copy_off, &prompt, &wander, 0, cases, 5);
+        defer want.deinit();
+        for ([_]i64{ 8, 16 }) |match| {
+            const on = try playBeside(match, &prompt, &wander, 0, cases, 5);
+            defer on.deinit();
+            const off = try playBeside(match, &prompt, &wander, 0, cases, 0); // (it checks that every stream copied)
+            defer off.deinit();
+            try std.testing.expectEqual(want.rows, on.rows);
+            try std.testing.expectEqual(want.widest, on.widest);
+            for (cases, 0..) |_, i| {
+                try std.testing.expectEqual(want.tails[i], on.tails[i]);
+                try std.testing.expectEqualSlices(u32, want.emitted[i], on.emitted[i]);
+                try std.testing.expectEqualSlices(u32, want.emitted[i], off.emitted[i]);
+            }
+        }
+    }
+}
+
+test "tails across the draft bypass: none at its load, fresh drafts and tails below it, none of a cancelled stream's" {
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    var cfg = try @import("engine_test.zig").servedModel(); // eight streams, 16 rows a round
+    defer cfg.deinit(gpa);
+    try std.testing.expect(try cfg.setCopyTail("5"));
+    try cfg.setDraftBypassAt(6);
+    var none: u8 = 0;
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &wander, .wrong_every = 13, .chance = sure, .chance_ctx = &none };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    // the ninth takes the place of the eighth, cancelled
+    var lookups: [9]SuffixLookup = undefined;
+    var streams: [9]sm.Stream = undefined;
+    for (&streams, &lookups) |*s, *l| {
+        l.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &prompt, .max_new = 700, .proposer = l.proposer() });
+    }
+    defer for (&streams, &lookups) |*s, *l| {
+        s.deinit(gpa);
+        l.deinit();
+    };
+    for (streams[0..8]) |*s| try engine.addStream(s);
+    const phases = [_][]const usize{ &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &.{ 0, 1, 2 }, &.{ 0, 1, 2, 3, 4, 5 }, &.{ 0, 7 }, &.{ 0, 1, 2, 3, 4, 5, 6, 8 }, &.{ 3, 8 }, &.{8} };
+    for (phases, 0..) |active, k| {
+        if (k == 4) {
+            try std.testing.expect(target.lanes.getPtr(&streams[7]).?.held.items.len > 0);
+            engine.discard(&streams[7]);
+            for (streams[0..7]) |*s| s.paused = false;
+            try engine.addStream(&streams[8]);
+            try std.testing.expectEqual(@as(usize, 0), target.lanes.getPtr(&streams[8]).?.held.items.len);
+        }
+        for (&streams, 0..) |*s, i| s.paused = std.mem.indexOfScalar(usize, active, i) == null;
+        var tails: usize = 0;
+        for (0..40) |_| {
+            const before = target.verified_rows;
+            const found = tailRounds(&streams);
+            try engine.step();
+            const rows = target.verified_rows - before;
+            tails += tailRounds(&streams) - found;
+            try std.testing.expect(rows >= active.len and rows <= if (active.len == 1) @as(usize, 11) else 16);
+            if (active.len >= 6) try std.testing.expectEqual(active.len, rows);
+            for (active) |i| {
+                const s = &streams[i];
+                const held = target.lanes.getPtr(s).?.held.items;
+                try std.testing.expectEqual(@as(usize, s.next.?.count), held.len);
+                try std.testing.expectEqual(active.len >= 6, held.len == 0);
+                // its own next tokens, but for the head's wrong ones
+                for (held, s.emitted().len..) |t, n| try std.testing.expect(t -% wander[n % wander.len] <= 1);
+            }
+        }
+        try std.testing.expectEqual(active.len < 6, tails > 0);
+    }
+    try std.testing.expect(target.max_window_rows == 11 and target.max_draft_depth <= 5);
+    for (&streams) |*s| for (s.emitted(), 0..) |t, n| try std.testing.expectEqual(wander[n % wander.len], t);
+}
+
+fn tailRounds(streams: []const sm.Stream) usize {
+    var n: usize = 0;
+    for (streams) |s| n += s.tails.rounds;
+    return n;
+}

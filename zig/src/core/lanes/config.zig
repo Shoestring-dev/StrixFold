@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Table = @import("table.zig").Table;
 const alloc = @import("allocate.zig");
 const Constants = @import("depth.zig").Constants;
+const copy_tail = @import("copy_tail.zig");
 
 pub const Cost = alloc.Cost;
 
@@ -60,12 +61,15 @@ pub const Config = struct {
     // the round loop learns nothing from the clock: the depth rule's costs, a shared round's overhead and the planner's
     // prices stay what the tables and defaults say, so a request's widths depend on its tokens only (repeatable runs)
     frozen_timing: bool = false,
+    keep_drafts: bool = false, // KEEP_DRAFTS: a shared round's streams keep every draft their batch computed (depth.zig)
+    rate_blend: bool = false, // RATE_BLEND: rows priced half by the rounds' long-run tokens a ms (allocate.zig)
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
     mtp_step_ms: f64,
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+    copy_tail: u32 = 0, // COPY_TAIL: copied rows behind a stream's five drafts at most (copy_tail.zig); 0: no tails
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     k: Constants = .{},
 
@@ -130,6 +134,32 @@ pub const Config = struct {
         c.draft_bypass_at = at;
     }
 
+    /// Whether shared rounds draft every stream in one pass and size their windows by the head's chances.
+    fn batchedChances(c: *const Config) bool {
+        return c.family_streams and c.family_mtp and c.node_probabilities and c.draft_streams and !c.head_trees;
+    }
+
+    /// KEEP_DRAFTS, for the same backends; elsewhere it stays off (false when it was asked for).
+    pub fn setKeepDrafts(c: *Config, on: bool) bool {
+        c.keep_drafts = on and c.batchedChances();
+        return c.keep_drafts == on;
+    }
+
+    /// RATE_BLEND, likewise.
+    pub fn setRateBlend(c: *Config, on: bool) bool {
+        c.rate_blend = on and c.batchedChances();
+        return c.rate_blend == on;
+    }
+
+    /// COPY_TAIL, 0 to 5; above 0 no copy window opens. False, and no tails, without a head of five drafts and chances.
+    pub fn setCopyTail(c: *Config, v: []const u8) error{BadSetting}!bool {
+        if (v.len != 1 or v[0] < '0' or v[0] > '0' + copy_tail.most) return error.BadSetting;
+        const rows: u32 = v[0] - '0';
+        const can = c.family_mtp and c.node_probabilities and !c.speculate_early and !c.head_trees and c.fill_lanes == 0 and c.most_drafts == copy_tail.after;
+        c.copy_tail = if (can) rows else 0;
+        return can or rows == 0;
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -137,6 +167,25 @@ pub const Config = struct {
         c.lane_costs.deinit(gpa);
     }
 };
+
+/// COPY_MATCH's "off": more tokens than a match can count (proposer.zig's max_extension), so no copy window opens.
+pub const copy_off: i64 = 65;
+
+/// COPY_MATCH, the matching tokens a copy needs: a whole number from 4 (the host's shortest match) to 64, or "off".
+pub fn copyMatchSetting(s: []const u8) error{BadSetting}!i64 {
+    if (std.mem.eql(u8, s, "off")) return copy_off;
+    for (s) |c| if (!std.ascii.isDigit(c)) return error.BadSetting;
+    const n = std.fmt.parseInt(i64, s, 10) catch return error.BadSetting;
+    return if (n >= 4 and n <= 64) n else error.BadSetting;
+}
+
+/// A switch's environment value: unset or "0" off, "1" on, anything else refused.
+pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadSetting;
+}
 
 test "setup derives widths like Python" {
     const gpa = std.testing.allocator;
@@ -146,4 +195,54 @@ test "setup derives widths like Python" {
     try std.testing.expectEqual(@as(u32, 16), c.base_width);
     try std.testing.expectEqual(@as(u32, 4), c.most_drafts);
     try std.testing.expect(c.family_mtp and c.family_streams);
+}
+
+test "COPY_MATCH: 4 to 64 or off, anything else refused; off is past every match the lookup counts" {
+    try std.testing.expectEqual(@as(i64, 4), try copyMatchSetting("4"));
+    try std.testing.expectEqual(@as(i64, 16), try copyMatchSetting("16"));
+    try std.testing.expectEqual(@as(i64, 64), try copyMatchSetting("64"));
+    try std.testing.expectEqual(copy_off, try copyMatchSetting("off"));
+    for ([_][]const u8{ "", "0", "3", "65", "-8", "+8", "1_6", "8 ", "on", "99999999999999999999" }) |v| try std.testing.expectError(error.BadSetting, copyMatchSetting(v));
+    try std.testing.expect(copy_off > (@import("proposer.zig").Params{}).max_extension);
+}
+
+test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {
+    try std.testing.expect(!try switchSetting(null));
+    try std.testing.expect(!try switchSetting("0"));
+    try std.testing.expect(try switchSetting("1"));
+    for ([_][]const u8{ "", "2", "on" }) |v| try std.testing.expectError(error.BadSetting, switchSetting(v));
+    const gpa = std.testing.allocator;
+    var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
+    var c = try Config.init(gpa, m, 6, 5);
+    defer c.deinit(gpa);
+    try std.testing.expect(!c.keep_drafts and !c.rate_blend);
+    try std.testing.expect(c.setKeepDrafts(true) and c.keep_drafts and !c.rate_blend);
+    try std.testing.expect(c.setKeepDrafts(false) and !c.keep_drafts);
+    try std.testing.expect(c.setRateBlend(true) and c.rate_blend and !c.keep_drafts);
+    try std.testing.expect(c.setRateBlend(false) and !c.rate_blend);
+    m.mtp = false; // drafts off
+    var plain = try Config.init(gpa, m, 6, 5);
+    defer plain.deinit(gpa);
+    try std.testing.expect(!plain.setKeepDrafts(true) and !plain.keep_drafts);
+    try std.testing.expect(!plain.setRateBlend(true) and !plain.rate_blend);
+    try std.testing.expect(plain.setKeepDrafts(false) and plain.setRateBlend(false));
+}
+
+test "COPY_TAIL: 0 to 5, whatever COPY_MATCH is, only behind a head of five drafts with chances" {
+    const gpa = std.testing.allocator;
+    var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
+    var c = try Config.init(gpa, m, 16, 15);
+    defer c.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), c.copy_tail);
+    try std.testing.expect(try c.setCopyTail("3"));
+    for ([_][]const u8{ "", "6", "-1", "05", "off", "0,5" }) |v| try std.testing.expectError(error.BadSetting, c.setCopyTail(v));
+    try std.testing.expectEqual(@as(u32, 3), c.copy_tail); // a refused value changes nothing
+    try std.testing.expect(try c.setCopyTail("0"));
+    try std.testing.expectEqual(@as(u32, 0), c.copy_tail);
+    try std.testing.expectEqual(@as(i64, 8), c.enter_match); // COPY_MATCH's, as it was
+    m.drafts = 4;
+    var four = try Config.init(gpa, m, 16, 15);
+    defer four.deinit(gpa);
+    try std.testing.expect(!try four.setCopyTail("5"));
+    try std.testing.expectEqual(@as(u32, 0), four.copy_tail);
 }

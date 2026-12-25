@@ -19,7 +19,7 @@ const f = ev.f;
 const str = trail.str;
 const int = trail.int;
 
-const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, follow: []const u32 };
+const Outcome = struct { got: []const u32, path: []const u32, cut: ?usize, short: bool, follow: []const u32 };
 const Result = struct { rows: u32, keep: u32, got: []const u32 };
 const Unread = struct { event: usize, handle: u64 };
 
@@ -36,6 +36,8 @@ pub const Engine = struct {
     shared_rounds: u64 = 0,
     alone: bool = true, // this step has one live stream: its copies may take their ramp
     steps: u64 = 0,
+    launched: [257]bool = @splat(false), // COPY_TAIL: the round sizes run since the start (coldRound)
+    tailed: bool = false, // a copied tail was verified since the start (its log line is out)
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
 
@@ -57,6 +59,7 @@ pub const Engine = struct {
                 .plain_guard = cfg.plain_guard,
                 .node_probabilities = cfg.node_probabilities,
                 .batch_rows = cfg.batch_rows,
+                .keep_drafts = cfg.keep_drafts,
             },
         };
     }
@@ -247,6 +250,7 @@ pub const Engine = struct {
     /// One stream's round: verify pending and drafted tokens together, keep drafts to the first mismatch.
     fn familyRound(e: *Engine, s: *Stream, copied: ?[]const u32) !Result {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
@@ -289,7 +293,10 @@ pub const Engine = struct {
             // the pick that shaped this round, priced from its own measured rounds next time
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
-        if (plan.kind == .head) {
+        e.observePace(&plans, &.{o}, rows, captured);
+        const cold = e.coldRound(rows, captured);
+        // (a tail's round is wider than any width the overhead prices for one stream)
+        if (plan.kind == .head and plan.tail == 0 and !cold) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
             if (!e.cfg.frozen_timing) try e.rule.observeOverhead(1, rows, ms);
@@ -300,6 +307,7 @@ pub const Engine = struct {
     /// The stream windows of a shared round in one forward, then each verified, committed and drafted on its own.
     fn roundStreams(e: *Engine, entries: []*Stream) !void {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
         for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
@@ -360,9 +368,38 @@ pub const Engine = struct {
             for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
         }
         try e.backend.keep(windows, paths);
+        e.observePace(plans, outcomes, total, captured);
+        if (e.coldRound(total, captured)) return;
         const ms = e.clock.elapsedMs(.overhead);
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         if (!e.cfg.frozen_timing) try e.rule.observeOverhead(@intCast(plans.len), total, ms);
+    }
+
+    fn capturedGraphs(e: *Engine) u64 {
+        const count = e.backend.vtable.captured orelse return 0;
+        return if (e.cfg.rate_blend or e.cfg.copy_tail > 0) count(e.backend.ptr) else 0;
+    }
+
+    /// COPY_TAIL: a round that is the first of its size, or captured a graph, is far slower: its time is not learned.
+    fn coldRound(e: *Engine, rows: u64, captured: u64) bool {
+        if (e.cfg.copy_tail == 0) return false;
+        const size: usize = @intCast(@min(rows, 256));
+        const seen = e.launched[size];
+        e.launched[size] = true;
+        return !seen or e.capturedGraphs() != captured;
+    }
+
+    /// RATE_BLEND: adds a round sized by the head's drafts to the long-run rate, unless it captured a graph.
+    fn observePace(e: *Engine, plans: []const Plan, outcomes: []const Outcome, rows: u64, captured: u64) void {
+        if (!e.cfg.rate_blend or e.cfg.frozen_timing or e.capturedGraphs() != captured) return;
+        if (e.cfg.draft_bypass_at != 0) return; // a round after a bypassed one can have no drafts at any stream count: the old rule stays
+        var landed: u64 = 0;
+        for (plans, outcomes) |p, o| {
+            // no forced, copied or cut window or copied tail, no stream's first round or stream without drafts
+            if ((p.kind != .head and p.kind != .none) or p.tail > 0 or o.cut != null or o.short or p.stream.rounds <= 1 or !p.stream.drafts) return;
+            landed += o.got.len;
+        }
+        e.rule.observePace(@intCast(plans.len), rows, landed, e.clock.elapsedMs(.overhead));
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.
@@ -399,6 +436,12 @@ pub const Engine = struct {
                     var chain_kept: usize = 0;
                     for (path[1..]) |r| chain_kept += @intFromBool(p.branch_from == 0 or r < p.branch_from);
                     try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
+                    if (p.tail > 0) {
+                        s.tails.rounds += 1;
+                        s.tails.rows += p.tokens.len;
+                        if (!e.tailed) std.log.info("lanes: COPY_TAIL: the first copied tail since the start: {d} rows behind five drafts, {d} tokens matched, {d} drafts and rows accepted", .{ p.tokens.len, p.tail, kept });
+                        e.tailed = true;
+                    }
                 }
                 var kept_branch: u64 = 0;
                 if (p.branch_from > 0) {
@@ -431,6 +474,7 @@ pub const Engine = struct {
         const got = committed.items[0..landed];
         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
         const keep = path.len;
+        if (p.tail > 0) s.tails.kept += (keep - 1) -| p.held; // what the reply took, after the cuts and its end
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];
         const chain = accept.isChain(parents);
@@ -442,7 +486,7 @@ pub const Engine = struct {
             f("path", .{ .u32s = path }),                             f("got", .{ .u32s = got }),
             f("cut", if (cut) |c| int(c) else .null),
         });
-        return .{ .got = got, .path = path, .cut = cut, .follow = committed.items[0..keep] };
+        return .{ .got = got, .path = path, .cut = cut, .short = landed < committed.items.len, .follow = committed.items[0..keep] };
     }
 
     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.
