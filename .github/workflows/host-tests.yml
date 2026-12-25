@@ -1,0 +1,75 @@
+name: host tests
+
+# Everything that needs no GPU, no model and no second box, on GitHub's own Linux machines. It runs the pull request's
+# code, so it is given nothing worth taking: a read-only token, no secrets, no cache shared with main, and never
+# pull_request_target. A green run does not replace the two-box gate.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  zig:
+    name: Zig tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Zig
+        env:
+          # x86_64-linux of the version in .zig-version, from https://ziglang.org/download/index.json
+          ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+        run: |
+          version=$(cat .zig-version)
+          name=zig-x86_64-linux-$version
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --retry 5 -o zig.tar.xz "https://ziglang.org/download/$version/$name.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          tar -xJf zig.tar.xz
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: zig build test test-server
+        run: zig build test test-server --summary all
+
+  scripts:
+    name: Shell and Python tests, lean check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Shell tests
+        run: |
+          failed=()
+          for t in packaging/podman/test_*.sh tools/dsv41-hip/test_*.sh; do
+            echo "== $t"
+            bash "$t" || failed+=("$t")
+          done
+          [ ${#failed[@]} = 0 ] || { echo "failed: ${failed[*]}"; exit 1; }
+      - name: Python tests
+        if: success() || failure()
+        run: |
+          # not here: test_vision_http.py, which needs a model's tokenizer
+          failed=()
+          for t in tools/dsv41-hip/test_verify_inputs.py tools/dsv41-zig/kit/test_kit_vision.py \
+                   tools/strixfold/test_doctor.py tools/release/test_package.py zig/tests/cuda/nemotron/test_aot_manifest.py; do
+            echo "== $t"
+            python3 -B "$t" || failed+=("$t")
+          done
+          [ ${#failed[@]} = 0 ] || { echo "failed: ${failed[*]}"; exit 1; }
+      - name: Lean check against the committed count
+        if: success() || failure()
+        run: python3 -B tools/zig/lean_check.py --count
