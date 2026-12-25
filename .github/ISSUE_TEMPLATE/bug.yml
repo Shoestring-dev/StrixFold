@@ -22,16 +22,16 @@ body:
     id: commit
     attributes:
       label: StrixFold commit
-      description: On both boxes. Say if they differ, or if you changed the code.
+      description: On both boxes. Say if they differ, or if you changed the code. If you run a deployed copy, give the `commit` in its `DEPLOY.json`.
       placeholder: git rev-parse --short HEAD
     validations:
       required: true
   - type: textarea
     id: settings
     attributes:
-      label: serve.conf settings
-      description: The lines you changed. This prints them, if your settings are in the repository's own file. If you set API_KEY_FILE, its path is fine. The file's content is not.
-      placeholder: git diff tools/dsv41-hip/serve.conf
+      label: The settings you changed
+      description: From the file you start with, wherever it is. If you followed Getting Started, that is `~/tfp/run/conf/my.conf`, and `diff tools/dsv41-hip/serve.conf ~/tfp/run/conf/my.conf` prints them. If you edited the repository's own file, `git diff tools/dsv41-hip/serve.conf` does. Take out any key, token or password first. Write "none" if you changed nothing.
+      placeholder: diff tools/dsv41-hip/serve.conf ~/tfp/run/conf/my.conf
       render: shell
     validations:
       required: true
