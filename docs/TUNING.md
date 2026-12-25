@@ -136,6 +136,14 @@ cheaper. Each is off by default, and the replies stay the same.
   after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
   byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
   `check` is refused.
+- **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
+  weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
+  weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
+  drafts, once for the 16 or fewer it needs. We project 1.2–1.4 ms saved on each such pass, from the head's times by row
+  count on two MS-S1 MAXes; we have not timed the switch on against off. With one chat it saves nothing.
+  From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
+  `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
+  five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
 
 ## Prompt reading and the drive
 
