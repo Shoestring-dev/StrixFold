@@ -1203,7 +1203,7 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     const cb = 2;
     var pf = try hip_load.exl3Prefill(e.kit);
     defer pf.unload();
-    var lg = try hip_load.exl3Linear(e.kit);
+    var lg = try hip_load.exl3Linear(e.kit, false);
     defer lg.unload();
     var xk = try hip_load.exl3Experts(e.kit);
     defer xk.unload();
@@ -1227,15 +1227,17 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
-/// One launch of a group and the linear reading its rows against the two launches: the served shapes, random weights.
+/// A group and the linear reading its rows in one launch, TF_DS_DENSE_KERNEL's too, against the two; random weights.
 fn glinearPair(r: *Receipt, e: *const Env) !void {
     const groups = 4;
     const K = 4096;
     const GN = 1024;
     const N = 5120;
     const canary: u8 = 0xa5;
-    var k = try hip_load.exl3Linear(e.kit);
+    var k = try hip_load.exl3Linear(e.kit, false);
     defer k.unload();
+    var forms = try hip_load.exl3Linear(e.kit, true);
+    defer forms.unload();
     var arena = std.heap.ArenaAllocator.init(e.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1265,7 +1267,6 @@ fn glinearPair(r: *Receipt, e: *const Env) !void {
             held += 1;
             l.words = words[g].ptr;
         }
-        const f = lin.pairOf(&k, ls[0..groups], ls[groups]) orelse return r.expect(false, "no kernel for K2 {d}", .{k2});
         const cnt = 8 * N / 128 * 4; // a layer's counters
         const zeros = try a.alloc(u8, (groups + 1) * cnt + lin.pair_ctl_bytes);
         @memset(zeros, 0);
@@ -1280,7 +1281,8 @@ fn glinearPair(r: *Receipt, e: *const Env) !void {
         const got = try a.alloc(u8, blank.len);
         const left = try a.alloc(u8, zeros.len);
         for (1..lin.pair_rows + 1) |m| {
-            var out: [4]gpu.DeviceBuffer = undefined; // the two launches', one pair launch's alone, two back to back
+            // the two launches', one pair launch's alone, two back to back; then the same on the DENSE_KERNEL ones
+            var out: [8]gpu.DeviceBuffer = undefined;
             var n_out: usize = 0;
             defer for (out[0..n_out]) |*b| b.free();
             for (0..out.len) |_| {
@@ -1292,14 +1294,15 @@ fn glinearPair(r: *Receipt, e: *const Env) !void {
                 var calls: [groups]lin.Call = undefined;
                 for (&calls, 0..) |*c, g| c.* = .{ .layer = ls[g], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = x.ptr + g * lin.pair_rows * K * 2, .y = o.ptr + ub + g * GN * 2, .ldy = groups * GN, .y_dtype = .bf16, .counters = counters.ptr + g * cnt, .rot = .{ .suh = ls[groups].suh, .xh = o.ptr, .ldr = K, .off = @intCast(g * GN) } };
                 const last: lin.Call = .{ .layer = ls[groups], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = o.ptr, .y = o.ptr + 2 * ub, .ldy = N, .y_dtype = .f32, .counters = counters.ptr + groups * cnt };
-                if (which == 0) {
-                    try lin.glinear(&k, e.s, &calls, m, z.ptr, true, true);
-                    try lin.glinear(&k, e.s, &.{last}, m, z.ptr, true, true);
+                const ks = if (which < 4) &k else &forms;
+                if (which % 4 == 0) {
+                    try lin.glinear(ks, e.s, &calls, m, z.ptr, true, true);
+                    try lin.glinear(ks, e.s, &.{last}, m, z.ptr, true, true);
                 } else {
-                    try r.expect(lin.pairKernel(&k, &calls, last, m) != null, "K2 {d}, {d} rows: not a pair", .{ k2, m });
+                    const f = lin.pairKernel(ks, &calls, last, m) orelse return r.expect(false, "K2 {d}, {d} rows: not a pair", .{ k2, m });
                     try lin.glinearPair(f, e.s, &calls, last, m, z.ptr, ctl); // the last one right behind the one before
                 }
-                if (which != 1) continue;
+                if (which % 4 != 1) continue;
                 try download(e, counters, 0, left);
                 try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: one launch left counters or ctl not zero", .{ k2, m });
             }
@@ -1316,7 +1319,96 @@ fn glinearPair(r: *Receipt, e: *const Env) !void {
             try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: counters or ctl not left zero", .{ k2, m });
         }
     }
-    r.note("{d} launches equal to the group's and then the last layer's (K2 8, 10, 12; 1 to {d} rows; one alone, two back to back), ctl left zero", .{ compared, lin.pair_rows });
+    r.note("{d} launches equal to the group's and then the last layer's (K2 8, 10, 12; 1 to {d} rows; one alone, two back to back; both kernel sets), ctl left zero", .{ compared, lin.pair_rows });
+}
+
+/// TF_DS_DENSE_KERNEL's kernels against the plain ones: every K2 and warp count, 1 to 128 rows, random weights.
+fn denseKernel(r: *Receipt, e: *const Env) !void {
+    const K = 1280;
+    const max_m = 128;
+    const guard = 256;
+    const canary: u8 = 0xa5;
+    var plain = try hip_load.exl3Linear(e.kit, false);
+    defer plain.unload();
+    var forms = try hip_load.exl3Linear(e.kit, true);
+    defer forms.unload();
+    // wq_b's epilogue: RoPE on the last half of each head's columns
+    const hd = 128;
+    const rd = 64;
+    var pos: [max_m]i64 = undefined;
+    for (&pos, 0..) |*v, i| v.* = @intCast(mix(i ^ 0x77) % max_m);
+    var angles: [2][max_m * rd / 2]f32 = undefined;
+    for (&angles[0], &angles[1], 0..) |*c, *sn, i| {
+        const t = @as(f32, @floatFromInt(mix(i ^ 0x99) % 6283)) / 1000.0;
+        c.* = @cos(t);
+        sn.* = @sin(t);
+    }
+    var at = try upload(e, pos[0..]);
+    defer at.free();
+    var cos = try upload(e, angles[0][0..]);
+    defer cos.free();
+    var sin = try upload(e, angles[1][0..]);
+    defer sin.free();
+    var compared: usize = 0;
+    for (lin.form_k2s) |k2| for ([_][2]u32{ .{ 1024, 4 }, .{ 16384, 8 } }) |shape| {
+        const N = shape[0];
+        var arena = std.heap.ArenaAllocator.init(e.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const scales = try a.alloc(f16, K + N);
+        for (scales, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i) % 2048)) - 1023.5) / 1024.0);
+        const xs = try a.alloc(f16, max_m * K);
+        for (xs, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i ^ 0x55) % 4096)) - 2047.5) / 512.0);
+        var sc = try upload(e, scales);
+        defer sc.free();
+        var x = try upload(e, xs);
+        defer x.free();
+        var l: dsv41.weights.Linear = .{ .words = 0, .suh = sc.ptr, .svh = sc.ptr + K * 2, .k = K, .n = N, .k2 = k2 };
+        const plan = lin.plan(l.k, l.n);
+        try r.expect(plan.wk == shape[1], "{d} x {d}: {d} warps", .{ K, N, plan.wk });
+        var words = try upload(e, try pattern(a, N / 128 * @as(usize, @intCast(lin.strides(l)[1])) * 4, 0xd000 + @as(u64, k2)));
+        defer words.free();
+        l.words = words.ptr;
+        const zeros = try a.alloc(u8, 8 * N / 128 * 4);
+        @memset(zeros, 0);
+        var counters = try upload(e, zeros);
+        defer counters.free();
+        var z = try gpu.DeviceBuffer.alloc(e.d, @as(usize, plan.sk) * max_m * N * 4);
+        defer z.free();
+        var y = try gpu.DeviceBuffer.alloc(e.d, max_m * @as(usize, N) * 4 + guard);
+        defer y.free();
+        const want = try a.alloc(u8, y.len);
+        const got = try a.alloc(u8, y.len);
+        const left = try a.alloc(u8, zeros.len);
+        for (1..max_m + 1) |m| for ([_]bool{ false, true }) |rope| {
+            if (rope and plan.wk != 8) continue;
+            const w: usize = if (plan.wk == 8) 1 else 0;
+            const f = forms.one(k2, plan.wk, m) orelse return r.expect(false, "K2 {d}: no kernel", .{k2});
+            try r.expect(f.handle != plain.glinear[k2][lin.codebook_mul1][w].?.handle, "K2 {d}, {d} rows: the plain kernel", .{ k2, m });
+            const bytes = m * N * @as(usize, if (rope) 2 else 4);
+            for ([_]*const lin.Kernels{ &plain, &forms }, [_][]u8{ want, got }) |ks, out| {
+                try y.fill8(canary, null);
+                const call: lin.Call = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = x.ptr, .y = y.ptr, .ldy = N, .y_dtype = if (rope) .bf16 else .f32, .counters = counters.ptr, .rope = if (rope) .{ .cos = cos.ptr, .sin = sin.ptr, .pos = at.ptr, .hd = hd, .rd = rd } else null };
+                try lin.glinear(ks, e.s, &.{call}, m, z.ptr, true, true);
+                try download(e, y, 0, out[0 .. bytes + guard]);
+                try download(e, counters, 0, left);
+                try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} warps, {d} rows: counters not left zero", .{ k2, plan.wk, m });
+            }
+            try r.expect(!std.mem.allEqual(u8, want[0..bytes], canary), "K2 {d}, {d} warps, {d} rows: nothing written", .{ k2, plan.wk, m });
+            try r.expect(std.mem.allEqual(u8, want[bytes..][0..guard], canary), "K2 {d}, {d} warps, {d} rows: a write past the last row", .{ k2, plan.wk, m });
+            if (std.mem.indexOfDiff(u8, want[0 .. bytes + guard], got[0 .. bytes + guard])) |i| try r.expect(false, "K2 {d}, {d} warps, {d} rows{s}: byte {d} differs", .{ k2, plan.wk, m, if (rope) ", RoPE" else "", i });
+            compared += 1;
+            if (!rope) continue;
+            // the epilogue ran: without it the plain kernel's bytes are others
+            const bare: lin.Call = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = x.ptr, .y = y.ptr, .ldy = N, .y_dtype = .bf16, .counters = counters.ptr };
+            if (m == 1) {
+                try lin.glinear(&plain, e.s, &.{bare}, m, z.ptr, true, true);
+                try download(e, y, 0, got[0..bytes]);
+                try r.expect(!std.mem.eql(u8, want[0..bytes], got[0..bytes]), "K2 {d}: RoPE changed nothing", .{k2});
+            }
+        };
+    };
+    r.note("{d} launches equal to the plain kernels' (K2 8, 10, 12; 4 and 8 warps, the 8-warp ones with wq_b's RoPE too; 1 to {d} rows)", .{ compared, max_m });
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -1367,6 +1459,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
     try r.run("glinear_pair", glinearPair, &env);
+    try r.run("dense_kernel", denseKernel, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

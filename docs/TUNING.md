@@ -69,6 +69,16 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   beside the weight prefetch, which projects to about +0.35% decode. The kit must have the kernel, so rebuild it first.
   `DENSE_FUSE=check` runs each round of up to 16 rows both ways in the layers that fit and stops the pair at the first
   differing bit. The drafter keeps two launches in that mode. It is slow, so never use it in a speed run.
+- **`DENSE_KERNEL=1` runs the dense linears on kernels that need fewer registers** (off by default, both boxes, the same
+  bits). It covers the 4, 5 and 6-bit linears of rounds, drafter passes and the head, and `DENSE_FUSE`'s launch. The
+  compiler report of this gfx1151 build gives the widest attention projection's new kernels 233 or 235 VGPRs and 8 to 12
+  KiB of LDS. From that we estimate, not measured, that a third workgroup fits each WGP up to 7 rows; another compiler
+  or GPU can differ. Launches of up to 8 rows also decode the weights with 16-bit multiplies. On one MS-S1 MAX with the
+  1214 pack that projection took 11.5 µs less a layer at 3 to 5 rows behind its weight prefetch, and 1–5 µs less with
+  cold weights. `DENSE_FUSE`'s launch beside its prefetch took 1.4–9.5 µs less from 4 rows on, but 0.4–2.8 µs more at 1
+  to 3. Together that projects to about +0.45% decode. The pair has only run it along with other changes, so its own
+  share there is not measured. Rebuild the kit first. The ranks do not compare this setting itself, but the pair's
+  scripts already require the same `serve.conf` on both.
 
 ## TCP retransmits
 
