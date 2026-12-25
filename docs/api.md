@@ -290,6 +290,23 @@ when you know the machine's headroom: a larger one leaves more for other work, a
 reserve also carries CUDA context, NCCL and workspace memory the estimate does not count, and exhausting a unified
 GPU's memory can freeze the host, so lower it only with room to spare.
 
+## What the server refuses
+
+These are the native server's limits on one request. The reply's `error.message` says which one was met.
+
+| Status | When | What to do |
+| --- | --- | --- |
+| 400 | A schema, tool list or pattern for structured output is too large, too deep, or takes too much work to compile. The message gives the reason, such as "this schema or these tools take too much work to compile" | Send fewer tools, shorter lists of values and simpler patterns |
+| 400 | "the JSON holds more than 1572864 values" | Send a shorter prompt. Token IDs count as one value each |
+| 400 | "incomplete request body": the body stopped, or came too slowly (see [request bodies](#request-bodies)) | Send it again, over a faster link or with fewer or smaller pictures |
+| 400 | "image input: cannot identify image file": not a picture this server opens. EPS is one of those | Send a PNG or JPEG |
+| 403 | A web page sent the request without `Content-Type: application/json`, or was opened from this server's port under a public name (see [web pages](#web-pages)) | Set the content type in the web app, or open the page by IP address or a local name |
+| 429 | Too many requests are waiting, or they hold too much memory together. `Retry-After` gives the seconds to wait | Wait that long and send it again. If it happens often, send fewer at once |
+
+Chat, completions, Messages and Responses share one queue. `/tokenize`, `/detokenize`, `count_tokens` and decisions
+share another, so a full one does not stop the other. Each takes 64 waiting requests on top of the lanes. `QUEUE_MAX` in
+`serve.conf` changes the first number only; `QUEUE_MIB` and `QUEUE_RETRY_S` apply to both.
+
 ## Responses
 
 `choices[0].message.content` holds the answer. Reasoning uses `reasoning_content`, or
