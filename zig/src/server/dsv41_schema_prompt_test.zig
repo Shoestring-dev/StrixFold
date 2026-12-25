@@ -173,10 +173,10 @@ test "the server adds the encoder's ## Response Format block to DeepSeek's recor
     try std.testing.expectEqual(whole.len, exact);
 }
 
-test "the shipped chat template is the pinned c282975e: the block comes from the server, not the template" {
+test "the shipped chat template is the pinned 1550b913: the block comes from the server, not the template" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(assets.chat_template, &digest, .{});
-    try std.testing.expectEqualStrings("c282975e81949382a878e06060d1ef3e6e7b22628f9b51ee2188b2dfbcc7e217", &std.fmt.bytesToHex(digest, .lower));
+    try std.testing.expectEqualStrings("1550b91351ef261a205d3b7d9ac4501a4ec27a74a384ff65d692666b2f03f9bd", &std.fmt.bytesToHex(digest, .lower));
 }
 
 /// Answers nothing: these tests only prepare prompts.
@@ -218,7 +218,7 @@ const Served = struct {
         if (rf) |f| try fields.put(a, "response_format", f);
         var cx: errors.Cx = .{ .a = a };
         const input: chat.Input = .{ .messages = messages, .tools = tools, .fields = .{ .object = fields } };
-        return (try prompt.prepare(s.srv, &cx, input, thinking, null)).ids;
+        return (try prompt.prepare(s.srv, &cx, input, thinking, null, null)).ids;
     }
 };
 

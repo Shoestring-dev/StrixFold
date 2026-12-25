@@ -9,6 +9,8 @@ pub const RenderOptions = struct {
     add_generation_prompt: bool = true,
     /// Also ``thinking_mode`` ("thinking" or "chat") for templates that read that switch.
     enable_thinking: bool = false,
+    /// DeepSeek-V4.1's prior-turn reasoning switch (null: template default; false: keep; true: drop).
+    drop_thinking: ?bool = null,
     reasoning_effort: ?[]const u8 = null,
     /// The family's number for that effort (Info.efforts): the template hears the number instead of the name.
     reasoning_effort_value: ?i64 = null,

@@ -81,7 +81,7 @@ fn ask(r: *Rigged, a: std.mem.Allocator, cx: *errors.Cx, images: []const []const
     const list = try a.alloc(json.Value, 1);
     list[0] = .{ .object = message };
     const input: chat.Input = .{ .messages = .{ .array = list }, .fields = .{ .object = try json.newObject(a) }, .images = images };
-    return prompt.prepare(r.srv, cx, input, false, null);
+    return prompt.prepare(r.srv, cx, input, false, null, null);
 }
 
 fn expectToday(fake_payload_of: []const u8, img: api.Image, a: std.mem.Allocator) !void {

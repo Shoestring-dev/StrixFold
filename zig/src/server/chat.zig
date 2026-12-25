@@ -184,13 +184,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (gone.check()) return error.Cancelled;
     var thinking = flag(f, "enable_thinking") orelse srv.config.enable_thinking;
     if (input.prompt != null) thinking = false;
+    const drop_thinking = flag(f, "drop_thinking");
     const effort = srv.effortFor(if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null);
     // renders run in a scratch arena freed on return: a waiting request holds body, parse and ids (images: kept)
     var scratch: std.heap.ArenaAllocator = .init(srv.gpa);
     defer scratch.deinit();
     const own = input.images.len > 0;
     var scx: Cx = .{ .a = if (own) a else scratch.allocator() };
-    const drawn = prompt_mod.prepare(srv, &scx, input, thinking, effort) catch |e| return relay(cx, &scx, e);
+    const drawn = prompt_mod.prepare(srv, &scx, input, thinking, effort, drop_thinking) catch |e| return relay(cx, &scx, e);
     const rendered: prompt_mod.Rendered = .{ .ids = if (own) drawn.ids else try a.dupe(u32, drawn.ids), .history_len = drawn.history_len, .images = drawn.images };
     if (gone.check()) return error.Cancelled;
     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
@@ -203,14 +204,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         limit = @min(limit, room);
     }
     const schema = prompt_mod.schemaOf(srv, scx.a, input.fields.get("response_format")) catch null;
-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, &scx, input.messages, input.tools, rendered.ids, thinking, effort, schema);
+    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, &scx, input.messages, input.tools, rendered.ids, thinking, effort, schema, drop_thinking);
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
     };
     // the client's own shared prefix (`shared_messages`: k): the end of its first k messages, kept as a shared cut
     if (f.get("shared_messages")) |v| if (v.int64()) |k| if (k > 0 and input.prompt == null) {
-        const cut = prompt_mod.messagesPrefixLen(srv, &scx, input.messages, @intCast(k), input.tools, rendered.ids, thinking, effort, schema);
+        const cut = prompt_mod.messagesPrefixLen(srv, &scx, input.messages, @intCast(k), input.tools, rendered.ids, thinking, effort, schema, drop_thinking);
         if (cut > 0) try shared.append(a, @intCast(cut));
     };
     const sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids);
