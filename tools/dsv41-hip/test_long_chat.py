@@ -143,17 +143,29 @@ class LongChat(unittest.TestCase):
             self.run_chat("keep.jsonl", "--history", "keep")
         self.assertEqual(len(self.run_chat("tools.jsonl", "--history", "tools")[2]), 12)
 
-    def test_the_servers_settings_are_kept_without_paths_addresses_and_keys(self):
+    def test_the_servers_settings_are_a_named_list_without_names_addresses_and_keys(self):
         conf = self.dir / "resolved.json"
         conf.write_text(json.dumps({
-            "host": "my-box", "deploy": {"dir": "/home/me/x", "commit": "abc"}, "config_sha256": "c0",
-            "argv": ["/home/me/bin", "--api-key", "secret1", "--api-key=secret2", "--master", "10.0.0.1:29500",
-                     "--parallel", "4"],
-            "env": {"TF_DS_REPLAY_FLOOR": "1", "TF_DS_KIT": "/home/me/kit", "TENSORFOLD_API_KEY": "secret3"}}))
-        path, settings, _ = self.run_chat("conf.jsonl", "--conf", conf)
-        self.assertEqual(settings["server"]["TF_DS_REPLAY_FLOOR"], "1")
-        self.assertIn("--parallel 4", settings["server"]["flags"])
-        self.assertNotRegex(path.read_text(), r"secret|/home|my-box|10\.0")
+            "host": "my-box", "deploy": {"dir": "/home/me/x", "commit": "c0" * 20}, "config_sha256": "a1" * 32,
+            "argv": ["/home/me/bin", "serve", "/home/me/model", "--host", "fd00::7", "--name", "my-model", "--api-key",
+                     "sk-secret1", "--api-key=sk-secret2", "--master", "fe80::1", "--master-host", "node0.example.com",
+                     "--parallel", "4", "--context", "node1.example.com", "--loop-guard"],
+            "env": {"TF_DS_REPLAY_FLOOR": "1", "TF_DS_BUNDLE": "b2" * 32, "TF_COLL_KIND": "proxy",
+                    "TF_DS_KIT": "/home/me/kit", "TF_DS_EDIT": "/home/me/edit", "TF_TP_MASTER": "fd00::2",
+                    "TF_TP_STRIPE": "10.0.0.1", "TF_LINK": "my-box",
+                    "TF_DS_POOL": "10.0.0.2", "TF_DS_AUX": "sk-secret3", "TF_DS_STREAMS": "fd00::3",
+                    "TENSORFOLD_API_KEY": "sk-secret4", "TF_NEW": "sk-secret5"}}))
+        path, settings, _ = self.run_chat("conf.jsonl", "--conf", conf, "--model", "my-model")
+        self.assertEqual(settings["server"], {
+            "commit": "c0" * 20, "config_sha256": "a1" * 32, "kit_manifest_sha256": None,
+            "flags": "--parallel 4 --context set --loop-guard", "TF_DS_BUNDLE": "b2" * 32, "TF_DS_EDIT": "set",
+            "TF_DS_POOL": "set", "TF_DS_STREAMS": "set", "TF_DS_REPLAY_FLOOR": "1", "TF_DS_AUX": "set",
+            "TF_COLL_KIND": "proxy"})
+        self.assertNotRegex(path.read_text(), r"secret|/home|my-|example|10\.0|fd00|fe80|TF_NEW|TF_LINK")
+
+    def test_the_recorded_names_are_ones_the_server_is_started_with(self):
+        text = (HERE / "serve_lib.sh").read_text()
+        self.assertEqual([k for k in [*long_chat.ENV, *long_chat.VALUED, *long_chat.BARE] if k not in text], [])
 
 
 class Conversation(unittest.TestCase):

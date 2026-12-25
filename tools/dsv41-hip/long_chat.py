@@ -2,7 +2,8 @@
 """long_chat.py: does a long chat's reply answer the latest message? A run per server setting, then compare (#134).
 
 The conversations are issue #134's, seed for seed: each turn adds 14,000 characters of this repository's Zig sources
-with a key, and every fifth turn asks for an earlier part's key. A turn is wrong when its reply lacks the wanted key.
+with a key, and every fifth turn asks for an earlier part's key. A turn is wrong when its reply lacks the wanted key;
+as in the issue, a reply that names the wanted key and another one too counts as right.
 
   python3 tools/dsv41-hip/long_chat.py run http://127.0.0.1:18080 base.jsonl --label base --conf RUN/resolved.json
   python3 tools/dsv41-hip/long_chat.py run http://127.0.0.1:18080 keep.jsonl --label keep --history keep
@@ -40,6 +41,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FILLER_REV = "01422f1"  # the issue's
 PART = 14000
 MAX_PROMPT = 140000  # the issue's: a chat ends after the turn that passes it
+# the server settings a run records, by name: those that can change a long prompt's rows, its cache or its drafts
+ENV = ["TF_DS_" + k for k in (
+    "BUNDLE EDIT MODALITIES POOL STREAMS ROUND_ROWS REPLAY_FLOOR REPLY_STATES GRAPHS GRAPHS_EAGER ATTN_SIDE HC_SIDE "
+    "HC_INLINE EXPERTS_FUSED HEAD_ARGMAX HIPBLASLT AUX PREFILL_SPLIT PREFILL_SPLIT_ZIP PREFILL_CHUNK_ROWS "
+    "PREFILL_INDEX_ROWS PREFILL_GEMM_BATCH PREFILL_MOE_ATOMIC WINDOW_LOGITS DRAFT_BYPASS_AT FIX_K ENGRAM_AIO "
+    "ENGRAM_ROW_CACHE_MIB L2_PREFETCH LOAD_RING PROMPT_DISK_GIB PROMPT_DISK_MIN_TOKENS TEST_FAULT").split()] + [
+    "TF_COLL_KIND", "TF_COLL_STAGING", "TF_COLL_BULK", "TF_LANES_FROZEN_TIMING", "TF_TOP_K_MAX", "TF_SEED_RANDOM"]
+VALUED = ("--context", "--parallel", "--max-tokens", "--temperature", "--prompt-cache-gib", "--draft-temperature")
+BARE = ("--thinking", "--no-thinking", "--loop-guard", "--no-drafts")
 BANDS = ((0, 60000, "<60K"), (60000, 100000, "60-100K"), (100000, 1 << 60, ">=100K"))
 
 
@@ -132,16 +142,23 @@ def file_sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def plain(value):
+    """A setting's value for a file people post: a number, a hash or a word serve.conf uses; anything else is "set"."""
+    ok = re.fullmatch(r"-?\d*(\.\d+)?|[0-9a-f]{40}|[0-9a-f]{64}|text|text_image|hip|proxy|host|dma|blit", str(value))
+    return str(value) if ok else "set"
+
+
 def server_settings(path):
-    """What a run's resolved.json (rank 0's) says about the server, without its paths, addresses, host name and keys."""
+    """What a run's resolved.json (rank 0's) says about the server: the settings named in ENV, VALUED and BARE alone."""
     with open(path) as f:
         d = json.load(f)
-    private = re.compile(r"/|\d+\.\d+\.\d+\.\d+")  # a path or an address
-    env = {k: v for k, v in d.get("env", {}).items() if k.startswith("TF_") and not private.search(v)}
-    argv = d.get("argv", [])
-    flags = [a for i, a in enumerate(argv) if i and not private.search(a) and "key" not in argv[i - 1] + a]
-    return {"commit": (d.get("deploy") or {}).get("commit"), "config_sha256": d.get("config_sha256"),
-            "kit_manifest_sha256": d.get("kit_manifest_sha256"), "flags": " ".join(flags), **env}
+    env, argv = d.get("env", {}), d.get("argv", [])
+    flags = [f"{a} {plain(argv[i + 1])}" if a in VALUED else a for i, a in enumerate(argv)
+             if a in BARE or a in VALUED and i + 1 < len(argv)]
+    hashes = {"commit": (d.get("deploy") or {}).get("commit"), "config_sha256": d.get("config_sha256"),
+              "kit_manifest_sha256": d.get("kit_manifest_sha256")}
+    return {**{k: v and plain(v) for k, v in hashes.items()}, "flags": " ".join(flags),
+            **{k: plain(env[k]) for k in ENV if k in env}}
 
 
 def run(args):
@@ -149,7 +166,7 @@ def run(args):
     corpus = filler(args.repo, args.rev)
     model = args.model or call(args.base + "/v1/models")["data"][0]["id"]
     given = None
-    settings = {"label": args.label, "model": model, "history": args.history, "effort": args.effort,
+    settings = {"label": args.label, "history": args.history, "effort": args.effort,
                 "temperature": args.temperature, "sample_seed": args.sample_seed, "max_tokens": args.max_tokens,
                 "filler_sha256": hashlib.sha256(corpus.encode()).hexdigest(),
                 "from_sha256": file_sha(args.source) if args.source else None,
@@ -248,7 +265,7 @@ def main(argv=None):
     r.add_argument("--turns", type=int, default=39)
     r.add_argument("--only", nargs="+", default=[], metavar="SEED:TURN", help="with --from: these turns alone")
     r.add_argument("--from", dest="source", metavar="FILE", help="take the history's replies from this run")
-    r.add_argument("--conf", help="rank 0's resolved.json, recorded with the run (no paths, no key)")
+    r.add_argument("--conf", help="rank 0's resolved.json: a fixed list of its settings goes in the file")
     r.add_argument("--max-tokens", type=int, default=8000)
     r.add_argument("--temperature", type=float, default=0)
     r.add_argument("--sample-seed", type=int, default=1, help="the request seed when --temperature is above 0")
