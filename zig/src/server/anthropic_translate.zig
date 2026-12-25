@@ -281,6 +281,7 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
     const enabled = !std.mem.eql(u8, t, "disabled");
     const kwargs = try json.newObject(a);
     try kwargs.put(a, "enable_thinking", .{ .bool = enabled });
+    if (body.field("chat_template_kwargs")) |k| if (k.field("drop_thinking")) |v| try kwargs.put(a, "drop_thinking", v);
     try chat.put(a, "chat_template_kwargs", .{ .object = kwargs });
     if (!enabled) try chat.put(a, "reasoning_effort", .{ .string = "none" });
     if (std.mem.eql(u8, t, "enabled")) {

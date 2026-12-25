@@ -38,6 +38,7 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
         .add_generation_prompt = generation,
         .enable_thinking = thinking,
+        .keep_thinking = cx.keep_thinking,
         .reasoning_effort = if (thinking) effort else null,
         .reasoning_effort_value = if (thinking) srv.effortValue(effort) else null,
     };
@@ -290,7 +291,7 @@ fn probedPrefix(srv: *Server, cx: *Cx, messages: Value, n: usize, tools: []const
     user.put(cx.a, "role", .{ .string = "user" }) catch return 0;
     user.put(cx.a, "content", .{ .string = "\u{2063}probe" }) catch return 0;
     probe[n] = .{ .object = user };
-    var scratch: Cx = .{ .a = cx.a };
+    var scratch: Cx = .{ .a = cx.a, .keep_thinking = cx.keep_thinking };
     const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true, schema) catch return 0;
     var shared: usize = 0;
     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;

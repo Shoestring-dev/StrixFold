@@ -191,7 +191,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     var scratch: std.heap.ArenaAllocator = .init(srv.gpa);
     defer scratch.deinit();
     const own = input.images.len > 0;
-    var scx: Cx = .{ .a = if (own) a else scratch.allocator() };
+    var scx: Cx = .{ .a = if (own) a else scratch.allocator(), .keep_thinking = flag(f, "keep_thinking") orelse false };
     const drawn = prompt_mod.prepare(srv, &scx, input, thinking, effort) catch |e| return relay(cx, &scx, e);
     const rendered: prompt_mod.Rendered = .{ .ids = if (own) drawn.ids else try a.dupe(u32, drawn.ids), .history_len = drawn.history_len, .images = drawn.images };
     if (gone.check()) return error.Cancelled;

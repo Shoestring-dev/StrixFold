@@ -26,6 +26,7 @@ pub const Cx = struct {
     a: Allocator,
     kind: Kind = .request,
     message: []const u8 = "",
+    keep_thinking: bool = false, // the request asked for earlier turns' thinking in its prompt (fields.keepThinking)
 
     pub fn fail(cx: *Cx, kind: Kind, comptime fmt: []const u8, args: anytype) Refused {
         cx.kind = kind;

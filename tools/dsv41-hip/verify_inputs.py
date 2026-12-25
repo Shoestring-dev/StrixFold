@@ -7,7 +7,8 @@ One box's inputs for one TP2 rank, checked before that rank may load them:
      value lock.json and PORT_STATUS.md record), so a regenerated bundle with other tables cannot pass;
   2. the bundle's own files: every file present on this box re-hashed against that manifest; the other rank's cache may
      be absent (each box holds only its own), any other missing or changed file fails;
-  3. the CPU assets against identities kept in this repository, not flags in the bundle: chat template c282975e...;
+  3. the CPU assets against identities kept in this repository, not flags in the bundle: chat template
+     e88e2d94... or c282975e...;
      token map, Engram layers/ngram/heads/pad/primes/offsets/multipliers and token-map hash equal to the creator kit
      v0.6.1 engram.json (assets/creator_kit_v0.6.1_engram.json); the four RoPE tables hash equal to the reference for
      their row count (assets/rope_reference_<rows>.json for 65,536, 131,072, 262,144, 524,288, 1,048,576 and 1,114,112
@@ -46,10 +47,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from provenance import record  # noqa: E402  (before --tools joins sys.path)
 
-TEMPLATE_SHA256 = "c282975e81949382a878e06060d1ef3e6e7b22628f9b51ee2188b2dfbcc7e217"
+TEMPLATE_SHA256 = "e88e2d942a5bc0be0266b6ccd4557ae1aa7763431a66767e0e8a5e7899327f93"
+TEMPLATE_BEFORE = "c282975e81949382a878e06060d1ef3e6e7b22628f9b51ee2188b2dfbcc7e217"  # does not read drop_thinking
 ENGRAM_FIELDS = ("layers", "ngram", "heads", "pad", "primes", "offsets", "multipliers", "token_map_sha256", "token_map_len")
 ROPE_TABLES = ("rope-plain-cos.f32", "rope-plain-sin.f32", "rope-compressed-cos.f32", "rope-compressed-sin.f32")
 ROPE_EXTRA_ROWS = 49  # model.zig: rope_rows = context (one stream's positions; --pool here) + round.max_rows (48) + 1
+
+
+def known_template(sha256: str) -> bool:
+    return sha256 in (TEMPLATE_SHA256, TEMPLATE_BEFORE)
 
 
 def file_sha256(path: Path) -> str:
@@ -206,7 +212,8 @@ def main() -> int:
         ok("bundle_files", not changed and not absent, files=len(man["files"]), changed=changed, missing=absent,
            other_rank_absent=absent_other)
 
-        ok("chat_template", file_sha256(a.bundle / "model/chat_template.jinja") == TEMPLATE_SHA256, sha256=TEMPLATE_SHA256)
+        template = file_sha256(a.bundle / "model/chat_template.jinja")
+        ok("chat_template", known_template(template), sha256=template)
         creator_path = HERE / "assets" / "creator_kit_v0.6.1_engram.json"
         creator = json.loads(creator_path.read_text())
         eng = read_json(a.bundle / "kit/engram.json")

@@ -5,9 +5,9 @@
   ships with the DeepSeek-V4.1-Flash-1017 checkpoint, and validated against that encoder and its official test cases.
   It is compatible with the Apache-2.0 and MIT licenses.
 
-  Variables: messages, tools, add_generation_prompt, thinking_mode (thinking or chat) or enable_thinking, and
-  reasoning_effort (an integer 1-100, or low, high, max; absent means high = 75). Without a thinking switch the
-  conversation is rendered for chat mode.
+  Variables: messages, tools, add_generation_prompt, thinking_mode (thinking or chat) or enable_thinking,
+  reasoning_effort (an integer 1-100, or low, high, max; absent means high = 75) and drop_thinking (absent or none means true).
+  Without a thinking switch the conversation is rendered for chat mode.
 
   How it differs from calling encode_messages:
   - Tools passed as the tools variable go on the first system message; an empty system message is added when the
@@ -16,8 +16,8 @@
     that is not an object arrives as {"_invalid_arguments": value} and is written as the parameter "arguments".
   - The assistant header after the last user turn (or a mid-conversation system message) is written only when
     add_generation_prompt is true. After a final assistant message nothing is added.
-  - Thinking of earlier turns is dropped unless tools are declared, as encode_messages does by default; the
-    drop_thinking switch is not offered. Message parts given as a list are joined by a blank line.
+  - Thinking of earlier turns is dropped unless tools are declared or drop_thinking is false, as encode_messages does.
+    Message parts given as a list are joined by a blank line.
 
   Every tag below carries a '-' on both sides and all literal output is a string expression, so the rendered text does
   not depend on the trim_blocks / lstrip_blocks settings of the Jinja environment. Time and memory grow linearly with
@@ -236,8 +236,8 @@ Otherwise, output directly after </think> with tool calls or final response.
 {%- endif -%}
 {%- set N = all_msgs | length -%}
 
-{#- Thinking of earlier turns is dropped, except when any tools are declared. -#}
-{%- set eff_drop = not (tools or (all_msgs | selectattr('tools') | list | length) > 0) -%}
+{#- Thinking of earlier turns is dropped, except when any tools are declared or drop_thinking is false. -#}
+{%- set eff_drop = (drop_thinking is not defined or drop_thinking is none or drop_thinking) and not (tools or (all_msgs | selectattr('tools') | list | length) > 0) -%}
 
 {#- Whether a user message holds text or an image (a turn of only tool results does not count as a user turn). -#}
 {%- macro user_has_text(content) -%}
