@@ -122,6 +122,35 @@ it needs a free stream slot and room in the pool like any request. The others wa
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
+## Drafted rounds
+
+The settings here change which drafted tokens a round verifies, never what it writes: the model still draws every token
+itself, so a reply's tokens and its finish reason stay the same. The speed moves, and so can the counts of drafts and
+rounds that a reply reports. All are off by default. Only rank 0 acts on them, but the two boxes compare their
+`serve.conf` when they start, so change it on both. The measurements are from two Minisforum MS-S1 MAXes with a
+DeepSeek-V4.1-Flash-1214 pack.
+
+- `KEEP_DRAFTS=1` acts when several chats are answering. The drafter runs one pass for all of them, as many steps as the
+  chat that drafts deepest needs, and each other chat drops the steps past its own depth: two more than its last round
+  was given. With the key set, a chat that drafts keeps all of them, as far as its reply has room, and the round then
+  picks the likeliest. The pass costs the same. The gain is modelled, not measured: +0.15% tokens per second, replayed
+  over recorded draft confidences on a mix of one and several chats. It has not been timed on its own on a pair. A pair
+  that only ever has one chat answering is not affected.
+- `RATE_BLEND=1` changes how many drafts a round verifies. Off, a round takes the width with the most expected tokens
+  per millisecond of that round alone, which stops early in a good round and drafts on in a poor one. On, half the price
+  of a millisecond is the average of the rounds before it (one average for each number of chats answering, used after 64
+  rounds). It counts the rounds in which every chat drafts, also one where no draft was worth verifying. It leaves out a
+  chat's first round, a round that copied or that the end of a reply, the thinking budget or the loop guard cut short,
+  one that captured a graph, and one that took more than twice the time `ROUND_MS` gives its rows. Measured with one
+  chat: +0.24%, with an interval of -0.09% to +0.55% that includes zero, so not a clear gain; one start without it
+  against two with it. It has not been timed on its own with several chats. It does nothing with `FROZEN_TIMING=1`, or
+  where `DRAFT_BYPASS_AT` is in use (above 0 and no more than `STREAMS`).
+- `COPY_MATCH` sets when a round copies. When the newest tokens match earlier text in the context, the round verifies
+  the tokens that followed there instead of the drafter's. By default 8 matching tokens are enough. A longer match opens
+  fewer copies, and those land more often; `off` turns copying off and leaves every round to the drafter.
+  `COPY_MATCH=16` gave +3.67% on 12 turns with much copied text, one chat at a time. For ordinary traffic that works out
+  to +1.49%, derived from the same runs and not timed. Several chats at once were not measured.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the

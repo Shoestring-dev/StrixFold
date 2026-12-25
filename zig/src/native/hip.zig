@@ -140,7 +140,7 @@ threadlocal var bound: ?*const gpu.Context = null;
 const Gpu = struct { driver: gpu.Driver, ctx: gpu.Context };
 
 /// One loaded model behind the lane host: everything the engine thread reads lives here (as cuda.zig's Host).
-const Host = struct {
+pub const Host = struct {
     gpa: Allocator,
     gpu: ?*Gpu, // null in host tests: no device to bind
     family: *anyopaque,
@@ -186,12 +186,23 @@ const Host = struct {
     }
 
     /// The round loop and the lane host over the family's backend, its thread started.
-    fn serve(h: *Host, io: std.Io, facts: lanes.Model, rows: u32, info: api.Info, explain: ?api.Explain, failed: ?*const fn () bool, disk: ?*const fn (out: *api.DiskCounts) bool) !void {
+    pub fn serve(h: *Host, io: std.Io, facts: lanes.Model, rows: u32, info: api.Info, explain: ?api.Explain, failed: ?*const fn () bool, disk: ?*const fn (out: *api.DiskCounts) bool) !void {
         h.cfg = try lanes.Config.init(h.gpa, facts, rows, rows - 1);
         errdefer h.cfg.deinit(h.gpa);
         // TF_LANES_FROZEN_TIMING=1: widths from the tables only, never from measured round times (repeatable runs)
         if (getenv("TF_LANES_FROZEN_TIMING")) |v| h.cfg.frozen_timing = !std.mem.eql(u8, v, "0");
         if (getenv("TF_DS_DRAFT_BYPASS_AT")) |v| try h.cfg.setDraftBypassAt(try std.fmt.parseInt(u32, v, 10));
+        // TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computed; no reply changes
+        if (!h.cfg.setKeepDrafts(try lanes.config.switchSetting(getenv("TF_LANES_KEEP_DRAFTS")))) std.log.warn("lanes: TF_LANES_KEEP_DRAFTS needs shared rounds with batched drafts and their chances: off", .{});
+        if (h.cfg.keep_drafts) std.log.info("lanes: TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computes", .{});
+        // TF_LANES_RATE_BLEND=1: draft rows priced half by the long-run tokens a ms; no reply changes
+        if (!h.cfg.setRateBlend(try lanes.config.switchSetting(getenv("TF_LANES_RATE_BLEND")))) std.log.warn("lanes: TF_LANES_RATE_BLEND needs shared rounds with batched drafts and their chances: off", .{});
+        if (h.cfg.rate_blend) std.log.info("lanes: TF_LANES_RATE_BLEND=1: draft rows priced half by the long-run tokens a ms{s}", .{if (h.cfg.frozen_timing) ", which frozen timing never learns (no effect)" else if (h.cfg.draft_bypass_at != 0) ", which the draft bypass keeps from learning (no effect)" else ""});
+        // TF_LANES_COPY_MATCH=N|off: the matching tokens a copy window needs (8); no reply changes
+        if (getenv("TF_LANES_COPY_MATCH")) |v| {
+            h.cfg.enter_match = try lanes.config.copyMatchSetting(v);
+            std.log.info("lanes: TF_LANES_COPY_MATCH={s}: the matching tokens a copy window needs", .{v});
+        }
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();
@@ -303,6 +314,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, out: []lanes.backend.Alternative) anyerror!usize {
                     const x = bind(p);
                     return x.inner.vtable.alternatives.?(x.inner.ptr, s, out);
+                }
+            }.f else null,
+            .captured = if (v.captured != null) struct {
+                fn f(p: *anyopaque) u64 { // a host count: no device call
+                    const x: *Host = @ptrCast(@alignCast(p));
+                    return x.inner.vtable.captured.?(x.inner.ptr);
                 }
             }.f else null,
             .release = struct {
@@ -481,3 +498,5 @@ test "the default device limit leaves the host its share of a 128 GiB Strix Halo
     try std.testing.expectEqual(p.free - p.reserve, p.room(0));
     try std.testing.expectEqual(@as(u64, 10 * g), p.room(100 * g));
 }
+
+test { _ = @import("hip_serve_test.zig"); }

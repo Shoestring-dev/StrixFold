@@ -11,7 +11,7 @@ const ev = @import("events.zig");
 
 const gpa = std.testing.allocator;
 
-const Case = struct {
+pub const Case = struct {
     prompt: []const u32,
     max_new: u32 = 40,
     sampling: ?Sampling = null,
@@ -27,7 +27,7 @@ fn model() !Config {
 
 // The served HIP geometry: six rows/stream, sixteen per shared round, eight streams,
 // five held proposals. This remains a host fake: it has no HIP tap rings or peer wire.
-fn servedModel() !Config {
+pub fn servedModel() !Config {
     const ms = [_]f64{ 36.06, 43.76, 50.38, 56.29, 59.52, 61.52, 66.27, 71.02, 75.77, 80.52, 85.27, 90.02, 94.77, 99.52, 104.27, 109.02 };
     var costs: [16]@import("config.zig").Cost = undefined;
     for (&costs, ms, 1..) |*c, value, width| c.* = .{ .width = @intCast(width), .ms = value };
@@ -39,7 +39,7 @@ fn run(cases: []const Case) ![][]u32 {
     return runWithBypass(cases, null);
 }
 
-fn runWithBypass(cases: []const Case, bypass: ?u32) ![][]u32 {
+pub fn runWithBypass(cases: []const Case, bypass: ?u32) ![][]u32 {
     return runWithGeometry(cases, bypass, false);
 }
 
@@ -74,7 +74,7 @@ fn runWithGeometry(cases: []const Case, bypass: ?u32, served: bool) ![][]u32 {
     return out;
 }
 
-fn free(runs: [][]u32) void {
+pub fn free(runs: [][]u32) void {
     for (runs) |r| gpa.free(r);
     gpa.free(runs);
 }
@@ -132,8 +132,8 @@ fn freeGuard(runs: []GuardOut) void {
     gpa.free(runs);
 }
 
-const p1 = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
-const p2 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9 };
+pub const p1 = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+pub const p2 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9 };
 
 test "draft bypass preserves greedy and keyed sampled output with mixed streams and unequal endings" {
     for ([_]?Sampling{ null, .{ .seed = 5, .temperature = 0.7, .top_k = 0, .top_p = 0.95 } }) |sampling| {
@@ -203,11 +203,16 @@ test "draft bypass served geometry preserves eight mixed requests through unequa
 test "draft bypass served geometry clears backend holds and resumes at lower selected load" {
     var cfg = try servedModel();
     defer cfg.deinit(gpa);
+    try bypassLoads(&cfg);
+}
+
+/// Eight streams across a bypass at six and back, then one cancelled with drafts held and another in its place.
+pub fn bypassLoads(cfg: *Config) !void {
     try cfg.setDraftBypassAt(6);
     var target: fake.Fake = .{ .gpa = gpa };
     defer target.deinit();
     var clock: fake.FixedClock = .{};
-    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    var engine = Engine.init(gpa, cfg, target.backend(), clock.clock());
     defer engine.deinit();
     var streams: [8]sm.Stream = undefined;
     for (&streams, 0..) |*s, i| s.* = try sm.Stream.init(gpa, .{ .id = "served", .prompt = if (i % 2 == 0) &p1 else &p2, .max_new = 128, .eos = &.{}, .drafts = true });
@@ -236,17 +241,32 @@ test "draft bypass served geometry clears backend holds and resumes at lower sel
         }
     }
     try std.testing.expectEqual(@as(usize, 8), target.max_verify_streams);
-    try std.testing.expect(target.max_verify_rows <= 16);
+    try std.testing.expect(target.max_verify_rows <= 16 and target.max_window_rows <= 6);
     try std.testing.expect(target.max_draft_depth <= 5);
     // Cancellation releases the backend state; new admission must not inherit held data.
+    for (&streams, 0..) |*s, i| s.paused = i != 0 and i != 7;
+    try engine.step();
+    try std.testing.expect(target.lanes.getPtr(&streams[7]).?.held.items.len > 0);
     engine.discard(&streams[7]);
     try std.testing.expect(!target.lanes.contains(&streams[7]));
-    var replacement = try sm.Stream.init(gpa, .{ .id = "replacement", .prompt = &p2, .max_new = 5, .eos = &.{}, .drafts = true });
+    for (&streams) |*s| s.paused = false;
+    var replacement = try sm.Stream.init(gpa, .{ .id = "replacement", .prompt = &p2, .max_new = 40, .eos = &.{}, .drafts = true });
     defer replacement.deinit(gpa);
     try engine.addStream(&replacement);
+    for (0..2) |_| { // as it joins at the load, and after a round there
+        try std.testing.expectEqual(@as(u32, 0), replacement.next.?.count);
+        try std.testing.expectEqual(@as(usize, 0), target.lanes.getPtr(&replacement).?.held.items.len);
+        try engine.step();
+    }
+    for (streams[1..]) |*s| s.paused = true;
     try engine.step();
+    for ([_]*sm.Stream{ &streams[0], &replacement }) |s| {
+        try std.testing.expect(s.next.?.count > 0);
+        try std.testing.expectEqual(@as(usize, s.next.?.count), target.lanes.getPtr(s).?.held.items.len);
+    }
     for (&streams) |*s| s.paused = false;
     while (engine.activeCount() > 0) try engine.step();
+    try std.testing.expect(target.max_verify_rows <= 16 and target.max_window_rows <= 6 and target.max_draft_depth <= 5);
     for (&streams) |*s| try expectFakeHistory(s);
     try expectFakeHistory(&replacement);
 }
@@ -274,7 +294,7 @@ test "draft bypass verifies one row a stream from the first shared round at the 
     for (&streams) |*s| try expectFakeHistory(s);
 }
 
-fn expectFakeHistory(s: *sm.Stream) !void {
+pub fn expectFakeHistory(s: *sm.Stream) !void {
     var history: std.ArrayList(u32) = .empty;
     defer history.deinit(gpa);
     try history.appendSlice(gpa, s.prompt());
@@ -451,8 +471,14 @@ const p3 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4 }; // p1's length: the fake's
 
 /// One or two streams on the fake target (copies fire 20 tokens in): no head drafts exactly before a copy window.
 fn runCopies(prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling) !CopyRun {
+    return runCopiesFrom(8, prompts, drafts, served, sampling);
+}
+
+/// runCopies with copies that need `enter` matching tokens (COPY_MATCH).
+fn runCopiesFrom(enter: i64, prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling) !CopyRun {
     var cfg = if (served) try servedModel() else try model();
     defer cfg.deinit(gpa);
+    cfg.enter_match = enter;
     var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 20, .probe_prompt = p1.len };
     defer target.deinit();
     var clock: fake.FixedClock = .{};
@@ -523,6 +549,27 @@ test "no head pass before a copy window: replies stay the plain decode's, alone 
             try std.testing.expectEqual(@as(usize, 0), plain.copies);
             for ([_]CopyRun{ alone, shared }) |r| {
                 try std.testing.expect(r.copies > 0 and r.missed > 0 and r.resumed > 0 and r.head_rounds > r.resumed);
+            }
+        }
+    }
+}
+
+test "COPY_MATCH changes no reply: a longer match opens copies later, off never, alone and shared, greedy and sampled" {
+    const off = @import("config.zig").copy_off;
+    for ([_]?Sampling{ null, .{ .seed = 3, .temperature = 0.8, .top_k = 0, .top_p = 0.95 } }) |sampling| {
+        for ([_]bool{ false, true }) |served| {
+            for ([_][]const []const u32{ &.{&p1}, &.{ &p1, &p3 } }) |prompts| {
+                const today = try runCopies(prompts, true, served, sampling);
+                defer today.deinit();
+                var copies = today.copies;
+                for ([_]i64{ 16, 32, off }) |enter| {
+                    const later = try runCopiesFrom(enter, prompts, true, served, sampling);
+                    defer later.deinit();
+                    for (prompts, 0..) |_, i| try std.testing.expectEqualSlices(u32, today.emitted[i], later.emitted[i]);
+                    try std.testing.expect(later.copies < copies);
+                    copies = later.copies;
+                }
+                try std.testing.expectEqual(@as(usize, 0), copies);
             }
         }
     }
