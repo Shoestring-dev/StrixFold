@@ -209,9 +209,16 @@ const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 /// The fewest rows a round exchanges its Engram rows at: one row saves too few bytes to pay for the second gather.
 const engram_rows_min = 2;
 
-/// Whether a round of `rows` rows runs engramByRows: one answer for both ranks, from the rows in Graphs.Key.
-fn engramRowsOn(e: *const Engine, rows: usize) bool {
-    return e.round_engram != .off and rows >= engram_rows_min;
+/// Whether a round of `rows` rows runs engramByRows in Engram layer li (both ranks alike); a dense one never does.
+fn engramRowsOn(e: *const Engine, li: usize, rows: usize) bool {
+    return e.round_engram != .off and rows >= engram_rows_min and prompt.engramRoundRows(e, li);
+}
+
+/// Whether any Engram layer of a round of `rows` rows runs engramByRows.
+fn engramRowsAny(e: *const Engine, rows: usize) bool {
+    if (e.round_engram == .off) return false;
+    for (e.c.engram_layers.slice()) |li| if (engramRowsOn(e, li, rows)) return true;
+    return false;
 }
 
 /// R rounded up to even: a row of R int64 at that stride starts 16-byte aligned.
@@ -698,7 +705,7 @@ pub const Round = struct {
 
     /// Where an Engram layer's own rows are uploaded: this rank's block of engramByRows' gather, or engramWhole's e_in.
     fn engramIn(rd: *const Round, e: *const Engine, li: usize, k: usize) !u64 {
-        if (!engramRowsOn(e, rd.r)) return rd.e_in;
+        if (!engramRowsOn(e, li, rd.r)) return rd.e_in;
         if (k != e.w.layers[li].engram_wkv.?.k) return error.EngramShape;
         return rd.ekg + e.comm.rank * rd.r * k * 2;
     }
@@ -1063,7 +1070,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{if (engramRowsOn(e, R)) prompt.halfWords(ew, e.comm.rank) else linearBytes(ew)}, prefetch_budget / 4, true);
+            try rd.prefetch(e, &.{if (engramRowsOn(e, li + 1, R)) prompt.halfWords(ew, e.comm.rank) else linearBytes(ew)}, prefetch_budget / 4, true);
         } else {
             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget, true);
         }
@@ -1256,7 +1263,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     // a forced-eager round (TF_DS_GRAPHS_EAGER): its stretches run as they would without graphs
     const eager = if (graphs) |g| g.eager_every > 0 and g.rounds % g.eager_every == g.eager_every - 1 else false;
     if (graphs) |g| g.rounds += 1;
-    if (graphs) |g| g.engram_rows += @intFromBool(engramRowsOn(e, R));
+    if (graphs) |g| g.engram_rows += @intFromBool(engramRowsAny(e, R));
     while (li < w.layers.len) : (sn += 1) {
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
@@ -1325,7 +1332,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                 pending = null;
             }
-            if (!engramRowsOn(e, R)) {
+            if (!engramRowsOn(e, l, R)) {
                 try engramWhole(e, rd, ch, l, ew, rd.ekv, can_fold, probe);
             } else {
                 try engramByRows(e, rd, ch, l, ew);
@@ -1497,7 +1504,7 @@ fn engramByRows(e: *const Engine, rd: *Round, ch: *const Chunk, l: usize, ew: we
 
 /// TF_DS_ROUND_ENGRAM_ROWS=check, after a synchronized round: a differing bit or a failed comparison ends the pair.
 pub fn checkEngramRows(e: *const Engine, rd: *const Round) !void {
-    if (!engramRowsOn(e, rd.r)) return;
+    if (!engramRowsAny(e, rd.r)) return;
     compareEngramRows(e, rd) catch |err| {
         std.log.warn("dsv41: TF_DS_ROUND_ENGRAM_ROWS=check: rank {d}: {s}; collectives aborted", .{ e.comm.rank, @errorName(err) });
         e.comm.abort(.device_fault);
@@ -1509,6 +1516,7 @@ pub fn checkEngramRows(e: *const Engine, rd: *const Round) !void {
 fn compareEngramRows(e: *const Engine, rd: *const Round) !void {
     const a = std.heap.page_allocator;
     for (e.c.engram_layers.slice()) |li| {
+        if (!engramRowsOn(e, li, rd.r)) continue;
         const n: usize = e.w.layers[li].engram_wkv.?.n;
         const want = try a.alloc(u16, rd.r * n);
         defer a.free(want);
@@ -1602,7 +1610,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
     for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);
     try prompt.upload(e, try rd.engramIn(e, li, m * tbl.row_w / rd.r), eh.rows[w0..].ptr, m * tbl.row_w * 2);
-    if (e.round_engram == .check and engramRowsOn(e, rd.r)) try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
+    if (e.round_engram == .check and engramRowsOn(e, li, rd.r)) try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
     if (eh.io != null) {
         eh.t_read += t2 - t1;
         eh.t_decode += t3 - t2;
@@ -1858,6 +1866,10 @@ test "TF_DS_ROUND_ENGRAM_ROWS: the rows exchange from 2 rows on, its own rows re
     e.c = &c;
     e.w = &w;
     e.round_rows = default_rows;
+    e.world = 2;
+    e.two = null;
+    // the peer's projection of a rank's columns, as engramPeerLoad leaves it
+    e.engram_peer = .{ .{ .words = 0x4000, .suh = 0x5000, .svh = 0x6000, .k = 3072, .n = 12800, .k2 = 12, .plan_n = 25600 }, null };
     var rd: Round = undefined;
     rd.e_in = 0x10000;
     rd.ekg = 0x20000;
@@ -1868,8 +1880,8 @@ test "TF_DS_ROUND_ENGRAM_ROWS: the rows exchange from 2 rows on, its own rows re
         e.round_engram = mode;
         cm.rank = @intCast(rank);
         rd.r = rows;
-        const on = mode != .off and rows >= 2;
-        try std.testing.expectEqual(on, engramRowsOn(&e, rows));
+        const on = gpu.backend == .hip and mode != .off and rows >= 2;
+        try std.testing.expectEqual(on, engramRowsOn(&e, li, rows));
         const at = if (on) rd.ekg + rank * rows * 3072 * 2 else rd.e_in;
         try std.testing.expectEqual(at, try rd.engramIn(&e, li, 3072));
     };
@@ -2186,11 +2198,39 @@ test "TF_DS_ROUND_ENGRAM_ROWS: both ranks' rows exchange gives the projections' 
     S.readback_ok = false;
     try std.testing.expectError(error.CollectiveFailed, checkEngramRows(&e[0], &rd[0]));
     try std.testing.expectEqual(@as(usize, 2), S.aborts);
-    // no peer projection, a dense layer or one with split-K partials: refused, never projected with the wrong words
+    // no peer projection, a dense layer or one with split-K partials: engramWhole's inputs, never the wrong words
     const peer = e[0].engram_peer;
+    try std.testing.expect(engramRowsOn(&e[0], li, 2) and engramRowsAny(&e[0], 2) and !engramRowsAny(&e[0], 1));
+    try std.testing.expect(try rd[0].engramIn(&e[0], li, K) != rd[0].e_in);
     e[0].engram_peer = .{ null, null };
     try std.testing.expect(!prompt.engramRoundRows(&e[0], li));
+    try std.testing.expect(!engramRowsOn(&e[0], li, 2) and !engramRowsAny(&e[0], 2));
+    try std.testing.expectEqual(rd[0].e_in, try rd[0].engramIn(&e[0], li, K));
+    try checkEngramRows(&e[0], &rd[0]); // nothing ran by rows: no comparison, no readback
+    try std.testing.expectEqual(@as(usize, 2), S.aborts);
     try std.testing.expectError(error.NoEngramPeer, prompt.engramHalfRows(&e[0], &ch[0], 2, li, 1, rd[0].ekg, rd[0].ek));
+    // a dense layer beside one exchanged by rows: check compares only the second, whose blocks follow the first's
+    layers[0][0].engram_wkv = layers[0][li].engram_wkv;
+    layers[0][0].engram_wkv.?.dense = 1;
+    c.engram_layers.items[0] = 0;
+    c.engram_layers.items[1] = li;
+    c.engram_layers.len = 2;
+    e[0].engram_peer = .{ null, peer[0] };
+    const both = try a.alignedAlloc(u8, .fromByteUnits(256), 4 * R * N * 2);
+    @memset(both, 0);
+    @memset(both[0 .. R * N * 2], canary); // the dense layer's pair differs, and nobody reads it
+    rd[0].ekv_ref = @intFromPtr(both.ptr);
+    S.readback_ok = true;
+    try std.testing.expect(!engramRowsOn(&e[0], 0, 2) and engramRowsOn(&e[0], li, 2) and engramRowsAny(&e[0], 2));
+    try std.testing.expectEqual(rd[0].e_in, try rd[0].engramIn(&e[0], 0, K));
+    try std.testing.expect(try rd[0].engramIn(&e[0], li, K) != rd[0].e_in);
+    try checkEngramRows(&e[0], &rd[0]);
+    try std.testing.expectEqual(@as(usize, 2), S.aborts);
+    S.readback_ok = false; // the second layer is read back
+    try std.testing.expectError(error.CollectiveFailed, checkEngramRows(&e[0], &rd[0]));
+    try std.testing.expectEqual(@as(usize, 3), S.aborts);
+    c.engram_layers.items[0] = li;
+    c.engram_layers.len = 1;
     e[0].engram_peer = peer;
     e[0].engram_peer[0].?.plan_n = 1024;
     try std.testing.expect(!prompt.engramRoundRows(&e[0], li));

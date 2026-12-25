@@ -755,9 +755,11 @@ pub const Model = struct {
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
-        if (m.round_engram != .off) for (c.engram_layers.slice()) |li| if (!prompt.engramRoundRows(&m.eng, li)) {
-            std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} has no peer projection a decode round can use (engramPeerLoad)", .{li});
-            return error.BadSetting;
+        // a layer without one (a dense engram_wkv: LibertAI's 1214 pack) keeps the projections' gather on both ranks
+        if (m.round_engram != .off) for (c.engram_layers.slice()) |li| {
+            if (prompt.engramRoundRows(&m.eng, li)) {
+                std.log.info("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} exchanges its rows", .{li});
+            } else std.log.warn("dsv41: TF_DS_ROUND_ENGRAM_ROWS: Engram layer {d} keeps the projections' gather: no peer projection a decode round can use", .{li});
         };
         m.host_pos = try a.alloc(i64, m.prefill_chunk);
         m.ids64 = try a.alloc(i64, m.prefill_chunk);
