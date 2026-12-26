@@ -11,6 +11,7 @@
 //! RDMA gathers are NCCL all-gathers (the same bytes).
 const std = @import("std");
 const gpu = @import("gpu");
+const coll = @import("coll.zig");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
 const plan = @import("plan.zig");
@@ -524,34 +525,49 @@ pub const Drafter = struct {
         var pre = dr.pre;
         var pre_f = dr.pre_f;
         var pending: ?u64 = null;
+        var pending_fold: ?PendingFold = null;
+        const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
+        const can_fold_hcpre2 = can_fold and tri_hc.coll_fold_hcpre2;
         for (dr.ds.blocks, 0..) |lay, j| {
-            if (try Probe.reanchor(probe, j, h, pre)) pending = null;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
+            if (try Probe.reanchor(probe, j, h, pre)) {
+                pending = null;
+                pending_fold = null;
+            }
+            h = try dr.mix(e, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
             try Probe.check(probe, .attn_in, j, dr.x);
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
-            try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
-            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
-            try Probe.check(probe, .attn_gather, j, dr.ga);
-            pending = dr.ga;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+            const attn_own = e.sendOf(dr.pa, dr.ga, R * d * 4);
+            try Probe.check(probe, .attn_out, j, attn_own);
+            if (can_fold_hcpre2) {
+                pending_fold = .{ .p = try e.comm.gatherBegin(.at(.draft_attn, j), attn_own, dr.ga, R * d, .f32, e.s), .own = attn_own, .recv = dr.ga };
+                pending = null;
+            } else {
+                if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(attn_own, dr.ga, R * d, .at(.draft_attn, j));
+                try Probe.check(probe, .attn_gather, j, dr.ga);
+                pending = dr.ga;
+            }
+            h = try dr.mix(e, h, &spare, &pending, &pending_fold, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, j, R);
-            try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
+            const moe_own = e.sendOf(dr.pm, dr.gm, R * d * 4);
+            try Probe.check(probe, .moe_out, j, moe_own);
             if (two2d(e)) |tw| {
                 try tw.pairGather(e, dr.pm, dr.gm, R, d, 4);
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
-            } else if (j + 1 == dr.ds.blocks.len and probe == null and e.ring == null and e.comm.canFold()) {
-                const own = e.sendOf(dr.pm, dr.gm, R * d * 4);
-                const p = try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
-                if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
+            } else if (j + 1 == dr.ds.blocks.len and can_fold) {
+                const p = try e.comm.gatherBegin(.at(.draft_moe, j), moe_own, dr.gm, R * d, .f32, e.s);
+                if (!try e.comm.gatherEndHcPost(p, moe_own, h, h, dr.post, dr.comb, R, d, e.s)) {
                     try e.comm.gatherEnd(p, e.s);
                     try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
                 }
                 pending = null;
+            } else if (can_fold_hcpre2) {
+                pending_fold = .{ .p = try e.comm.gatherBegin(.at(.draft_moe, j), moe_own, dr.gm, R * d, .f32, e.s), .own = moe_own, .recv = dr.gm };
+                pending = null;
             } else {
-                try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
+                try e.gatherF32(moe_own, dr.gm, R * d, .at(.draft_moe, j));
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             }
@@ -586,10 +602,24 @@ pub const Drafter = struct {
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
     }
 
+    const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
     /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
+        if (pending_fold.*) |pf| {
+            pending_fold.* = null;
+            const h_out = spare.*;
+            if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, dr.post, dr.comb, params[0], dr.part, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, R, c.hidden);
+            }
+            try e.comm.gatherEnd(pf.p, e.s);
+            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = pf.recv, .world = e.world, .h_out = h_out }, null, R, c.hidden);
+            spare.* = h;
+            return out;
+        }
         if (pending.*) |gp| {
             const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, R, c.hidden);
             pending.* = null;

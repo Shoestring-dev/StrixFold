@@ -455,6 +455,7 @@ pub const Model = struct {
         }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
         _ = try resolveHcInline();
+        _ = try resolveCollFoldHcPre2();
         m.phase_timer = o.phase_timer;
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
@@ -655,6 +656,19 @@ pub const Model = struct {
         if (m.index_rows != .off and !m.coll.directBuffers()) {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
+        }
+        if (gpu.backend == .hip and o.world == 2) {
+            if (!tri_hc.coll_fold_hcpre2) {
+                std.log.info("dsv41: COLL_FOLD_HCPRE2=0 (unfused gatherEnd + hcPre2)", .{});
+            } else if (m.coll.canFold()) {
+                const has_mix = m.kit.find("coll.collect_hc_mix_part", &.{}) != null;
+                const has_post = m.kit.find("coll.collect_hc_post", &.{}) != null;
+                if ((tri_hc.inline_mix and !has_mix) or (!tri_hc.inline_mix and !has_post) or (o.drafts and !has_mix)) {
+                    std.log.warn("dsv41: COLL_FOLD_HCPRE2 enabled but kit lacks {s}; falling back to unfused gatherEnd + hcPre2", .{if (!has_mix) "coll.collect_hc_mix_part" else "coll.collect_hc_post"});
+                } else {
+                    std.log.info("dsv41: COLL_FOLD_HCPRE2 active ({s})", .{if (tri_hc.inline_mix) "coll.collect_hc_mix_part" else "coll.collect_hc_post"});
+                }
+            }
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys };
         m.eng.round_rows = o.round_rows;
@@ -896,6 +910,7 @@ pub const Model = struct {
             .disk = o.disk,
             .edit = m.edit_id,
             .hc_inline = tri_hc.inline_mix,
+            .coll_fold_hcpre2 = tri_hc.coll_fold_hcpre2,
             .image_rows = o.image_rows,
             .moe_atomic = m.moe_atomic,
             .index_rows = m.index_rows,
@@ -911,6 +926,12 @@ pub const Model = struct {
     fn resolveHcInline() error{BadSetting}!bool {
         tri_hc.inline_mix = try tri_hc.inlineSetting(if (std.c.getenv(tri_hc.inline_env)) |v| std.mem.span(v) else null);
         return tri_hc.inline_mix;
+    }
+
+    /// TF_DS_COLL_FOLD_HCPRE2 into tri_hc.coll_fold_hcpre2, before identity puts it in the plan text.
+    fn resolveCollFoldHcPre2() error{BadSetting}!bool {
+        tri_hc.coll_fold_hcpre2 = try tri_hc.collFoldHcPre2Setting(if (std.c.getenv(tri_hc.coll_fold_hcpre2_env)) |v| std.mem.span(v) else null);
+        return tri_hc.coll_fold_hcpre2;
     }
 
     pub const PlanParts = struct {
@@ -939,6 +960,7 @@ pub const Model = struct {
         moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC: " prefill_moe_atomic=1" when on (opt-in, default off; not run-to-run deterministic)
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" last, only when not the default
+        coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
     };
 
     pub const plan_text_max = 640; // the longest planText, every optional setting in it
@@ -959,7 +981,7 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -968,6 +990,7 @@ pub const Model = struct {
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
             if (p.reply_states) " reply_states=1" else "",
             ha,
+            if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
         });
     }
 
@@ -2110,6 +2133,23 @@ test "with reply states a dropped kept state's buffer serves the next one; witho
     try std.testing.expect(m.snap_spare == null);
 }
 
+test "TF_DS_COLL_FOLD_HCPRE2: unset/empty/1 keeps stock plan, 0 changes handshake plan, bad refused" {
+    try std.testing.expect(try tri_hc.collFoldHcPre2Setting(null));
+    try std.testing.expect(try tri_hc.collFoldHcPre2Setting(""));
+    try std.testing.expect(try tri_hc.collFoldHcPre2Setting("1"));
+    try std.testing.expect(!try tri_hc.collFoldHcPre2Setting("0"));
+    try std.testing.expectError(error.BadSetting, tri_hc.collFoldHcPre2Setting("yes"));
+    const gather = "gather=rdma:0:1024:1";
+    const stock = "drafts=true engram=true graphs=false pool=8192 streams=1 round_rows=16 chunk_rows=2048 replay_floor=false aux=hip " ++
+        "gather=rdma:0:1024:1" ++
+        " engram_rows=true deploy=70cfb8c bundle=c178a012 conf=abcd kv=win-fp8qd,cmp-fp4,idx-fp4 strict=true";
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false };
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
+    p.coll_fold_hcpre2 = false;
+    try std.testing.expectEqualStrings(stock ++ " coll_fold_hcpre2=0", try Model.planText(&buf, p));
+}
+
 test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(null));
     try std.testing.expectEqual(HeadArgmax.on, try headArgmaxFrom(""));
@@ -2204,8 +2244,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .moe_atomic = true,
         .reply_states = true,
         .head_argmax = .check,
+        .coll_fold_hcpre2 = false,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check coll_fold_hcpre2=0"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

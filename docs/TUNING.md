@@ -60,6 +60,13 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+- **Decode attention and MoE gathers fold into `hcPre2` by default.** With `COLL_FOLD_HCPRE2` empty or `1`, each
+  device-proxy slot gather reads the peer partial directly from the RX slot inside `coll.collect_hc_mix_part`
+  (`HC_INLINE=1` and drafter stages) or `coll.collect_hc_post` (`HC_INLINE=0`), skipping the standalone `coll.collect`
+  launch and peer buffer round-trip while keeping rank-0 + rank-1 summation and `hcPre2` outputs bit-exact.
+  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree
+  and setting `0` starts a new disk prompt cache); clock marks (`TF_DS_CLOCK_MARKS=1`) also turn the fold off.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the

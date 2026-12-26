@@ -13,6 +13,8 @@ bin=$root/zig-out/native-hip/test
 programs=(tf-dsv41-hip-smoke)
 [ -x "$bin/tf-dsv41-hip-abi-test" ] && programs+=(tf-dsv41-hip-abi-test)
 [ -x "$bin/tf-dsv41-hip-glue-test" ] && programs+=(tf-dsv41-hip-glue-test)
+coll_fold_kit=${EXTRA_KIT:-$root/zig-out/native-hip/share/tensorfold/hip/gfx1151/dsv41}
+[ -x "$bin/tf-dsv41-coll-fold-hc-test" ] && [ -f "$coll_fold_kit/manifest.json" ] && programs+=(tf-dsv41-coll-fold-hc-test)
 
 {
   echo "{"
@@ -39,6 +41,7 @@ for p in "${programs[@]}"; do
   [ "$p" = tf-dsv41-hip-abi-test ] && [ -n "${EXTRA_KIT:-}" ] && extra+=(--extra-kit "$EXTRA_KIT")
   [ "$p" = tf-dsv41-hip-glue-test ] && extra=(--kit "$bin/dsv41-kit")
   if [ "$p" = tf-dsv41-hip-glue-test ] && [ -n "${CROSS:-}" ]; then for c in $CROSS; do extra+=(--cross "$c"); done; fi
+  [ "$p" = tf-dsv41-coll-fold-hc-test ] && extra=(--kit "$coll_fold_kit")
   start=$(date +%s.%N)
   timeout 600 "$bin/$p" "${extra[@]}" --receipt "$out/$p.json" > "$out/$p.log" 2>&1
   rc=$?
