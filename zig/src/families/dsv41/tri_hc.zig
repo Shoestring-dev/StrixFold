@@ -192,7 +192,7 @@ pub fn hcPre2Finish(t: Tri, src: u64, scale: u64, base: u64, pre_in: u64, norm_w
     return src;
 }
 
-/// The post-done tail of hcPre2 on the hc_dots path (sink != null, hcDotsOn) after COLL_FOLD gatherEndHcPost wrote `src`.
+/// Post-done tail of hcPre2 on the hc_dots path (sink != null, hcDotsOn) after gatherEndHcPost wrote `src`.
 pub fn hcPre2PostDone(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: Sink, rows: usize, d: usize) !u64 {
     if (fuse and sink.cnt != 0) {
         try fused(t, src, fn_w, part, sink.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);

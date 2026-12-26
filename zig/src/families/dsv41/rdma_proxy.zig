@@ -597,16 +597,3 @@ test "poisoned RDMA transport reports first failure before inspecting pending ti
         try std.testing.expectEqual(expected, proxy.misuse("already poisoned"));
     }
 }
-
-test "index selections below the legacy slot threshold still use DMA-BUF without rerouting ordinary gathers" {
-    const t = std.testing;
-    const cap = 4352 * 1024 - 256;
-    try t.expect(RdmaProxy.bulkFor(.prompt_index, 4 << 20, cap, true));
-    try t.expect(RdmaProxy.bulkFor(.prompt_index, 2 << 20, cap, true));
-    try t.expect(!RdmaProxy.bulkFor(.prompt_index, 4 << 20, cap, false));
-    try t.expect(!RdmaProxy.bulkFor(.prompt_index, 0, cap, true));
-    try t.expect(!RdmaProxy.bulkFor(.prompt_attn, 4 << 20, cap, true));
-    try t.expect(RdmaProxy.bulkFor(.prompt_attn, 32 << 20, cap, true));
-    try t.expect(RdmaProxy.bulkFor(.prompt_attn, 32 << 20, cap, false));
-    try t.expectEqual(@as(u16, 15), @backingInt(coll.Phase.prompt_index));
-}

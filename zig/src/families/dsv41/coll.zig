@@ -289,7 +289,7 @@ pub const Coll = struct {
         return f(c.ptr, stream, own, h_in, h_out, post, comb, rows, d);
     }
 
-    /// Folds gatherEnd + _hc_mix_part(POSTED=1) when the transport supports it; returns false (leaving `p` pending) otherwise.
+    /// Folds gatherEnd + _hc_mix_part(POSTED=1) when supported; returns false (leaving `p` pending) otherwise.
     pub fn gatherEndHcMixPart(c: Coll, p: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
         // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
         if (p.ticket != null or c.timer != null) return false;
