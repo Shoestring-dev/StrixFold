@@ -657,6 +657,19 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
+        if (gpu.backend == .hip and o.world == 2) {
+            if (!tri_hc.coll_fold_hcpre2) {
+                std.log.info("dsv41: COLL_FOLD_HCPRE2=0 (unfused gatherEnd + hcPre2)", .{});
+            } else if (m.coll.canFold()) {
+                const has_mix = m.kit.find("coll.collect_hc_mix_part", &.{}) != null;
+                const has_post = m.kit.find("coll.collect_hc_post", &.{}) != null;
+                if ((tri_hc.inline_mix and !has_mix) or (!tri_hc.inline_mix and !has_post) or (o.drafts and !has_mix)) {
+                    std.log.warn("dsv41: COLL_FOLD_HCPRE2 enabled but kit lacks {s}; falling back to unfused gatherEnd + hcPre2", .{if (!has_mix) "coll.collect_hc_mix_part" else "coll.collect_hc_post"});
+                } else {
+                    std.log.info("dsv41: COLL_FOLD_HCPRE2 active ({s})", .{if (tri_hc.inline_mix) "coll.collect_hc_mix_part" else "coll.collect_hc_post"});
+                }
+            }
+        }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
@@ -2231,8 +2244,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .moe_atomic = true,
         .reply_states = true,
         .head_argmax = .check,
+        .coll_fold_hcpre2 = false,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check coll_fold_hcpre2=0"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

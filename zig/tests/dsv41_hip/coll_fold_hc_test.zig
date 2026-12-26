@@ -9,7 +9,7 @@ const D: usize = 5120;
 const WIDE: usize = 4 * D;
 const NB: usize = 40;
 const KB: usize = WIDE / NB;
-const MAX_R: usize = 16;
+const MAX_R: usize = 20;
 const NSLOT: u32 = 4;
 const SLOT_BYTES: u64 = MAX_R * D * 4;
 const Shared = gpu.kernel_abi.tf_ds_coll_shared;
@@ -67,11 +67,15 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
     var kit_dir: ?[]const u8 = null;
+    var receipt_path: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--kit") and i + 1 < args.len) {
             i += 1;
             kit_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--receipt") and i + 1 < args.len) {
+            i += 1;
+            receipt_path = args[i];
         }
     }
     const dir = kit_dir orelse {
@@ -157,7 +161,7 @@ pub fn main(init: std.process.Init) !u8 {
     try gpu.copyH2D(&d, b_fn.ptr, std.mem.sliceAsBytes(h_fn));
 
     const tri: Tri = .{ .set = &set, .stream = stream, .pdl = true };
-    const row_cases = [_]usize{ 1, 2, 5, 6, 8, 12, 16 };
+    const row_cases = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20 };
     var seq: u64 = 0;
 
     // Test 1: coll.collect_hc_mix_part vs unfused coll.collect + Triton _hc_mix_part (POSTED=1, WORLD=2)
@@ -223,7 +227,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
     }
-    std.debug.print("PASS test1 coll.collect_hc_mix_part vs coll.collect + _hc_mix_part: 14/14 cases (R=1..16, rank=0..1) XO & PART 0-byte diff\n", .{});
+    std.debug.print("PASS test1 coll.collect_hc_mix_part vs coll.collect + _hc_mix_part: 34/34 cases (R=1..16,20, rank=0..1) XO & PART 0-byte diff\n", .{});
 
     // Test 2: coll.collect_hc_post vs unfused coll.collect + Triton _hc_post_only with h_in != h_out
     for (row_cases) |rows| {
@@ -272,6 +276,10 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
     }
-    std.debug.print("PASS test2 coll.collect_hc_post (h_in != h_out) vs coll.collect + _hc_post_only: 14/14 cases (R=1..16, rank=0..1) 0-byte diff\n", .{});
+    std.debug.print("PASS test2 coll.collect_hc_post (h_in != h_out) vs coll.collect + _hc_post_only: 34/34 cases (R=1..16,20, rank=0..1) 0-byte diff\n", .{});
+    if (receipt_path) |rp| {
+        const body = "{\n  \"passed\": 68,\n  \"failed\": 0,\n  \"cases\": \"R=1..16,20 rank=0..1 (34 test1 + 34 test2, 0-byte diff)\"\n}\n";
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rp, .data = body });
+    }
     return 0;
 }

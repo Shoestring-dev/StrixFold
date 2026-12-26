@@ -64,7 +64,8 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   device-proxy slot gather reads the peer partial directly from the RX slot inside `coll.collect_hc_mix_part`
   (`HC_INLINE=1` and drafter stages) or `coll.collect_hc_post` (`HC_INLINE=0`), skipping the standalone `coll.collect`
   launch and peer buffer round-trip while keeping rank-0 + rank-1 summation and `hcPre2` outputs bit-exact.
-  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree).
+  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree
+  and setting `0` starts a new disk prompt cache); clock marks (`TF_DS_CLOCK_MARKS=1`) also turn the fold off.
 
 ## TCP retransmits
 
