@@ -21,7 +21,8 @@ It runs until the harness's step or call limit, then ends on one more "Let me…
 ## What caused it
 
 - **Greedy decoding.** Our harness sent `temperature: 0` on every request. With the same context shape each step, the
-  model picks the same plan and the same calls again, and nothing breaks the cycle.
+  model picks the same plan and the same calls again, and nothing breaks the cycle. A harness that sends no
+  `temperature` at all is in the same place: it gets the server's, and the shipped `serve.conf` has `TEMPERATURE=0`.
 - **No repeat detection.** A call identical to an earlier one ran again and returned the same result, and nothing told
   the model it was repeating itself.
 - **The last request's wording.** When the limits were reached, the harness took the tools away and asked for an
@@ -46,7 +47,8 @@ It runs until the harness's step or call limit, then ends on one more "Let me…
    - `TOP_K_MAX=56`: a sampled request without `top_k` (or with 0) gets 20, and one above 56 gets 56, instead of a 400.
    - `SEED_RANDOM=1`: a sampled request without `seed` gets a fresh one.
 
-   A `top_k` or `seed` the request sends itself is kept either way.
+   A `top_k` or `seed` the request sends itself is kept either way. For a harness that sends no temperature either, set
+   the server's too: [Settings for daily use](#settings-for-daily-use).
 
    What it costs, measured on our pair (drafting on, thinking off, 300-token replies, two runs each):
 
@@ -74,6 +76,23 @@ It runs until the harness's step or call limit, then ends on one more "Let me…
    away, or sending `tool_choice: "none"`, changes the prompt near its start, and the whole conversation is read again
    ([api.md](api.md#keeping-the-prompt-cache)).
 
+## Settings for daily use
+
+The shipped `serve.conf` is for a first start and for benchmarks. For agents, change these in your `my.conf`, the same
+on both boxes, and restart the pair:
+
+```
+TEMPERATURE=1.0     # for a request that sends none; one that sends its own keeps it
+TOP_K_MAX=56        # needed with it: the engine samples only with a top_k
+SEED_RANDOM=1       # a fresh seed for a request that sends none
+MAX_TOKENS=262144   # for a request that sends none; cut to what CONTEXT and the pool leave after the prompt
+```
+
+DeepSeek's [model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) recommends temperature 1.0 and at
+least 256K output tokens. That needs a larger `CONTEXT` than the shipped 8,192:
+[Longer context](GETTING-STARTED.md#longer-context). With `STREAMS` above 1, a request without `max_tokens` can hold the
+rest of the pool while it runs, so set a smaller `MAX_TOKENS` if other chats have to wait.
+
 ## Long thinking
 
 Thinking is off in the shipped configuration (`THINKING=0` in
@@ -84,3 +103,8 @@ serve.conf turns on the server's `--loop-guard` (`LOOP_GUARD=1`, the default; `0
 for one exact cycle of up to 64 tokens repeated for 256 tokens, then closes the thinking, and the reply goes on. The
 same check catches thinking that repeats one short line exactly for that long, such as identical table rows. The details
 are in [api.md](api.md#reasoning).
+
+The guard does not catch a longer cycle, such as a whole paragraph written again and again, or a repeat that changes a
+few words each time. Sampling is what helps there: use temperature 1.0 for thinking. In replays of one user's agent
+turns ([#39](https://github.com/Shoestring-dev/StrixFold/issues/39)), greedy looped in 4 of 4 and temperature 1.0 closed
+its thinking by itself in 10 of 10. The same user found no gain from 0.6 on turns that tend to loop.

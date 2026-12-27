@@ -351,6 +351,11 @@ TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf ./first_light.sh up
 - waits until the weights load and `/health` answers;
 - sends a probe question. The run is ready only when the reply contains "Paris".
 
+The shipped `serve.conf` is for a first start and for benchmarks: greedy (`TEMPERATURE=0`), thinking off, one stream and
+an 8K context. Before you use the pair for agents or long thinking, change at least the sampling in `my.conf`: a client
+that sends no `temperature` gets the server's, and greedy decoding makes repeat loops much more likely. See
+[AGENTS.md, Settings for daily use](AGENTS.md#settings-for-daily-use).
+
 With `BENCH=1`, the shipped setting, `up` then times three requests and prints their speed: a code prompt, a prose
 prompt and a 1,818-token prompt. On our Ryzen AI Halo pair, the code prompt writes about 74.5 tok/s with drafting on
 ([Settings that matter](../tools/dsv41-hip/BUILD_AND_RUN.md#settings-that-matter)).
