@@ -404,6 +404,7 @@ pub const Tier = struct {
         }
         // the plan stands: blocks pending, the state pending with its references, the queue reserved
         try t.blocks.ensureUnusedCapacity(gpa, @intCast(missing));
+        if (state) { _ = c.pthread_mutex_lock(&t.states_mu); defer _ = c.pthread_mutex_unlock(&t.states_mu); try t.states.ensureUnusedCapacity(gpa, 1); }
         const owned: []Key = if (state) try gpa.dupe(Key, keys) else &.{};
         const out_victims = victims.toOwnedSlice(gpa) catch |e| {
             gpa.free(owned);
@@ -423,9 +424,8 @@ pub const Tier = struct {
         };
         if (state) {
             _ = c.pthread_mutex_lock(&t.states_mu);
-            defer _ = c.pthread_mutex_unlock(&t.states_mu);
-            try t.states.ensureUnusedCapacity(gpa, 1);
             t.states.putAssumeCapacity(keys[keys.len - 1], .{ .k = @intCast(kk), .bytes = t.stateFile(kk), .used = t.tick(), .status = .pending, .keys = owned });
+            _ = c.pthread_mutex_unlock(&t.states_mu);
             t.bytes += t.stateFile(kk);
             for (keys) |k| t.blocks.getPtr(k).?.refs += 1;
         }
