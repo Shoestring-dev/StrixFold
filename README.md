@@ -174,6 +174,9 @@ Bug reports are welcome there or as GitHub issues. Measured StrixFold on your ow
 **Results from your hardware** issue form and they go on [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md).
 News and releases are also posted on X as [@Shoestring_Dev](https://x.com/Shoestring_Dev).
 
+Made by the community: [Strixscope](https://github.com/dturini12/strixscope), a desktop app by dturini12 that reads a pair's
+logs over ssh, read-only, and charts its requests, speed, caches and memory. It has its own repository; we haven't run it.
+
 ## Credits and licence
 
 Apache-2.0, as upstream. TensorFold is by Ash Hart and the TensorFold contributors. The DeepSeek-V4.1 family this
