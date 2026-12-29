@@ -197,10 +197,11 @@ cheaper. Each is off by default, and the replies stay the same.
   the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
   chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
   boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
-  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
-  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
-  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
-  `check` is refused.
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order (10.1's
+  was reported to), so after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the
+  first differing byte. The kernel is then still the same sum as on 10.0, only no longer hipBLAS's, and
+  `run_gpu_tests.sh` passes with a note that says so. `check` is slow and not for serving. Without the kernel in the kit,
+  1 keeps hipBLAS (a line in the log says so) and `check` is refused.
 - **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
   weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
   weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
@@ -209,6 +210,29 @@ cheaper. Each is off by default, and the replies stay the same.
   From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
   `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
   five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
+
+## Drafted rounds
+
+The settings here change which tokens a round verifies, never what it writes: the model still draws every token itself, so
+a reply's tokens and its finish reason stay the same. The speed moves, and so can the counts of drafts and rounds that a
+reply reports. Only rank 0 acts on them, but the two boxes compare their `serve.conf` when they start, so change it on
+both. The measurements are from two Minisforum MS-S1 MAXes with a DeepSeek-V4.1-Flash-1214 pack.
+
+- `COPY_MATCH` sets when a round copies. When the newest tokens match earlier text in the context, the round verifies
+  the tokens that followed there instead of the drafter's. By default 8 matching tokens are enough. A longer match opens
+  fewer copies, and those land more often; `off` turns copying off and leaves every round to the drafter.
+  `COPY_MATCH=16` gave +3.67% on 12 turns with much copied text, one chat at a time. For ordinary traffic that works out
+  to +1.49%, derived from the same runs and not timed. Several chats at once were not measured.
+- `COPY_TAIL=5` copies behind the drafter instead of in its place. When a round's five drafts go on with an earlier text
+  (8 matching tokens or more, the five included), up to five tokens that followed there join the same round. One chat's
+  rounds then have up to 6 + `COPY_TAIL` rows instead of 6, so 11 with `COPY_TAIL=5`. While it is above 0, no round
+  copies in the way `COPY_MATCH` sets; at 0, `COPY_MATCH` works as set. A token joins only where its modelled chance of
+  landing is 0.7 or more, from a table counted on our own coding sessions, so other work may gain less. With several
+  chats those rows then compete with the other chats' drafts at a price no higher than the fifth draft's own chance, so
+  a row below 0.7 can still be verified. Against `COPY_MATCH=16` it gave +3.40% on turns with much copied text, one chat
+  at a time; for ordinary traffic that works out to +1.2% to +1.8%, derived and not timed. The first round of each new
+  size after a start is slower, so warm the pair up before you time it. A reply's `speculative.proposer` counts the
+  tails: `tail_found`, `tail_rounds`, `tail_rows` and `tail_kept`.
 
 ## Prompt reading and the drive
 

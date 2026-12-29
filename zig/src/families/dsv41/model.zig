@@ -273,6 +273,7 @@ pub const Model = struct {
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; same bits, not in the plan)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
     dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
+    round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -489,6 +490,11 @@ pub const Model = struct {
         m.dense_fuse = try exl3_linear.FuseMode.parse(if (std.c.getenv("TF_DS_DENSE_FUSE")) |v| std.mem.span(v) else null);
         if (m.dense_fuse != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
+        m.round_index = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_INDEX_ROWS")) |v| std.mem.span(v) else null);
+        if (m.round_index != .off and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
@@ -712,7 +718,7 @@ pub const Model = struct {
                 }
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split, .dense_fuse = m.dense_fuse };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .tile_select = m.tile_select, .experts_split = m.experts_split, .dense_fuse = m.dense_fuse, .round_index = m.round_index };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -968,6 +974,7 @@ pub const Model = struct {
             .vision = if (o.modalities == .text_image) visionId(if (std.c.getenv("TF_DS_VISION_ID")) |v| std.mem.span(v) else null) else "",
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
+            .round_index = m.round_index,
         });
         return id;
     }
@@ -1014,6 +1021,7 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1034,6 +1042,11 @@ pub const Model = struct {
             .off => " head_argmax=0",
             .check => " head_argmax=check",
         };
+        const ri = switch (p.round_index) {
+            .off => "",
+            .split => " round_index_rows=1",
+            .check => " round_index_rows=check",
+        };
         var lb: [32]u8 = undefined;
         const lt = if (p.hipblaslt != 0) try std.fmt.bufPrint(&lb, " hipblaslt={d}", .{p.hipblaslt}) else "";
         // (two parts: a format call takes 32 arguments at most)
@@ -1042,7 +1055,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1053,6 +1066,7 @@ pub const Model = struct {
             ha,
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
+            ri,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1999,6 +2013,7 @@ pub const Model = struct {
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
         if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
         if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
+        if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {
@@ -2255,6 +2270,14 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
     p.draft_head = .check;
     try std.testing.expectEqualStrings(stock ++ " draft_head_rows=check", try Model.planText(&buf, p));
+    // TF_DS_ROUND_INDEX_ROWS: nothing when off (above), last when on
+    p.draft_head = .off;
+    p.head_argmax = .check;
+    p.round_index = .split;
+    try std.testing.expectEqualStrings(stock ++ " head_argmax=check round_index_rows=1", try Model.planText(&buf, p));
+    p.head_argmax = .on;
+    p.round_index = .check;
+    try std.testing.expectEqualStrings(stock ++ " round_index_rows=check", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2333,8 +2356,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .head_argmax = .check,
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
+        .round_index = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

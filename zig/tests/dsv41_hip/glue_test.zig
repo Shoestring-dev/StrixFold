@@ -1076,7 +1076,15 @@ fn confValue(row: usize, k: usize) u16 {
     };
 }
 
-/// aux.draft_conf against the installed hipBLAS at every streams x steps, eager and replayed: every byte, NaNs' too.
+/// The chain aux.draft_conf computes for a row, on the host: k = 0, 1, ... in order from +0.
+fn confChain(x: []const u16, emb: []const u16, w: []const f32) u32 {
+    var acc: f32 = 0;
+    for (x, w[0..x.len]) |v, wk| acc = @mulAdd(f32, wk, @bitCast(@as(u32, v) << 16), acc);
+    for (emb, w[x.len..]) |v, wk| acc = @mulAdd(f32, wk, @bitCast(@as(u32, v) << 16), acc);
+    return @bitCast(acc);
+}
+
+/// aux.draft_conf at every streams x steps, eager and replayed: confChain's bytes; hipBLAS's differing rows counted.
 fn draftConf(r: *Receipt, e: *const Env) !void {
     const draft = dsv41.draft;
     const d = dsv41.tri_aux.conf_d;
@@ -1152,6 +1160,7 @@ fn draftConf(r: *Receipt, e: *const Env) !void {
     var shapes: usize = 0;
     var rows: usize = 0;
     var nans: usize = 0;
+    var others: usize = 0; // rows where hipBLAS is not the chain
     for (0..2) |wk| {
         try dw.upload(0, std.mem.sliceAsBytes(wt[wk][0..]));
         for (1..draft.max_streams + 1) |N| for (1..n + 1) |steps| for ([_]usize{ n, steps }, 0..) |block, trimmed| {
@@ -1159,6 +1168,11 @@ fn draftConf(r: *Receipt, e: *const Env) !void {
             const ts = steps + 1;
             for (tok[0 .. N * ts], 0..) |*v, i| v.* = @intCast(mix(i + 97 * N + 13 * steps) % vocab);
             try dtok.upload(0, std.mem.sliceAsBytes(tok[0 .. N * ts]));
+            var want: [R]u32 = undefined;
+            for (want[0 .. N * steps], 0..) |*v, q| {
+                const t: usize = @intCast(tok[q / steps * ts + q % steps]);
+                v.* = confChain(xc[(q / steps * block + q % steps) * d ..][0..d], emb[t * rank ..][0..rank], &wt[wk]);
+            }
             // eager, then a graph's two replays
             var exec: ?gpu.graph.Exec = null;
             defer if (exec) |*x| x.deinit();
@@ -1181,17 +1195,9 @@ fn draftConf(r: *Receipt, e: *const Env) !void {
                         try r.expect(got[0][q] == poison and got[1][q] == poison, "{d} streams, {d} steps: row {d} past the pass written", .{ N, steps, q });
                         continue;
                     }
-                    if (got[0][q] != got[1][q]) {
-                        // which of the two is the chain k = 0, 1, ... from +0
-                        var acc: f32 = 0;
-                        const row = q / steps * block + q % steps;
-                        const t: usize = @intCast(tok[q / steps * ts + q % steps]);
-                        for (0..d + rank) |i| {
-                            const v = if (i < d) xc[row * d + i] else emb[t * rank + i - d];
-                            acc = @mulAdd(f32, wt[wk][i], @bitCast(@as(u32, v) << 16), acc);
-                        }
-                        try r.expect(false, "weights {d}, {d} streams, {d} steps, block {d}, run {d}, row {d}: {x:0>8}, hipBLAS {x:0>8}, the host's chain {x:0>8}", .{ wk, N, steps, block, k, q, got[0][q], got[1][q], @as(u32, @bitCast(acc)) });
-                    }
+                    const same = got[0][q] == want[q] or (isNan32(got[0][q]) and isNan32(want[q]));
+                    try r.expect(same, "weights {d}, {d} streams, {d} steps, block {d}, run {d}, row {d}: {x:0>8}, hipBLAS {x:0>8}, the host's chain {x:0>8}", .{ wk, N, steps, block, k, q, got[0][q], got[1][q], want[q] });
+                    others += @intFromBool(got[0][q] != got[1][q]);
                     nans += @intFromBool(isNan32(got[0][q]));
                     rows += 1;
                 }
@@ -1213,9 +1219,15 @@ fn draftConf(r: *Receipt, e: *const Env) !void {
         var flag: [1]u32 = undefined;
         try download(e, dinv, 0, flag[0..]);
         try r.expect(flag[0] == 1 and got[0][3] == 0x7fc00000, "token {d}: flag {d}, confidence {x:0>8}", .{ bad, flag[0], got[0][3] });
-        for (0..8) |q| if (q != 3) try r.expect(got[0][q] == got[1][q], "token {d}: row {d} differs", .{ bad, q });
+        for (0..8) |q| if (q != 3) {
+            const t: usize = @intCast(tok[q / 2 * 3 + q % 2]);
+            const chain = confChain(xc[(q / 2 * n + q % 2) * d ..][0..d], emb[t * rank ..][0..rank], &wt[0]);
+            const same = got[0][q] == chain or (isNan32(got[0][q]) and isNan32(chain));
+            try r.expect(same, "token {d}: row {d}: {x:0>8}, the host's chain {x:0>8}", .{ bad, q, got[0][q], chain });
+        };
     }
-    r.note("{d} shapes (1-{d} streams, 1-{d} steps, whole and trimmed heads, two weights), {d} rows eager and replayed: hipBLAS's bytes ({d} NaNs among them), nothing written past a pass, a bad token flagged; GPU us, median of 21 with the L2 cache swept before each, hipBLAS and its copies / the kernel:", .{ shapes, draft.max_streams, @as(usize, n), rows, nans });
+    if (others > 0) r.note("this ROCm's hipBLAS adds up in another order, DRAFT_CONF=check would end the pair; ", .{});
+    r.note("{d} shapes (1-{d} streams, 1-{d} steps, whole and trimmed heads, two weights), {d} rows eager and replayed ({d} NaNs among them): the host's chain in all, hipBLAS's bytes in all but {d}, nothing written past a pass, a bad token flagged; GPU us, median of 21 with the L2 cache swept before each, hipBLAS and its copies / the kernel:", .{ shapes, draft.max_streams, @as(usize, n), rows, nans, others });
 
     // its time as a pass meets it: after 64 MiB of other traffic, between two clock kernels
     var sweep = try gpu.DeviceBuffer.alloc(e.d, 64 << 20);

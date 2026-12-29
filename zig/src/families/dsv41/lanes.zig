@@ -41,6 +41,23 @@ const max_rows = round.max_rows;
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
 
+/// That window with a copied tail behind the whole block (TF_LANES_COPY_TAIL): a stream's widest.
+pub const tail_window_rows = window_rows + lanes.copy_tail.most;
+
+/// The rows a verify window may hold with `held` of the drafter's drafts in it.
+fn windowRowsCap(held: usize) usize {
+    return if (held == lanes.copy_tail.after) tail_window_rows else window_rows;
+}
+
+test "a window past the drafter's block needs the whole block held; the rings keep the window before a state inside it" {
+    for (0..5) |held| try std.testing.expectEqual(@as(usize, 6), windowRowsCap(held));
+    try std.testing.expectEqual(@as(usize, 11), windowRowsCap(5));
+    // snapSave: a state inside the round reads the cfg.window rows before it, from rings of window + ring_extra
+    const p = @import("prompt.zig");
+    for ([_]usize{ p.ring_extra, draft.ring_extra }) |extra| try std.testing.expect(tail_window_rows <= extra + 1);
+    try std.testing.expect(tail_window_rows <= p.raw_rows and tail_window_rows <= model.reply_rows);
+}
+
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
 
@@ -131,7 +148,7 @@ fn tracedSource(greedy: bool) Traced {
 }
 
 /// The longest round_sha line: its keys, then one quoted 64-hex digest a row of a window.
-const round_sha_line_max = 160 + window_rows * 68;
+const round_sha_line_max = 160 + tail_window_rows * 68;
 
 /// round_sha's line for the window of rows row0 .. row0 + n of a round's logits (V fp32 a row), without a newline.
 fn roundShaLine(buf: []u8, seq: u64, nround: u64, at: u64, traced: []const f32, row0: usize, n: usize, V: usize) ![]u8 {
@@ -509,7 +526,7 @@ test "round_sha's line: its keys, then one digest a window row, each the sha256 
     const a = std.testing.allocator;
     const V = 129280; // the served vocabulary: a row is 517,120 bytes
     // a round of two windows, as verify holds them: rows 0-1 (a greedy window's download) and 2-7 (a sampled window)
-    const traced = try a.alloc(f32, 8 * V);
+    const traced = try a.alloc(f32, tail_window_rows * V);
     defer a.free(traced);
     var rng = std.Random.DefaultPrng.init(41);
     for (traced) |*x| x.* = rng.random().floatNorm(f32) * 8;
@@ -520,6 +537,7 @@ test "round_sha's line: its keys, then one digest a window row, each the sha256 
     const cases = [_]struct { seq: u64, round: u64, at: u64, row0: usize, n: usize }{
         .{ .seq = 0, .round = 0, .at = 27001, .row0 = 0, .n = 2 },
         .{ .seq = 3, .round = 17, .at = 312455, .row0 = 2, .n = window_rows },
+        .{ .seq = 4, .round = 18, .at = 312461, .row0 = 0, .n = tail_window_rows }, // a copied tail's
     };
     for (cases) |c| {
         var buf: [round_sha_line_max]u8 = undefined;
@@ -640,7 +658,7 @@ const Telemetry = struct {
     full_accepted: u64 = 0,
     eos_drafted: u64 = 0,
     budget_reached: u64 = 0,
-    graphs0: [3]u64 = .{ 0, 0, 0 }, // the graphs' counters at the request's prefill
+    graphs0: [4]u64 = @splat(0), // the graphs' counters at the request's prefill
 
     /// One verify window of a stream (its end-of-sequence tokens, the reply tokens it had, its budget).
     fn verified(t: *Telemetry, eos: []const u32, emitted: usize, max_new: usize, ids: []const i32, drawn: []const u32, ms: f64) void {
@@ -676,6 +694,7 @@ const Telemetry = struct {
         };
         try w.print("}}, \"draft_ms\": [{d}, {d:.3}, {d:.3}], \"drafted\": {d}, \"accepted\": {d}, \"committed\": {d}, \"first_rejected\": {d}, \"full_accepted\": {d}, \"eos_drafted\": {d}, \"budget_reached\": {d}", .{ t.draft.n, t.draft.sum, t.draft.sq, t.drafted, t.accepted, t.committed, t.first_rejected, t.full_accepted, t.eos_drafted, t.budget_reached });
         if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2] });
+        if (graphs) |g| if (g.split > 0) try w.print(", \"index_split_rounds\": {d}", .{g.split - t.graphs0[3]});
         try w.writeAll("}");
     }
 };
@@ -887,6 +906,8 @@ pub const Lanes = struct {
             .keep = keepFn,
             .draft = draftFn,
             .probabilities = probabilitiesFn,
+            .held = heldFn,
+            .captured = capturedFn,
             .release = releaseFn,
         } };
     }
@@ -1112,7 +1133,7 @@ pub const Lanes = struct {
             notePass(m, self.step, 0, len, slot, base, detail);
         }
         var tel: Telemetry = .{};
-        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager };
+        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.split };
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
         self.used[slot] = true;
         errdefer {
@@ -1394,7 +1415,7 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > windowRowsCap(w.held)) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1613,6 +1634,14 @@ pub const Lanes = struct {
         }
     }
 
+    /// The stream's held drafts, as the last pass left them here.
+    fn heldFn(ptr: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!bool {
+        const l = of(ptr).streams.getPtr(s) orelse return false;
+        if (out.len > l.nheld) return false;
+        @memcpy(out, l.held[0..out.len]);
+        return true;
+    }
+
     /// The chance that each held draft lands with every earlier one, as the round loop's allocation reads it: the
     /// running product of the confidences' sigmoids (multi.py's conf rule: a sigmoid is the draft's survival once
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
@@ -1626,6 +1655,12 @@ pub const Lanes = struct {
         }
         survivals(l.confs[0..out.len], out);
         return true;
+    }
+
+    /// The rounds' stretches and the drafter passes captured as graphs since open.
+    fn capturedFn(ptr: *anyopaque) u64 {
+        const m = of(ptr).m;
+        return (if (m.graphs) |*g| g.captured else 0) + (if (m.pgraphs) |*g| g.count() else 0);
     }
 
     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
@@ -1780,7 +1815,7 @@ pub const Lanes = struct {
         // inside the reply only as the round that reached `at` ends: the rings then still hold the window before it
         const reply = at > s.prompt_len;
         if (at == 0 or at % stepOf(reply) != 0) return error.NotAChunkEnd;
-        if (if (reply) at > s.cache_len or s.cache_len - at >= window_rows else at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        if (if (reply) at > s.cache_len or s.cache_len - at >= tail_window_rows else at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const path = pathKeyPast(key[0..@min(at, key.len)], if (reply) s.context.items[s.prompt_len..at] else &.{}, s.cache_spans);
         const sn = try self.gpa.create(Snap);

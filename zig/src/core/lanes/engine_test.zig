@@ -27,7 +27,7 @@ fn model() !Config {
 
 // The served HIP geometry: six rows/stream, sixteen per shared round, eight streams,
 // five held proposals. This remains a host fake: it has no HIP tap rings or peer wire.
-fn servedModel() !Config {
+pub fn servedModel() !Config {
     const ms = [_]f64{ 36.06, 43.76, 50.38, 56.29, 59.52, 61.52, 66.27, 71.02, 75.77, 80.52, 85.27, 90.02, 94.77, 99.52, 104.27, 109.02 };
     var costs: [16]@import("config.zig").Cost = undefined;
     for (&costs, ms, 1..) |*c, value, width| c.* = .{ .width = @intCast(width), .ms = value };
@@ -451,8 +451,14 @@ const p3 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4 }; // p1's length: the fake's
 
 /// One or two streams on the fake target (copies fire 20 tokens in): no head drafts exactly before a copy window.
 fn runCopies(prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling) !CopyRun {
+    return runCopiesFrom(8, prompts, drafts, served, sampling);
+}
+
+/// runCopies with copies that need `enter` matching tokens (COPY_MATCH).
+fn runCopiesFrom(enter: i64, prompts: []const []const u32, drafts: bool, served: bool, sampling: ?Sampling) !CopyRun {
     var cfg = if (served) try servedModel() else try model();
     defer cfg.deinit(gpa);
+    cfg.enter_match = enter;
     var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 20, .probe_prompt = p1.len };
     defer target.deinit();
     var clock: fake.FixedClock = .{};
@@ -523,6 +529,27 @@ test "no head pass before a copy window: replies stay the plain decode's, alone 
             try std.testing.expectEqual(@as(usize, 0), plain.copies);
             for ([_]CopyRun{ alone, shared }) |r| {
                 try std.testing.expect(r.copies > 0 and r.missed > 0 and r.resumed > 0 and r.head_rounds > r.resumed);
+            }
+        }
+    }
+}
+
+test "COPY_MATCH changes no reply: a longer match opens copies later, off never, alone and shared, greedy and sampled" {
+    const off = @import("config.zig").copy_off;
+    for ([_]?Sampling{ null, .{ .seed = 3, .temperature = 0.8, .top_k = 0, .top_p = 0.95 } }) |sampling| {
+        for ([_]bool{ false, true }) |served| {
+            for ([_][]const []const u32{ &.{&p1}, &.{ &p1, &p3 } }) |prompts| {
+                const today = try runCopies(prompts, true, served, sampling);
+                defer today.deinit();
+                var copies = today.copies;
+                for ([_]i64{ 16, 32, off }) |enter| {
+                    const later = try runCopiesFrom(enter, prompts, true, served, sampling);
+                    defer later.deinit();
+                    for (prompts, 0..) |_, i| try std.testing.expectEqualSlices(u32, today.emitted[i], later.emitted[i]);
+                    try std.testing.expect(later.copies < copies);
+                    copies = later.copies;
+                }
+                try std.testing.expectEqual(@as(usize, 0), copies);
             }
         }
     }
