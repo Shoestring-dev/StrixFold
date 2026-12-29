@@ -329,6 +329,7 @@ pub const Round = struct {
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
     cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
+    fuse_ref: u64 = 0, // TF_DS_DENSE_FUSE=check: fp32 [layers, 2, rows, D], wo_b's rows of the one launch, then the two
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -423,6 +424,7 @@ pub const Round = struct {
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
             rd.tile_ref = try a.take(n * 4 * R * c.index_topk * 8);
         }
+        rd.fuse_ref = if (e.dense_fuse == .check) try a.take(w.layers.len * 2 * R * c.hidden * 4) else 0;
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
         rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
@@ -691,6 +693,10 @@ pub const Round = struct {
 
     fn g(rd: *const Round, k: Glue) u64 {
         return rd.glue + @as(u64, @backingInt(k)) * max_rows * 8;
+    }
+
+    fn fuseRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
+        return rd.fuse_ref + (2 * li + which) * e.round_rows * e.c.hidden * 4;
     }
 };
 
@@ -1016,20 +1022,70 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         col += wo.n;
         off += R * wo.k;
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    try rd.mark(e, .a_woa);
-    if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
-    try rd.mark(e, .a_x);
-    if (dense_wo_b) {
-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+    const wo_b: exl3_linear.Call = .{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 };
+    const pair = if (e.dense_fuse != .off and two2d(e) == null and !dense_wo_b) exl3_linear.pairKernel(e.lin, calls[0..lay.groups], wo_b, R) else null;
+    if (pair) |f| {
+        if (e.dense_fuse == .check) try fuseCheck(e, rd, ch, f, li, calls[0..lay.groups], wo_b) else try prompt.fusedPair(e, ch, f, R, calls[0..lay.groups], wo_b);
+        try rd.mark(e, .a_woa); // one launch: all of it is a_woa's
+        try rd.mark(e, .a_x);
     } else {
-        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb_call);
+        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+        try rd.mark(e, .a_woa);
+        if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+        try rd.mark(e, .a_x);
+        if (dense_wo_b) {
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+        } else {
+            var cb_call = [_]exl3_linear.Call{wo_b};
+            try prompt.groupedRotated(e, ch, R, &cb_call);
+        }
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+}
+
+/// TF_DS_DENSE_FUSE=check: the one launch, then the two, each on poisoned wo_b inputs; both runs' rows kept to compare.
+fn fuseCheck(e: *const Engine, rd: *const Round, ch: *const Chunk, f: gpu.Function, li: usize, calls: []exl3_linear.Call, wo_b: exl3_linear.Call) !void {
+    const row = wo_b.layer.n * 4;
+    try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
+    try prompt.fill(e, wo_b.y, 0xff, rd.r * row);
+    try prompt.fusedPair(e, ch, f, rd.r, calls, wo_b);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 0), row, row, rd.r);
+    // the reference run starts from neither the fused rows nor their poison: a run that wrote nothing differs
+    try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
+    try prompt.fill(e, wo_b.y, 0, rd.r * row);
+    try prompt.groupedRotated(e, ch, rd.r, calls);
+    var l = [_]exl3_linear.Call{wo_b};
+    try prompt.groupedRotated(e, ch, rd.r, &l);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 1), row, row, rd.r);
+}
+
+var fuse_checked: bool = false; // the first round compared has been logged
+
+/// TF_DS_DENSE_FUSE=check, after a synchronized round: every fused layer's wo_b rows against the two launches'.
+pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
+    if (rd.r > exl3_linear.pair_rows) return; // two launches: nothing to compare
+    var layers: usize = 0;
+    const n = rd.r * e.c.hidden * 4;
+    const a = std.heap.page_allocator;
+    const got = try a.alloc(u8, n);
+    defer a.free(got);
+    const want = try a.alloc(u8, n);
+    defer a.free(want);
+    for (e.w.layers, 0..) |lay, li| {
+        if (exl3_linear.pairOf(e.lin, lay.wo_a[0..lay.groups], lay.wo_b) == null) continue;
+        layers += 1;
+        try gpu.copyD2H(e.d, got, rd.fuseRef(e, li, 0));
+        try gpu.copyD2H(e.d, want, rd.fuseRef(e, li, 1));
+        const i = std.mem.indexOfDiff(u8, want, got) orelse continue;
+        std.log.err("dsv41: TF_DS_DENSE_FUSE=check: rank {d} layer {d} row {d} of {d} column {d}: the fused launch differs from wo_a then wo_b", .{ e.comm.rank, li, i / (e.c.hidden * 4), rd.r, i % (e.c.hidden * 4) / 4 });
+        e.comm.abort(.device_fault);
+        return error.DenseFuseMismatch;
+    }
+    if (!fuse_checked) std.log.info("dsv41: TF_DS_DENSE_FUSE=check: rank {d}: {d} layers of a {d}-row round equal", .{ e.comm.rank, layers, rd.r });
+    fuse_checked = true;
 }
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
@@ -1346,18 +1402,22 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
-    var pending_fold: ?coll.Coll.Pending = null;
+    var pending_fold: ?PendingFold = null;
     const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
+    const can_fold_hcpre2 = can_fold and !rd.clk_layers and !rd.clk_marks and tri_hc.coll_fold_hcpre2;
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
-        if (try Probe.reanchor(probe, l, h, pre)) pending = null;
+        if (try Probe.reanchor(probe, l, h, pre)) {
+            pending = null;
+            pending_fold = null;
+        }
         if (lay.engram_wkv) |ew| {
             if (pending_fold) |pf| {
                 try rd.joinSide(e);
-                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-                    try e.comm.gatherEnd(pf, e.s);
-                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf.p, e.s);
+                    try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
                 }
                 pending_fold = null;
             } else if (pending) |gp| {
@@ -1390,7 +1450,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try rd.mark(e, .engram);
         }
         // the attention mixes, the pending post fused in (pre_mix)
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
         try rd.mark(e, .mix_attn);
         if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
@@ -1403,11 +1463,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
-        try rd.mark(e, .gather_a);
-        try Probe.check(probe, .attn_gather, l, rd.ga);
-        pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
+        if (can_fold_hcpre2) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l)), .own = rd.attnOut(e), .recv = rd.ga };
+            pending = null;
+        } else {
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+            try rd.mark(e, .gather_a);
+            try Probe.check(probe, .attn_gather, l, rd.ga);
+            pending = rd.ga;
+        }
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);
@@ -1416,8 +1481,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
-            pending_fold = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        if (can_fold and !rd.clk_layers and (can_fold_hcpre2 or l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l)), .own = rd.moeOut(e), .recv = rd.gm };
             pending = null;
         } else {
             if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
@@ -1430,9 +1495,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     if (pending_fold) |pf| {
-        if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-            try e.comm.gatherEnd(pf, e.s);
-            try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+        if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+            try e.comm.gatherEnd(pf.p, e.s);
+            try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
         }
         pending_fold = null;
     } else if (pending) |gp| {
@@ -1488,15 +1553,36 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
         rd.side_out = true;
     } else |_| {};
     const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then _hc_finish_s with its Sinkhorn half
+    if (pending_fold.*) |pf| {
+        pending_fold.* = null;
+        const h_out = spare.*;
+        if (sink) |sk| {
+            if (tri_hc.hcDotsOn(c.hidden) and try e.comm.gatherEndHcPost(pf.p, pf.own, h, h_out, rd.post, rd.comb, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2PostDone(e.t, h_out, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, sk, R, c.hidden);
+            }
+        } else {
+            if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, rd.post, rd.comb, params[0], rd.part, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, R, c.hidden);
+            }
+        }
+        try e.comm.gatherEnd(pf.p, e.s);
+        const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = pf.recv, .world = e.world, .h_out = h_out }, sink, R, c.hidden);
+        spare.* = h;
+        return out;
+    }
     if (pending.*) |gp| {
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, R, c.hidden);
         pending.* = null;
@@ -1811,7 +1897,9 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('W', h(st), h(ev));
             return 0;
         }
-        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        var mode: c_int = -1; // the last launch's Prefetch.mode, from its argument bytes
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            mode = @as(*const ops_mod.Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode;
             push('L', h(st), h(f));
             return 0;
         }
@@ -1872,12 +1960,15 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     // its gather: begin, the fork (main -> prefetch stream), the launch, the join recorded, end; then the join
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
     try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode); // plain loads
+    F.mode = -1;
     try rd.joinPrefetch(&e);
     try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
     try std.testing.expect(!rd.pf_out);
     // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
     try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode);
     try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
     try rd.joinPrefetch(&e);
     F.n = 0;

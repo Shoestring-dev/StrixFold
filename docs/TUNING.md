@@ -108,6 +108,23 @@ are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
   with several chats. No tok/s was measured for it alone. D has no measured value yet: leave it at 0. The key is
   refused with `EXPERTS_FUSED=0`, which splits at every width, and without `WORLD=2`.
 
+## Decode kernels
+
+- **`DENSE_FUSE=1` runs attention's two output projections in one launch** (off by default, both boxes, the same bits).
+  The second projection's workgroups wait only for the columns they read, not for the whole first launch. It covers
+  rounds and drafter passes of up to 16 rows, in layers of 4, 5 or 6 bits whose shapes fit; any other layer keeps two
+  launches, and a line at start counts both kinds. On an MS-S1 MAX with the 1214 pack a layer took 1.3–5.8 µs less
+  beside the weight prefetch, which projects to about +0.35% decode. The kit must have the kernel, so rebuild it first.
+  `DENSE_FUSE=check` runs each round of up to 16 rows both ways in the layers that fit and stops the pair at the first
+  differing bit. The drafter keeps two launches in that mode. It is slow, so never use it in a speed run.
+
+- **Decode attention and MoE gathers fold into `hcPre2` by default.** With `COLL_FOLD_HCPRE2` empty or `1`, each
+  device-proxy slot gather reads the peer partial directly from the RX slot inside `coll.collect_hc_mix_part`
+  (`HC_INLINE=1` and drafter stages) or `coll.collect_hc_post` (`HC_INLINE=0`), skipping the standalone `coll.collect`
+  launch and peer buffer round-trip while keeping rank-0 + rank-1 summation and `hcPre2` outputs bit-exact.
+  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree
+  and setting `0` starts a new disk prompt cache); clock marks (`TF_DS_CLOCK_MARKS=1`) also turn the fold off.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
@@ -169,6 +186,29 @@ request cuts in per round between two slices (one per slice while `FILL_ROUNDS` 
 it needs a free stream slot and room in the pool like any request. The others wait for the short prompt's read on top of
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
+
+## The drafter pass
+
+Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. These settings make the pass
+cheaper. Each is off by default, and the replies stay the same.
+
+- **`DRAFT_CONF=1` computes the drafts' confidences in one kernel.** The confidence of a draft decides whether a round
+  verifies it. By default it is an hipBLAS product, with copies and conversions of the rows before it. The kernel adds up
+  the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
+  chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
+  boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
+  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
+  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
+  `check` is refused.
+- **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
+  weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
+  weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
+  drafts, once for the 16 or fewer it needs. We project 1.2–1.4 ms saved on each such pass, from the head's times by row
+  count on two MS-S1 MAXes; we have not timed the switch on against off. With one chat it saves nothing.
+  From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
+  `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
+  five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
 
 ## Prompt reading and the drive
 

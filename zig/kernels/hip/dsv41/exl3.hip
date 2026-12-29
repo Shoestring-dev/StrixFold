@@ -599,39 +599,79 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
     if (threadIdx.x == 0) counters[nb] = 0;                     // every program of the block has arrived
 }
 
+// glinear_body's PAIR: a wait's polls at most, each at least 128 clocks (s_sleep 2): 3 s or more at 2.9 GHz.
+constexpr int PAIR_POLLS = 1 << 26;
+
 // glinear for a block of any layer of the group (linear_grouped.cu glinear_kernel): blocks first_i ..
 // first_i + N_i / 128 * SK_i - 1 are layer i's, block b of them the 128-column block b % (N_i / 128) of K split
 // b / (N_i / 128); wave w of the WK takes k tiles split * per_warp * WK + w * per_warp .. + per_warp - 1. Rows run in
 // passes of 16; the waves' sums are added in wave order (rows 0-7, then 8-15) and, with SK > 1, the splits' partials
 // (Z [SK, M, N]) in split order by the block that completes the (pass, column block), which leaves its counter zero.
-template <int K2, int WK>
-__device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
+template <int K2, int WK, bool PAIR = false>
+__device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args, int32_t* ctl = nullptr) {
     constexpr int TW = 4 * K2;
     extern __shared__ __attribute__((aligned(16))) float red[];   // WK * min(M, 8) * 128 floats (the launcher's)
     __shared__ __attribute__((aligned(16))) uint32_t stage[WK][8 * TW];
     __shared__ int last_sh;
     const int M = args.M, RH = M < 8 ? M : 8;
+    int task = (int)blockIdx.x;
+    if constexpr (PAIR)
+        if (M < 1 || M > 16) __builtin_trap();                  // one pass: a second would count its blocks twice
+    // PAIR: tasks are tickets: a last-layer task waits only for tasks running blocks already hold, and those never wait
+    if constexpr (PAIR) {
+        if (threadIdx.x == 0) last_sh = atomicAdd(ctl, 1);
+        __syncthreads();
+        task = __builtin_amdgcn_readfirstlane(last_sh);
+        __syncthreads();                                        // last_sh is written again below
+    }
     int li = 0;
 #pragma unroll
     for (int q = 1; q < TF_DS_EXL3_GMAX; ++q)
-        if (q < args.n && (int)blockIdx.x >= args.l[q].first) li = q;
+        if (q < args.n && task >= args.l[q].first) li = q;
     const tf_ds_exl3_glayer& L = args.l[li];
     const _Float16* xh = reinterpret_cast<const _Float16*>(L.xh);
     float* Z = reinterpret_cast<float*>(L.Z);
     int* counters = reinterpret_cast<int*>(L.counters);
     const int K = L.K, N = L.N, SK = L.SK;
     const int NB = N >> 7;
-    const int b = (int)blockIdx.x - L.first;
+    const int b = task - L.first;
+    if constexpr (PAIR)
+        if (b < 0 || b >= NB * SK) __builtin_trap();            // tickets left by another launch
     const int nb = b % NB, split = b / NB;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int per_warp = (K >> 4) / SK / WK;
     const int kt0 = split * (per_warp * WK) + wave * per_warp;
     const uint32_t* tiles = reinterpret_cast<const uint32_t*>(L.T) + nb * L.stride_nb;
     const int col0 = nb * 128;
+    // PAIR's ctl, int32 [16], zero between launches: [0] tickets, [1] readers past their wait, [8 + split] blocks ready
+    const bool reader = PAIR && li == args.n - 1;
+    if constexpr (PAIR) {
+        if (reader) {
+            const int need = (K / SK) >> 7;                     // the column blocks its K range spans
+            if (threadIdx.x == 0) {
+                // a ctl that was not zero, or a launch that cannot finish, traps after seconds instead of hanging the GPU
+                int got, polls = 0;
+                while ((got = __hip_atomic_load(ctl + 8 + split, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) < need) {
+                    if (++polls > PAIR_POLLS) __builtin_trap();
+                    __builtin_amdgcn_s_sleep(2);
+                }
+                if (got != need) __builtin_trap();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                if (__hip_atomic_fetch_add(ctl + 1, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == NB * SK - 1) {
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) __hip_atomic_store(ctl + q, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            __threadfence();                                    // every wave's caches see the rows
+        }
+    }
 #if !defined(EXL3_WIDE) || EXL3_WIDE
-    if (M >= EXL3_WIDE_MIN) {
-        glinear_wide<K2, WK>(args, L, red, stage[wave], &last_sh);
-        return;
+    if constexpr (!PAIR) {
+        if (M >= EXL3_WIDE_MIN) {
+            glinear_wide<K2, WK>(args, L, red, stage[wave], &last_sh);
+            return;
+        }
     }
 #endif
 
@@ -709,6 +749,15 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
                     finish_store(L, v, lane, (size_t)m0 + r, col0);
                 }
                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
+                if constexpr (PAIR) {
+                    if (!reader) {                              // its 128 columns are in rxh: count them for their split
+                        __threadfence();
+                        __syncthreads();
+                        const tf_ds_exl3_glayer& D = args.l[args.n - 1];
+                        if (threadIdx.x == 0)
+                            __hip_atomic_fetch_add(ctl + 8 + (L.roff + col0) / (D.K / D.SK), 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
             }
         }
         __syncthreads();                                        // red is reused in the next pass
@@ -752,6 +801,16 @@ TF_DS_EXL3_GLINEAR(12, 8)
 TF_DS_EXL3_GLINEAR(16, 4)
 TF_DS_EXL3_GLINEAR(16, 8)
 #undef TF_DS_EXL3_GLINEAR
+
+// a group, then the linear that reads its rotated outputs (wo_a, wo_b), in one launch of up to 16 rows
+#define TF_DS_EXL3_GLINEAR_PAIR(K2_)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(128) tf_ds_exl3_glinear_pair_k##K2_##_w4(tf_ds_exl3_gargs args, int32_t* ctl) { \
+        glinear_body<K2_, 4, true>(args, ctl);                                                                          \
+    }
+TF_DS_EXL3_GLINEAR_PAIR(8)
+TF_DS_EXL3_GLINEAR_PAIR(10)
+TF_DS_EXL3_GLINEAR_PAIR(12)
+#undef TF_DS_EXL3_GLINEAR_PAIR
 
 // Row-tiled batched input rotation (16 rows per WG, up to 4 layers): holds suh in registers across all 16 rows
 // (16x fewer WGs and suh loads than rot_in) and reads shared x once when args.shared_x != 0 (e.g. wq_a + wkv).

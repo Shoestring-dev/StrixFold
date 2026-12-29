@@ -130,6 +130,13 @@ serve_load() {
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
   INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
   case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
+  DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
+  case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
+  [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
+  DRAFT_CONF=${DRAFT_CONF:-0}
+  case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
+  COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-}
+  case "$COLL_FOLD_HCPRE2" in ""|0|1) ;; *) die "COLL_FOLD_HCPRE2 must be empty, 0 or 1, not $COLL_FOLD_HCPRE2";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -144,6 +151,8 @@ serve_load() {
   if [ "$EXPERTS_SPLIT_ROWS" = 0,0 ]; then EXPERTS_SPLIT_ROWS=0; fi # off, as the engine reads it
   [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$EXPERTS_FUSED" != 0 ] || die "EXPERTS_FUSED=0 splits the experts at every row count: EXPERTS_SPLIT_ROWS must be 0"
   [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$WORLD" = 2 ] || die "EXPERTS_SPLIT_ROWS runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+  DENSE_FUSE=${DENSE_FUSE:-0}
+  case "$DENSE_FUSE" in 0|1|check) ;; *) die "DENSE_FUSE must be 0, 1, or check, not $DENSE_FUSE";; esac
   LOAD_RING=${LOAD_RING:-}
   case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
@@ -329,6 +338,7 @@ serve_env() {
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
   if [ "$EXPERTS_SPLIT_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_EXPERTS_SPLIT_ROWS="$EXPERTS_SPLIT_ROWS"); fi
+  if [ "$DENSE_FUSE" != 0 ]; then SERVE_ENV+=(TF_DS_DENSE_FUSE="$DENSE_FUSE"); fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
@@ -347,6 +357,7 @@ serve_env() {
   [ -n "${TRACE_ROUNDS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_TRACE_ROUNDS="$TRACE_ROUNDS")
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
+  [ -n "${COLL_FOLD_HCPRE2:-}" ] && SERVE_ENV+=(TF_DS_COLL_FOLD_HCPRE2="$COLL_FOLD_HCPRE2")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's
@@ -371,6 +382,10 @@ serve_env() {
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
   if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
+  # the drafter's head on the rows its steps read, both ranks (1 changes no gather; check's are in the handshake's plan)
+  if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
+  # the drafter's confidences from aux.draft_conf, each rank its own (hipBLAS's bits: not in the handshake)
+  if [ "$DRAFT_CONF" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_CONF="$DRAFT_CONF"); fi
   # the states inside replies, both ranks alike (the handshake's plan says reply_states=1); nothing at all when off
   if [ "$REPLY_STATES" = 1 ]; then SERVE_ENV+=(TF_DS_REPLY_STATES=1); fi
   # the Engram row cache, each rank its own (not in the handshake: the rows are the tables' bytes); nothing when off
