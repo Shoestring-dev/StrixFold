@@ -211,6 +211,19 @@ cheaper. Each is off by default, and the replies stay the same.
   `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
   five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
 
+## Drafted rounds
+
+The settings here change which tokens a round verifies, never what it writes: the model still draws every token itself, so
+a reply's tokens and its finish reason stay the same. The speed moves, and so can the counts of drafts and rounds that a
+reply reports. Only rank 0 acts on them, but the two boxes compare their `serve.conf` when they start, so change it on
+both. The measurements are from two Minisforum MS-S1 MAXes with a DeepSeek-V4.1-Flash-1214 pack.
+
+- `COPY_MATCH` sets when a round copies. When the newest tokens match earlier text in the context, the round verifies
+  the tokens that followed there instead of the drafter's. By default 8 matching tokens are enough. A longer match opens
+  fewer copies, and those land more often; `off` turns copying off and leaves every round to the drafter.
+  `COPY_MATCH=16` gave +3.67% on 12 turns with much copied text, one chat at a time. For ordinary traffic that works out
+  to +1.49%, derived from the same runs and not timed. Several chats at once were not measured.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the
