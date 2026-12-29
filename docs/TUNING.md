@@ -197,10 +197,11 @@ cheaper. Each is off by default, and the replies stay the same.
   the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
   chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
   boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
-  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
-  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
-  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
-  `check` is refused.
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order (10.1's
+  was reported to), so after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the
+  first differing byte. The kernel is then still the same sum as on 10.0, only no longer hipBLAS's, and
+  `run_gpu_tests.sh` passes with a note that says so. `check` is slow and not for serving. Without the kernel in the kit,
+  1 keeps hipBLAS (a line in the log says so) and `check` is refused.
 - **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
   weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
   weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
