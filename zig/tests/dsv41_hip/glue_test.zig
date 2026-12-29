@@ -20,6 +20,7 @@ const ops_mod = dsv41.ops;
 const hip_load = dsv41.hip_load;
 const sampling = dsv41.sampling;
 const Blas = dsv41.blas.Blas;
+const lin = dsv41.exl3_linear;
 
 const Fail = error{CheckFailed};
 
@@ -28,8 +29,9 @@ const Receipt = struct {
     checks: std.ArrayList(u8) = .empty,
     passed: u32 = 0,
     failed: u32 = 0,
-    detail: [1536]u8 = undefined,
+    detail: [2048]u8 = undefined,
     detail_len: usize = 0,
+    only: ?[]const u8 = null, // --only: the one check to run
 
     fn note(r: *Receipt, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(r.detail[r.detail_len..], fmt, args) catch return;
@@ -43,6 +45,7 @@ const Receipt = struct {
     }
 
     fn run(r: *Receipt, name: []const u8, comptime f: anytype, ctx: anytype) !void {
+        if (r.only) |o| if (!std.mem.eql(u8, o, name)) return;
         r.detail_len = 0;
         const t0 = nowNs();
         const ok = if (f(r, ctx)) |_| true else |e| blk: {
@@ -692,6 +695,10 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     const tri_aux = dsv41.tri_aux;
     const ax = try hip_load.aux(e.kit, tri_aux.Which.triton);
     const f = ax.markov_race orelse return r.expect(false, "the kit has no aux.markov_race", .{});
+    const parts: tri_markov.RaceParts = .{
+        .part = ax.markov_race_part orelse return r.expect(false, "the kit has no aux.markov_race_part", .{}),
+        .finish = ax.markov_race_finish orelse return r.expect(false, "the kit has no aux.markov_race_finish", .{}),
+    };
     const t: dsv41.tri.Tri = .{ .stream = e.s };
     const nc = 64640; // a TP2 rank's vocabulary columns
     const rows = 6;
@@ -715,8 +722,16 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     for ([_]usize{ 2 * block + 1, 3 * block + 3 }) |q| for ([_]usize{ 40_000, 123, 64_000 }) |c| {
         lg[q * nc + c] = std.math.nan(f32);
     };
+    // step 4: a sampled (cached) and a greedy (staged) row all -inf, a sampled row all NaN
+    for ([_]usize{ 4, 5 }) |row| @memset(lg[(row * block + 4) * nc ..][0..nc], -std.math.inf(f32));
+    @memset(lg[(0 * block + 4) * nc ..][0..nc], std.math.nan(f32));
     for (cache, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 7) % 4001)) - 2000)) / 1000.0);
     for (stage, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 11) % 4001)) - 2000)) / 1000.0);
+    // the greedy row 5's best at step i, tied across tiles, threads and waves from column i * 1000 + 23 on
+    for (0..4) |i| for ([_]usize{ 1023, 1024, 2047, 5000, 5001, nc - 1 }) |c| {
+        stage[5 * nc + c] = 0;
+        if (c >= i * 1000 + 23) lg[(5 * block + i) * nc + c] = 20.0;
+    };
     @memset(slot, -1);
     // each row's previous token at every step: rows 1 and 4 read cached bias rows, the others their staging rows
     var tok: [rows * ts]i64 = undefined;
@@ -749,6 +764,11 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     defer dkeys.free();
     var dsend = try gpu.DeviceBuffer.alloc(e.d, rows * 4 * 4);
     defer dsend.free();
+    const n_part = (nc + 1023) / 1024;
+    var dpv = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpv.free();
+    var dpi = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpi.free();
     var cases: usize = 0;
     var near: usize = 0;
     var nans: usize = 0;
@@ -789,7 +809,7 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
             const gi: u32 = @intFromFloat(got[row * 4 + 1]);
             try r.expect(got[row * 4 + 2] == 0 and got[row * 4 + 3] == 0, "id0 {d} step {d} row {d}: send[2..] not 0", .{ id0, i, row });
             if (key.inv_t > 0) {
-                try r.expect(@abs(gv - want[0]) <= 1e-4 * @max(1.0, @abs(want[0])), "id0 {d} step {d} row {d}: value {d}, host {d}", .{ id0, i, row, gv, want[0] });
+                try r.expect(gv == want[0] or @abs(gv - want[0]) <= 1e-4 * @max(1.0, @abs(want[0])), "id0 {d} step {d} row {d}: value {d}, host {d}", .{ id0, i, row, gv, want[0] });
                 if (want[0] - second < 1e-4) {
                     near += 1;
                     continue;
@@ -798,6 +818,27 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
             } else {
                 try r.expect(gi == want[1] and gv == want[0], "id0 {d} step {d} row {d} (greedy): ({d}, {d}), host ({d}, {d})", .{ id0, i, row, gv, gi, want[0], want[1] });
             }
+        }
+    };
+    // the race over a row's tiles writes the same bytes, also at a width that ends inside a tile
+    var same: usize = 0;
+    for ([_]usize{ nc, 1153 }) |cols| for ([_]usize{ 1, 4, rows }) |n| for ([_]u32{ 0, nc }) |id0| for (0..block) |i| {
+        const a: tri_aux.MarkovRaceArgs = .{
+            .lg = dlg.ptr + 4 * i * nc, .tok = dtok.ptr + 8 * i, .slot = dslot.ptr, .cache = dcache.ptr, .stage = dstage.ptr, .keys = dkeys.ptr, .send = dsend.ptr,
+            .l_row = block * nc, .t_stride = ts, .c_row = nc, .s_row = nc, .n_rows = @intCast(n), .n_cols = @intCast(cols), .id0 = @intCast(id0), .step = @intCast(i),
+        };
+        var got: [2][rows * 4]u32 = undefined;
+        for (&got, 0..) |*g, k| {
+            const sentinel: [rows * 4]f32 = @splat(-7.5);
+            try dsend.upload(0, std.mem.sliceAsBytes(sentinel[0..]));
+            if (k == 0) try tri_markov.race(t, f, a) else try tri_markov.raceParts(t, parts, .{ .a = a, .pv = dpv.ptr, .pi = dpi.ptr, .n_part = @intCast((cols + 1023) / 1024) });
+            try download(e, dsend, 0, g[0..]);
+        }
+        for (0..rows) |row| {
+            const w = got[0][row * 4 ..][0..4];
+            const g = got[1][row * 4 ..][0..4];
+            try r.expect(std.mem.eql(u32, w, g), "tiles, {d} columns, {d} rows, id0 {d} step {d} row {d}: {any}, one workgroup {any}", .{ cols, n, id0, i, row, g.*, w.* });
+            same += 1;
         }
     };
     // its time a launch: 200 steps of four rows queued, then one wait
@@ -811,8 +852,399 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     for (0..200) |_| try tri_markov.race(t, f, a4);
     try e.s.synchronize();
     const us = @as(f64, @floatFromInt(nowNs() - t0)) / 200.0 / 1000.0;
-    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; {d:.1} us a four-row launch", .{ cases, nc, block - 1, near, nans, us });
-    try r.expect(nans == 4, "{d} rows with NaNs, 4 placed", .{nans});
+    const p4: tri_aux.MarkovRacePartsArgs = .{ .a = a4, .pv = dpv.ptr, .pi = dpi.ptr, .n_part = n_part };
+    for (0..20) |_| try tri_markov.raceParts(t, parts, p4);
+    try e.s.synchronize();
+    const t1 = nowNs();
+    for (0..200) |_| try tri_markov.raceParts(t, parts, p4);
+    try e.s.synchronize();
+    const us_parts = @as(f64, @floatFromInt(nowNs() - t1)) / 200.0 / 1000.0;
+    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; {d:.1} us a four-row launch; over a row's tiles {d} rows of the same bytes, {d:.1} us", .{ cases, nc, block - 1, near, nans, us, same, us_parts });
+    try r.expect(nans == 6, "{d} rows with NaNs, 6 placed", .{nans});
+}
+
+// ---- the decode index's tile selection (TF_DS_INDEX_TILE_SELECT)
+
+const pad_key = std.math.minInt(i64);
+
+/// _index_score's key of `score` at column c.
+fn indexKey(score: f32, c: usize) i64 {
+    const bits: i32 = if (score == 0) 0 else @bitCast(score);
+    const ordered: i64 = if (bits < 0) bits ^ 0x7fffffff else bits;
+    return ordered << 32 | @as(i64, 0xffffffff - @as(i64, @intCast(c)));
+}
+
+/// Row `kind`'s visible keys of n: whole and partial tiles, a tile more or fewer than the 512 picked, few, none.
+fn tileVis(kind: usize, n: usize) usize {
+    return switch (kind) {
+        0, 5, 6, 7, 8 => n,
+        1 => n - 37,
+        2 => 512 * 64 + 5,
+        3 => 511 * 64 + 1,
+        4 => 100 * 64,
+        9 => 1,
+        10 => 0,
+        11 => 3000,
+        12 => n / 2 + 1,
+        13 => 511 * 64,
+        14 => n - 64,
+        else => n / 2 + 33,
+    };
+}
+
+/// Row `kind`'s score at column c: all tied, eight values, 600 tiles sharing the best, sorted either way, else random.
+fn tileScore(kind: usize, n: usize, c: usize) f32 {
+    const h = mix(kind * 0x10001 + c * 16);
+    return switch (kind) {
+        5, 15 => 1.5,
+        6, 4 => @floatFromInt(h % 8),
+        7 => if (c % 64 == 9 and c / 64 % (n / 64 / 600) == 0) 9.0 else @as(f32, @floatFromInt(h % 4096)) / 1024.0,
+        8 => @as(f32, @floatFromInt(c)) / 65536.0,
+        14 => -@as(f32, @floatFromInt(c)) / 65536.0,
+        else => @as(f32, @floatFromInt(h % 2_000_003)) / 250_000.0 - 1.0,
+    };
+}
+
+fn indexTiles(r: *Receipt, e: *const Env) !void {
+    const tri_index = dsv41.tri_index;
+    const tri_aux = dsv41.tri_aux;
+    const k = 512;
+    const kinds = 16;
+    const Top = struct {
+        fn run(ctx: ?*anyopaque, _: dsv41.tri.Tri, keys: u64, ks: usize, rows: usize, n: usize, kk: usize, top: u64) anyerror!void {
+            const x: *const Env = @ptrCast(@alignCast(ctx.?));
+            try x.o.topkI64(x.s, keys, ks, rows, n, kk, top);
+        }
+    };
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    const fused = try hip_load.aux(e.kit, .{});
+    try r.expect(fused.topk_i64_tiles != null, "the kit has no aux.topk_i64_tiles", .{});
+    var plain = fused;
+    plain.topk_i64_tiles = null; // _gather_tiles, then the top-k of its 32,768 keys
+    var small: [5]gpu.DeviceBuffer = undefined; // tpos, ktop, ids, vis, every
+    for (&small) |*b| b.* = try gpu.DeviceBuffer.alloc(e.d, kinds * k * 8);
+    defer for (&small) |*b| b.free();
+    var cand = try gpu.DeviceBuffer.alloc(e.d, kinds * k * 64 * 8);
+    defer cand.free();
+    const every: [kinds]i64 = @splat(tri_index.every_vis);
+    try small[4].upload(0, std.mem.sliceAsBytes(&every));
+    var cases: usize = 0;
+    var native: usize = 0;
+    var saved: f64 = 0;
+    // 2,048 and 4,096 tiles change; 8,192 take the top-k either way (the timing's control)
+    const triton = set.variants.len > 0; // the test kit has the HIP kernels alone
+    for ([_]usize{ 2048, 4096, 8192 }) |nt| {
+        const n = nt * 64;
+        const keys = try e.gpa.alloc(i64, kinds * n);
+        defer e.gpa.free(keys);
+        const tmax = try e.gpa.alloc(i64, kinds * nt);
+        defer e.gpa.free(tmax);
+        const want = try e.gpa.alloc([2][k]i64, kinds); // the host's tiles and ids
+        defer e.gpa.free(want);
+        var vis: [kinds]i64 = undefined;
+        const sorted = try e.gpa.alloc(i64, nt);
+        defer e.gpa.free(sorted);
+        const picked = try e.gpa.alloc(i64, k * 64);
+        defer e.gpa.free(picked);
+        for (0..kinds) |q| {
+            const v = tileVis(q, n);
+            vis[q] = @intCast(v);
+            const row = keys[q * n ..][0..n];
+            for (0..nt) |b| {
+                var m: i64 = pad_key;
+                for (b * 64..b * 64 + 64) |c| {
+                    // a dead tile's keys are not written (DEAD_PAD): large stale ones here
+                    row[c] = if (b * 64 >= v) std.math.maxInt(i64) - @as(i64, @intCast(c)) else indexKey(if (c < v) tileScore(q, n, c) else -std.math.inf(f32), c);
+                    if (b * 64 < v) m = @max(m, row[c]);
+                }
+                tmax[q * nt + b] = m;
+            }
+            @memcpy(sorted, tmax[q * nt ..][0..nt]);
+            std.mem.sort(i64, sorted, {}, std.sort.desc(i64));
+            for (&want[q][0], sorted[0..k]) |*w, key| w.* = 0xffffffff - (key & 0xffffffff);
+            std.mem.sort(i64, &want[q][0], {}, std.sort.asc(i64));
+            for (want[q][0], 0..) |pos, j| for (0..64) |c| {
+                const at = @as(usize, @intCast(pos)) / 64 * 64 + c;
+                picked[j * 64 + c] = if (at < n) row[at] else pad_key;
+            };
+            std.mem.sort(i64, picked, {}, std.sort.desc(i64));
+            for (&want[q][1], picked[0..k]) |*w, key| w.* = 0xffffffff - (key & 0xffffffff);
+            std.mem.sort(i64, &want[q][1], {}, std.sort.asc(i64));
+            for (&want[q][1]) |*w| if (w.* >= vis[q]) {
+                w.* = -1;
+            };
+        }
+        var dk = try upload(e, keys);
+        defer dk.free();
+        var dt = try upload(e, tmax);
+        defer dt.free();
+        // the two HIP kernels alone: the best maxima, then the ids from the host's tiles
+        for (1..kinds + 1) |rows| for ([_]usize{ 0, kinds - rows }) |first| {
+            try small[3].upload(0, std.mem.sliceAsBytes(vis[first..][0..rows]));
+            var tiles: [kinds][k]i64 = undefined;
+            for (tiles[0..rows], want[first..][0..rows]) |*x, w| x.* = w[0];
+            try small[0].upload(0, std.mem.sliceAsBytes(tiles[0..rows]));
+            for (small[1..3]) |b| try b.fill8(0x55, null);
+            try e.o.topkI64(e.s, dt.ptr + first * nt * 8, nt, rows, nt, k, small[1].ptr);
+            const t: dsv41.tri.Tri = .{ .stream = e.s, .aux = &fused };
+            const a: tri_aux.TopkTilesArgs = .{ .keys = dk.ptr + first * n * 8, .tpos = small[0].ptr, .vis = small[3].ptr, .out = small[2].ptr, .ks = @intCast(n), .rows = @intCast(rows), .n = @intCast(n), .k = k };
+            try t.runHipBlock("aux.topk_i64_tiles", fused.topk_i64_tiles.?, .{ @intCast(rows), 1, 1 }, tri_aux.topk_tiles_block, a);
+            var got: [2][kinds][k]i64 = undefined;
+            for (small[1..3], &got) |b, *g| try download(e, b, 0, g[0..rows]);
+            for (0..rows) |q| {
+                for (&got[0][q]) |*x| x.* = 0xffffffff - (x.* & 0xffffffff);
+                std.mem.sort(i64, &got[0][q], {}, std.sort.asc(i64));
+                for (&got, 0..) |*g, what| if (std.mem.indexOfDiff(i64, &want[first + q][what], &g[q])) |j|
+                    try r.expect(false, "{d} tiles, {d} rows, kind {d}, HIP kernels alone: {s} {d} is {d}, host {d}", .{ nt, rows, first + q, if (what == 0) "tile" else "id", j, g[q][j], want[first + q][what][j] });
+            }
+            native += rows;
+        };
+        if (!triton) continue;
+        for ([_]*const tri_aux.Aux{ &fused, &plain }) |ax| for (1..kinds + 1) |rows| for ([_]usize{ 0, kinds - rows }) |first| {
+            // every count of a rank's rows, from the first kind on and up to the last
+            try small[3].upload(0, std.mem.sliceAsBytes(vis[first..][0..rows]));
+            for ([_]bool{ false, true }) |tiles| {
+                for (small[0..3]) |b| try b.fill8(0x55, null);
+                const t: dsv41.tri.Tri = .{ .set = &set, .stream = e.s, .aux = ax };
+                const top: tri_index.TopK = .{ .top = small[1].ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run, .tiles = tiles };
+                try tri_index.topkSelectPruned(t, dk.ptr + first * n * 8, n, dt.ptr + first * nt * 8, k, small[3].ptr, small[2].ptr, .{ .tpos = small[0].ptr, .cand = cand.ptr, .every = small[4].ptr }, top, rows, n);
+                for ([_]usize{ 0, 2 }, 0..) |b, what| {
+                    var got: [kinds][k]i64 = undefined;
+                    try download(e, small[b], 0, got[0..rows]);
+                    for (got[0..rows], 0..) |*g, q| if (std.mem.indexOfDiff(i64, &want[first + q][what], g)) |j| {
+                        try r.expect(false, "{d} tiles, {d} rows, kind {d}, {s}, consumer {s}: {s} {d} is {d}, host {d}", .{ nt, rows, first + q, if (tiles) "top-k" else "_topk_sel", if (ax == &fused) "aux" else "Triton", if (what == 0) "tile" else "id", j, g[j], want[first + q][what][j] });
+                    };
+                }
+                cases += rows;
+            }
+        };
+        // a decode round's own form: the selection captured 32 times, replayed; both forms in ABBA order, medians of 6
+        for ([_]usize{ 1, 3, 6, 8 }) |rows| {
+            try small[3].upload(0, std.mem.sliceAsBytes(vis[0..rows]));
+            var ex: [2]gpu.graph.Exec = undefined;
+            for (&ex, [_]bool{ false, true }) |*x, tiles| {
+                const t: dsv41.tri.Tri = .{ .set = &set, .stream = e.s, .aux = &fused };
+                const top: tri_index.TopK = .{ .top = small[1].ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run, .tiles = tiles };
+                try gpu.graph.beginCapture(e.s, .thread_local);
+                for (0..32) |_| try tri_index.topkSelectPruned(t, dk.ptr, n, dt.ptr, k, small[3].ptr, small[2].ptr, .{ .tpos = small[0].ptr, .cand = cand.ptr, .every = small[4].ptr }, top, rows, n);
+                var g = try gpu.graph.endCapture(e.s);
+                defer g.deinit();
+                x.* = try g.instantiate();
+            }
+            defer for (&ex) |*x| x.deinit();
+            var us: [2][6]f64 = undefined;
+            for (0..7) |pass| for (0..2) |j| {
+                const i = if (pass % 2 == 0) j else 1 - j;
+                try e.s.synchronize();
+                const t0 = nowNs();
+                for (0..2) |_| try ex[i].launchOn(e.s);
+                try e.s.synchronize();
+                if (pass > 0) us[i][pass - 1] = @as(f64, @floatFromInt(nowNs() - t0)) / 64.0 / 1000.0; // (the first warms up)
+            };
+            var med: [2]f64 = undefined;
+            for (&us, &med) |*u, *m| {
+                std.mem.sort(f64, u, {}, std.sort.asc(f64));
+                m.* = (u[2] + u[3]) / 2;
+            }
+            // (a line of its own: the detail buffer is short)
+            std.debug.print("index_tiles time: tiles {d} rows {d} _topk_sel_us {d:.1} topk_us {d:.1} saved_us {d:.1}\n", .{ nt, rows, med[0], med[1], med[0] - med[1] });
+            if (nt == 4096 and rows == 3) saved = med[0] - med[1];
+        }
+    }
+    r.note("{d} rows equal the host's from the HIP kernels alone; ", .{native});
+    if (!triton) return r.note("no Triton kernels in this kit: the launchers and times were not run", .{});
+    r.note("{d} rows of tiles and ids equal the host's from both forms (ties, padding, partial tiles, 1 to 16 rows, both consumers); {d:.1} us saved at 4,096 tiles, 3 rows", .{ cases, saved });
+}
+
+// ---- the drafter's confidences
+
+/// A bf16 value of the confidence test: a row is normals, subnormals, cancelling terms, zeros, infinities or NaNs.
+fn confValue(row: usize, k: usize) u16 {
+    const m = mix(@as(u64, row) << 32 | k);
+    const sign: u16 = @truncate(m >> 63 << 15);
+    const frac: u16 = @truncate(m & 0x7f);
+    const near1 = sign | @as(u16, @intCast(127 - 6 + (m >> 8) % 12)) << 7 | frac;
+    return switch (row % 8) {
+        0, 1 => near1,
+        2 => sign | frac, // subnormal or zero
+        3 => sign | @as(u16, @intCast(1 + (m >> 8) % 40)) << 7 | frac, // products and sums in the fp32 subnormals
+        4 => @as(u16, @intCast(k & 1)) << 15 | 0x4080, // against the paired weights: every other term cancels the last
+        5 => sign | if (m >> 20 & 3 == 0) near1 & 0x7fff else 0,
+        6 => if (m >> 20 & 1023 == 0) sign | 0x7f80 else if (m >> 30 & 63 == 0) sign | 0x7f00 | frac else near1,
+        else => if (m >> 20 & 2047 == 0) sign | 0x7f81 | frac else near1,
+    };
+}
+
+/// aux.draft_conf against the installed hipBLAS at every streams x steps, eager and replayed: every byte, NaNs' too.
+fn draftConf(r: *Receipt, e: *const Env) !void {
+    const draft = dsv41.draft;
+    const d = dsv41.tri_aux.conf_d;
+    const rank = dsv41.tri_aux.conf_rank;
+    const vocab = 1024;
+    const n = 5; // the drafter's block
+    const R = draft.max_rows;
+    const ax = try hip_load.aux(e.kit, dsv41.tri_aux.Which.triton);
+    const kernel = ax.draft_conf orelse return r.expect(false, "the kit has no aux.draft_conf", .{});
+    var ws = try gpu.DeviceBuffer.alloc(e.d, Blas.workspace_bytes);
+    defer ws.free();
+    var b = try Blas.open(e.s, ws.ptr);
+    defer b.close();
+    const xc = try e.gpa.alloc(u16, R * d);
+    defer e.gpa.free(xc);
+    for (xc, 0..) |*v, i| v.* = confValue(i / d, i % d);
+    const emb = try e.gpa.alloc(u16, vocab * rank);
+    defer e.gpa.free(emb);
+    for (emb, 0..) |*v, i| v.* = confValue(if (i / rank % 5 == 0) 2 else 0, i + (1 << 24));
+    // the weight as served (fp16 widened), columns 2j and 2j + 1 alike, then with zeros, subnormals and large values
+    var wt: [2][d + rank]f32 = undefined;
+    for (&wt[0], 0..) |*v, k| v.* = @as(f16, @floatCast((@as(f32, @floatFromInt(mix(k / 2 + (1 << 40)) >> 40)) / 16777216.0 - 0.5) * 0.1));
+    for (&wt[1], 0..) |*v, k| {
+        const m = mix(k + (1 << 41));
+        v.* = switch (m % 8) {
+            0 => 0.0,
+            1 => -0.0,
+            2 => @bitCast(@as(u32, @truncate(m >> 32)) & 0x807fffff),
+            3 => wt[0][k] * 0x1p100,
+            else => wt[0][k],
+        };
+    }
+    var dxc = try upload(e, xc);
+    defer dxc.free();
+    var demb = try upload(e, emb);
+    defer demb.free();
+    var dw = try gpu.DeviceBuffer.alloc(e.d, (d + rank) * 4);
+    defer dw.free();
+    var dtok = try gpu.DeviceBuffer.alloc(e.d, draft.max_streams * (n + 1) * 8);
+    defer dtok.free();
+    var bufs: [6]gpu.DeviceBuffer = undefined;
+    for (&bufs, [_]usize{ R * rank * 2, R * d * 4, R * rank * 4, R * (d + rank) * 4, (R + 1) * 4, (R + 1) * 4 }) |*x, bytes| x.* = try gpu.DeviceBuffer.alloc(e.d, bytes);
+    defer for (&bufs) |*x| x.free();
+    var dinv = try gpu.DeviceBuffer.alloc(e.d, 4);
+    defer dinv.free();
+    var c: dsv41.Config = undefined;
+    c.hidden = d;
+    c.markov_rank = rank;
+    c.vocab = vocab;
+    var eng: dsv41.prompt.Engine = undefined;
+    eng.d = e.d;
+    eng.s = e.s;
+    eng.t = .{ .stream = e.s, .aux = &ax };
+    eng.blas = &b;
+    eng.ops = &e.o;
+    eng.c = &c;
+    var ch: dsv41.prompt.Chunk = undefined;
+    ch.invalid = dinv.ptr;
+    var dr: draft.Drafter = undefined;
+    dr.ds.markov_embed = demb.ptr;
+    dr.embs = bufs[0].ptr;
+    dr.xcf = bufs[1].ptr;
+    dr.ef = bufs[2].ptr;
+    dr.conf_in = bufs[3].ptr;
+    dr.confw = dw.ptr;
+    dr.conf = bufs[4].ptr;
+    dr.conf_kernel = kernel;
+    dr.conf_lib = bufs[5].ptr;
+
+    const poison: u32 = 0xA5A5A5A5;
+    var got: [2][R + 1]u32 = undefined;
+    var tok: [draft.max_streams * (n + 1)]i64 = undefined;
+    var shapes: usize = 0;
+    var rows: usize = 0;
+    var nans: usize = 0;
+    for (0..2) |wk| {
+        try dw.upload(0, std.mem.sliceAsBytes(wt[wk][0..]));
+        for (1..draft.max_streams + 1) |N| for (1..n + 1) |steps| for ([_]usize{ n, steps }, 0..) |block, trimmed| {
+            if (trimmed == 1 and steps == n) continue;
+            const ts = steps + 1;
+            for (tok[0 .. N * ts], 0..) |*v, i| v.* = @intCast(mix(i + 97 * N + 13 * steps) % vocab);
+            try dtok.upload(0, std.mem.sliceAsBytes(tok[0 .. N * ts]));
+            // eager, then a graph's two replays
+            var exec: ?gpu.graph.Exec = null;
+            defer if (exec) |*x| x.deinit();
+            for (0..3) |k| {
+                try bufs[4].fill8(0xA5, null);
+                try bufs[5].fill8(0xA5, null);
+                if (k == 0) try dr.confidences(&eng, &ch, dxc.ptr, block, dtok.ptr, dr.conf, N, steps) else {
+                    if (k == 1) {
+                        try gpu.graph.beginCapture(e.s, .thread_local);
+                        try dr.confidences(&eng, &ch, dxc.ptr, block, dtok.ptr, dr.conf, N, steps);
+                        var g = try gpu.graph.endCapture(e.s);
+                        defer g.deinit();
+                        exec = try g.instantiate();
+                    }
+                    try exec.?.launchOn(e.s);
+                }
+                for (&got, bufs[4..6]) |*g, buf| try download(e, buf, 0, g[0..]);
+                for (0..R + 1) |q| {
+                    if (q >= N * steps) {
+                        try r.expect(got[0][q] == poison and got[1][q] == poison, "{d} streams, {d} steps: row {d} past the pass written", .{ N, steps, q });
+                        continue;
+                    }
+                    if (got[0][q] != got[1][q]) {
+                        // which of the two is the chain k = 0, 1, ... from +0
+                        var acc: f32 = 0;
+                        const row = q / steps * block + q % steps;
+                        const t: usize = @intCast(tok[q / steps * ts + q % steps]);
+                        for (0..d + rank) |i| {
+                            const v = if (i < d) xc[row * d + i] else emb[t * rank + i - d];
+                            acc = @mulAdd(f32, wt[wk][i], @bitCast(@as(u32, v) << 16), acc);
+                        }
+                        try r.expect(false, "weights {d}, {d} streams, {d} steps, block {d}, run {d}, row {d}: {x:0>8}, hipBLAS {x:0>8}, the host's chain {x:0>8}", .{ wk, N, steps, block, k, q, got[0][q], got[1][q], @as(u32, @bitCast(acc)) });
+                    }
+                    nans += @intFromBool(isNan32(got[0][q]));
+                    rows += 1;
+                }
+                var flag: [1]u32 = undefined;
+                try download(e, dinv, 0, flag[0..]);
+                try r.expect(flag[0] == 0, "invalid set by tokens in range", .{});
+            }
+            shapes += 1;
+        };
+    }
+    // a token outside the vocabulary: the flag, and a NaN in its row alone
+    try dw.upload(0, std.mem.sliceAsBytes(wt[0][0..]));
+    for ([_]i64{ -1, vocab }) |bad| {
+        for (tok[0..12], 0..) |*v, i| v.* = @intCast(i);
+        tok[4] = bad; // stream 1's step 1 of 2
+        try dtok.upload(0, std.mem.sliceAsBytes(tok[0..12]));
+        try dr.confidences(&eng, &ch, dxc.ptr, n, dtok.ptr, dr.conf, 4, 2);
+        for (&got, bufs[4..6]) |*g, buf| try download(e, buf, 0, g[0..]);
+        var flag: [1]u32 = undefined;
+        try download(e, dinv, 0, flag[0..]);
+        try r.expect(flag[0] == 1 and got[0][3] == 0x7fc00000, "token {d}: flag {d}, confidence {x:0>8}", .{ bad, flag[0], got[0][3] });
+        for (0..8) |q| if (q != 3) try r.expect(got[0][q] == got[1][q], "token {d}: row {d} differs", .{ bad, q });
+    }
+    r.note("{d} shapes (1-{d} streams, 1-{d} steps, whole and trimmed heads, two weights), {d} rows eager and replayed: hipBLAS's bytes ({d} NaNs among them), nothing written past a pass, a bad token flagged; GPU us, median of 21 with the L2 cache swept before each, hipBLAS and its copies / the kernel:", .{ shapes, draft.max_streams, @as(usize, n), rows, nans });
+
+    // its time as a pass meets it: after 64 MiB of other traffic, between two clock kernels
+    var sweep = try gpu.DeviceBuffer.alloc(e.d, 64 << 20);
+    defer sweep.free();
+    const cap = 2;
+    var dclock = try gpu.DeviceBuffer.alloc(e.d, (1 + 2 * cap) * 8);
+    defer dclock.free();
+    dr.conf_lib = null;
+    for (tok[0 .. 4 * (n + 1)], 0..) |*v, i| v.* = @intCast(mix(i) % vocab);
+    try dtok.upload(0, std.mem.sliceAsBytes(tok[0 .. 4 * (n + 1)]));
+    for ([_][2]usize{ .{ 1, 1 }, .{ 1, 3 }, .{ 1, 5 }, .{ 2, 5 }, .{ 3, 5 }, .{ 4, 5 } }) |shape| {
+        var us: [2]f64 = undefined;
+        for (&us, 0..) |*out, k| {
+            dr.conf_kernel = if (k == 0) null else kernel;
+            var t: [21]u64 = undefined;
+            for (0..t.len + 3) |i| {
+                try gpu.fill8Async(e.d, e.s.handle, sweep.ptr, @truncate(i), 64 << 20);
+                try e.o.gpuClock(e.s, dclock.ptr, 0, true, cap);
+                try dr.confidences(&eng, &ch, dxc.ptr, n, dtok.ptr, dr.conf, shape[0], shape[1]);
+                try e.o.gpuClock(e.s, dclock.ptr, 1, false, cap);
+                var h: [1 + 2 * cap]u64 = undefined;
+                try download(e, dclock, 0, h[0..]);
+                if (i >= 3) t[i - 3] = h[3] - h[1]; // (the first ones load code)
+            }
+            std.mem.sort(u64, &t, {}, std.sort.asc(u64));
+            out.* = @as(f64, @floatFromInt(t[t.len / 2])) / 1e3;
+        }
+        r.note(" {d} rows {d:.1} / {d:.1}{s}", .{ shape[0] * shape[1], us[0], us[1], if (shape[0] == 1 and shape[1] == 5) (if (us[1] > 80) " (over its 80 us limit)" else " (within its 80 us limit)") else "" });
+    }
 }
 
 // ---- the profile clock
@@ -1226,21 +1658,115 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
+/// One launch of a group and the linear reading its rows against the two launches: the served shapes, random weights.
+fn glinearPair(r: *Receipt, e: *const Env) !void {
+    const groups = 4;
+    const K = 4096;
+    const GN = 1024;
+    const N = 5120;
+    const canary: u8 = 0xa5;
+    var k = try hip_load.exl3Linear(e.kit);
+    defer k.unload();
+    var arena = std.heap.ArenaAllocator.init(e.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scales = try a.alloc(f16, K + N);
+    for (scales, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i) % 2048)) - 1023.5) / 1024.0);
+    const xs = try a.alloc(f16, groups * lin.pair_rows * K);
+    for (xs, 0..) |*v, i| v.* = @floatCast((@as(f32, @floatFromInt(mix(i ^ 0x77) % 4096)) - 2047.5) / 512.0);
+    var sc = try upload(e, scales);
+    defer sc.free();
+    var x = try upload(e, xs);
+    defer x.free();
+    const ub = lin.pair_rows * K * 2; // the group's bf16 outputs, side by side
+    const yb = lin.pair_rows * N * 4;
+    const guard = 256;
+    var compared: usize = 0;
+    for (lin.pair_k2s) |k2| {
+        // four groups of K x GN, then K x N: every word its own
+        var ls: [groups + 1]dsv41.weights.Linear = undefined;
+        var words: [groups + 1]gpu.DeviceBuffer = undefined;
+        var held: usize = 0;
+        defer for (words[0..held]) |*w| w.free();
+        for (&ls, 0..) |*l, g| {
+            const n: u32 = if (g < groups) GN else N;
+            l.* = .{ .words = 0, .suh = sc.ptr, .svh = sc.ptr + K * 2, .k = K, .n = n, .k2 = k2 };
+            const bytes = n / 128 * @as(usize, @intCast(lin.strides(l.*)[1])) * 4;
+            words[g] = try upload(e, try pattern(a, bytes, 0x9000 + g + 16 * @as(u64, k2)));
+            held += 1;
+            l.words = words[g].ptr;
+        }
+        const f = lin.pairOf(&k, ls[0..groups], ls[groups]) orelse return r.expect(false, "no kernel for K2 {d}", .{k2});
+        const cnt = 8 * N / 128 * 4; // a layer's counters
+        const zeros = try a.alloc(u8, (groups + 1) * cnt + lin.pair_ctl_bytes);
+        @memset(zeros, 0);
+        var counters = try upload(e, zeros);
+        defer counters.free();
+        const ctl = counters.ptr + (groups + 1) * cnt;
+        var z = try gpu.DeviceBuffer.alloc(e.d, 4 * 8 * lin.pair_rows * (groups * GN + N));
+        defer z.free();
+        const blank = try a.alloc(u8, 2 * ub + yb + guard);
+        @memset(blank, canary);
+        const want = try a.alloc(u8, blank.len);
+        const got = try a.alloc(u8, blank.len);
+        const left = try a.alloc(u8, zeros.len);
+        for (1..lin.pair_rows + 1) |m| {
+            var out: [4]gpu.DeviceBuffer = undefined; // the two launches', one pair launch's alone, two back to back
+            var n_out: usize = 0;
+            defer for (out[0..n_out]) |*b| b.free();
+            for (0..out.len) |_| {
+                out[n_out] = try upload(e, blank);
+                n_out += 1;
+            }
+            for (out, 0..) |o, which| {
+                // rotated rows for the last layer, the group's outputs, the last layer's outputs, a guard
+                var calls: [groups]lin.Call = undefined;
+                for (&calls, 0..) |*c, g| c.* = .{ .layer = ls[g], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = x.ptr + g * lin.pair_rows * K * 2, .y = o.ptr + ub + g * GN * 2, .ldy = groups * GN, .y_dtype = .bf16, .counters = counters.ptr + g * cnt, .rot = .{ .suh = ls[groups].suh, .xh = o.ptr, .ldr = K, .off = @intCast(g * GN) } };
+                const last: lin.Call = .{ .layer = ls[groups], .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = o.ptr, .y = o.ptr + 2 * ub, .ldy = N, .y_dtype = .f32, .counters = counters.ptr + groups * cnt };
+                if (which == 0) {
+                    try lin.glinear(&k, e.s, &calls, m, z.ptr, true, true);
+                    try lin.glinear(&k, e.s, &.{last}, m, z.ptr, true, true);
+                } else {
+                    try r.expect(lin.pairKernel(&k, &calls, last, m) != null, "K2 {d}, {d} rows: not a pair", .{ k2, m });
+                    try lin.glinearPair(f, e.s, &calls, last, m, z.ptr, ctl); // the last one right behind the one before
+                }
+                if (which != 1) continue;
+                try download(e, counters, 0, left);
+                try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: one launch left counters or ctl not zero", .{ k2, m });
+            }
+            try download(e, out[0], 0, want);
+            try r.expect(!std.mem.eql(u8, want[2 * ub ..][0 .. m * N * 4], blank[0 .. m * N * 4]), "K2 {d}, {d} rows: the two launches wrote nothing", .{ k2, m });
+            try r.expect(std.mem.allEqual(u8, want[2 * ub + m * N * 4 ..], canary), "K2 {d}, {d} rows: a write past the last row", .{ k2, m });
+            for ([_]usize{ 0, ub }) |at| try r.expect(std.mem.allEqual(u8, want[at + m * K * 2 .. at + ub], canary), "K2 {d}, {d} rows: a write past the group's last row", .{ k2, m });
+            for (out[1..], 1..) |o, which| {
+                try download(e, o, 0, got);
+                if (std.mem.indexOfDiff(u8, want, got)) |i| try r.expect(false, "K2 {d}, {d} rows, launch {d}: byte {d} differs", .{ k2, m, which, i });
+                compared += 1;
+            }
+            try download(e, counters, 0, left);
+            try r.expect(std.mem.allEqual(u8, left, 0), "K2 {d}, {d} rows: counters or ctl not left zero", .{ k2, m });
+        }
+    }
+    r.note("{d} launches equal to the group's and then the last layer's (K2 8, 10, 12; 1 to {d} rows; one alone, two back to back), ctl left zero", .{ compared, lin.pair_rows });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
     var kit_dir: ?[]const u8 = null;
     var receipt_path: ?[]const u8 = null;
+    var only: ?[]const u8 = null;
     var crosses: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--kit")) kit_dir = args[i + 1];
         if (std.mem.eql(u8, args[i], "--receipt")) receipt_path = args[i + 1];
+        if (std.mem.eql(u8, args[i], "--only")) only = args[i + 1];
         if (std.mem.eql(u8, args[i], "--cross")) try crosses.append(gpa, args[i + 1]);
     }
     if (kit_dir == null) {
-        std.debug.print("usage: tf-dsv41-hip-glue-test --kit DIR [--receipt PATH] [--cross LABEL=DIR]...\n", .{});
+        std.debug.print("usage: tf-dsv41-hip-glue-test --kit DIR [--receipt PATH] [--only CHECK] [--cross LABEL=DIR]...\n", .{});
         return 2;
     }
     var d = try gpu.Driver.open();
@@ -1259,7 +1785,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer x.unload();
     std.debug.print("kit {s}: {d} objects, {d} kernels, manifest sha256 {s}, strict {}; every helper bound\n", .{ kit_dir.?, kit.m.objects.len, kit.m.kernels.len, &kit.manifest_sha256, kit.strict });
     const env: Env = .{ .gpa = std.heap.page_allocator, .d = &d, .s = s, .kit = kit, .o = o, .wall_clock_hz = caps.wall_clock_hz };
-    var r: Receipt = .{ .gpa = gpa };
+    var r: Receipt = .{ .gpa = gpa, .only = only };
     try r.run("bf16_to_f32", bf16ToF32, &env);
     try r.run("f16_to_f32", f16ToF32, &env);
     try r.run("add2_bf16", add2Bf16, &env);
@@ -1270,9 +1796,12 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("head_argmax", headArgmax, &env);
     try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
+    try r.run("index_tiles", indexTiles, &env);
+    try r.run("draft_conf", draftConf, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("glinear_pair", glinearPair, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };
@@ -1281,15 +1810,19 @@ pub fn main(init: std.process.Init) !u8 {
     // strict mode counted every launch: the glue kernels each ran
     var unlaunched: usize = 0;
     for (kit.entries, 0..) |entry, j| {
-        if (kit.strict and std.mem.startsWith(u8, entry.k.id, "glue.") and kit.launches(@intCast(j)) == 0) {
+        if (kit.strict and only == null and std.mem.startsWith(u8, entry.k.id, "glue.") and kit.launches(@intCast(j)) == 0) {
             std.debug.print("never launched: {s}\n", .{entry.k.id});
             unlaunched += 1;
         }
     }
+    if (only) |name| if (r.passed + r.failed == 0) {
+        std.debug.print("--only {s}: there is no such check\n", .{name});
+        return 2;
+    };
     std.debug.print("{d} passed, {d} failed; glue kernels never launched: {d}\n", .{ r.passed, r.failed, unlaunched });
     if (receipt_path) |p| {
         const text = try std.fmt.allocPrint(gpa, "{{\n  \"receipt\": \"tf-dsv41-hip-glue-test\",\n  \"schema\": 1,\n  \"arch\": \"{s}\",\n  \"kit\": \"{s}\",\n  \"kit_manifest_sha256\": \"{s}\",\n  \"strict\": {},\n  \"wall_clock_hz\": {d},\n  \"glue_never_launched\": {d},\n  \"passed\": {d},\n  \"failed\": {d},\n  \"checks\": [\n{s}\n  ]\n}}\n", .{ caps.archName(), kit_dir.?, &kit.manifest_sha256, kit.strict, caps.wall_clock_hz, unlaunched, r.passed, r.failed, r.checks.items });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = text });
     }
-    return if (r.failed == 0 and unlaunched == 0) 0 else 1;
+    return if (r.failed == 0 and r.passed > 0 and unlaunched == 0) 0 else 1;
 }

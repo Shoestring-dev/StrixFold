@@ -63,6 +63,7 @@ pub const params = struct {
     pub const Collect = extern struct { s: u64, rx: u64, peer: u64, bytes: u64, slot_bytes: u64, nslot: u32, deadline: u64 };
     pub const CollectAdd2Bf16 = extern struct { s: u64, rx: u64, own: u64, out: u64, count: u64, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHcPost = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
+    pub const CollectHcMixPart = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHeadRows = extern struct { s: u64, rx: u64, own: u64, out: u64, row_bytes: u64, slot_bytes: u64, rows: u32, nslot: u32, deadline: u64, rank: u32 };
 };
 
@@ -88,6 +89,7 @@ const StageK = gpu.Kernel("coll.stage", params.Stage);
 const CollectK = gpu.Kernel("coll.collect", params.Collect);
 const CollectAdd2Bf16K = gpu.Kernel("coll.collect_add2_bf16", params.CollectAdd2Bf16);
 const CollectHcPostK = gpu.Kernel("coll.collect_hc_post", params.CollectHcPost);
+const CollectHcMixPartK = gpu.Kernel("coll.collect_hc_mix_part", params.CollectHcMixPart);
 const CollectHeadRowsK = gpu.Kernel("coll.collect_head_rows", params.CollectHeadRows);
 
 /// The proxy's loop on a slab, GPU-free (the host test drives it with threads standing in for the kernels): wait for
@@ -195,10 +197,11 @@ pub fn deviceGaveUp(shared: *Shared, rank: u32, q: u64, nslot: u32, what: []cons
 /// One line about a proxy exchange, a failure (`outcome` the error) or past the warn threshold, and the peer's arrival.
 fn logExchange(w: *const wire.Wire, rank: u32, cable: u8, q: u64, site: u32, bytes: usize, t0: u64, outcome: []const u8) void {
     var buf: [48]u8 = undefined;
+    const why = w.reason();
     const arrival = if (w.peer_wait_ns == wire.never_arrived) "peer not arrived" else std.fmt.bufPrint(&buf, "peer arrived after {d} ms", .{w.peer_wait_ns / std.time.ns_per_ms}) catch "";
     std.log.warn("collectives: rank {d} proxy cable {d} exchange of gather {d} ({s} layer {d}, {d} bytes) after {d} ms: {s}{s}{s}; {s}", .{
         rank, cable, q, phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
-        if (w.status() != null) " " else "", if (w.status() != null) std.mem.sliceTo(&w.why, 0) else "", arrival,
+        if (why.len > 0) " " else "", why, arrival,
     });
 }
 
@@ -301,6 +304,7 @@ pub const TcpProxy = struct {
     collect: CollectK,
     collect_add2_bf16: ?CollectAdd2Bf16K = null,
     collect_hc_post: ?CollectHcPostK = null,
+    collect_hc_mix_part: ?CollectHcMixPartK = null,
     collect_head_rows: ?CollectHeadRowsK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
@@ -319,7 +323,7 @@ pub const TcpProxy = struct {
     begun: ?Begun = null,
 
     const Begun = struct { host: bool, recv: u64, bytes: usize };
-    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .gather_end_add2_bf16 = gatherEndAdd2Bf16, .gather_end_hc_post = gatherEndHcPost, .gather_end_head_rows = gatherEndHeadRows, .check = check, .counts = counts };
+    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .gather_end_add2_bf16 = gatherEndAdd2Bf16, .gather_end_hc_post = gatherEndHcPost, .gather_end_hc_mix_part = gatherEndHcMixPart, .gather_end_head_rows = gatherEndHeadRows, .check = check, .counts = counts };
 
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
@@ -488,6 +492,21 @@ pub const TcpProxy = struct {
         return true;
     }
 
+    fn gatherEndHcMixPart(ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_hc_mix_part orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bytes == 0 or rows == 0 or d != 5120 or b.bytes != rows * d * 4 or h_in == h_out or (own & 15) != 0 or ((h_in | h_out) & 7) != 0 or ((fn_w | part) & 15) != 0) return false;
+        t.begun = null;
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(((rows + 7) / 8) * 40), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .fn_w = fn_w, .part = part, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
     fn gatherEndHeadRows(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) coll.Error!bool {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         const k = t.collect_head_rows orelse return false;
@@ -514,10 +533,7 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
         @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
-        t.w.close(std.time.ns_per_s);
-        if (t.w2) |*w2| w2.close(std.time.ns_per_s);
-        if (t.thread) |th| th.join();
-        if (t.thread2) |th| th.join();
+        endWires(&t.w, if (t.w2) |*w2| w2 else null, &.{ t.thread, t.thread2 });
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
         t.slab.free();
@@ -526,6 +542,15 @@ pub const TcpProxy = struct {
         gpa.destroy(t);
     }
 };
+
+/// Ends both wires' calls, joins the threads that make them, then closes the sockets: none is left open or used after.
+fn endWires(w: *wire.Wire, w2: ?*wire.Wire, threads: []const ?std.Thread) void {
+    w.shutdown();
+    if (w2) |x| x.shutdown();
+    for (threads) |th| if (th) |t| t.join();
+    w.close(std.time.ns_per_s);
+    if (w2) |x| x.close(std.time.ns_per_s);
+}
 
 /// The device waits' deadline in wall-clock ticks (u128: 600 s at 100 MHz is past u64 as a product of nanoseconds).
 pub fn deadlineTicks(wall_clock_hz: u64, wait_ns: u64) u64 {
@@ -565,6 +590,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const collect = try CollectK.bind(kit, &.{});
     const collect_add2_bf16: ?CollectAdd2Bf16K = if (kit.find("coll.collect_add2_bf16", &.{}) != null) try CollectAdd2Bf16K.bind(kit, &.{}) else null;
     const collect_hc_post: ?CollectHcPostK = if (kit.find("coll.collect_hc_post", &.{}) != null) try CollectHcPostK.bind(kit, &.{}) else null;
+    const collect_hc_mix_part: ?CollectHcMixPartK = if (kit.find("coll.collect_hc_mix_part", &.{}) != null) try CollectHcMixPartK.bind(kit, &.{}) else null;
     const collect_head_rows: ?CollectHeadRowsK = if (kit.find("coll.collect_head_rows", &.{}) != null) try CollectHeadRowsK.bind(kit, &.{}) else null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
@@ -592,6 +618,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .collect = collect,
         .collect_add2_bf16 = collect_add2_bf16,
         .collect_hc_post = collect_hc_post,
+        .collect_hc_mix_part = collect_hc_mix_part,
         .collect_head_rows = collect_head_rows,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
@@ -774,6 +801,26 @@ fn slabRun(stripe_min: ?u64) !void {
         try testing.expectEqual(split, rk[0].w2.?.seq);
         try testing.expectEqual(split, rk[1].w2.?.seq);
     }
+}
+
+test "endWires: threads waiting in an exchange on both cables end, and no socket stays open" {
+    const gpa = testing.allocator;
+    const rk = try rankPair(gpa, 8192);
+    defer for (rk) |r| {
+        r.close();
+        gpa.destroy(r);
+    };
+    // rank 0 stages a gather split over both cables; rank 1 never does
+    rk[0].shared.slot[1].bytes = 16384;
+    @atomicStore(u64, &rk[0].shared.slot[1].ready, 1, .release);
+    const fds = [2]c.fd_t{ rk[0].w.fds[0], rk[0].w2.?.fds[0] };
+    const t0 = try std.Thread.spawn(.{}, Rank.runCore, .{rk[0]});
+    const t1 = try std.Thread.spawn(.{}, Rank.runSecond, .{rk[0]});
+    sleepNs(50 * std.time.ns_per_ms); // (into the exchange; the same holds before it)
+    rk[0].stop.store(1, .release);
+    endWires(&rk[0].w, &rk[0].w2.?, &.{ t0, t1 });
+    try testing.expectEqual([2]c.fd_t{ -1, -1 }, .{ rk[0].w.fds[0], rk[0].w2.?.fds[0] });
+    for (fds) |fd| try testing.expect(c.fcntl(fd, c.F.GETFD) < 0);
 }
 
 test "a slot is not reused before it was consumed: a stalled collect stops the stage, not the data" {

@@ -24,6 +24,7 @@ pub fn allocate(gpa: Allocator, fixed: []const u32, probs: []const []const f64, 
         for (probs, 0..) |p, s| {
             if (counts[s] >= p.len) continue;
             const v = p[counts[s]];
+            if (std.math.isNan(v)) continue; // no chance to weigh: this draft and the stream's later ones stay out
             if (pick == null or v > pick_p) {
                 pick = s;
                 pick_p = v;

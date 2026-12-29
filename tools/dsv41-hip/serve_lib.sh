@@ -21,7 +21,7 @@ serve_load() {
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
-  VISION_DIR=${VISION_DIR:-} VISION_BIAS_SHA256=${VISION_BIAS_SHA256:-} TEST_FAULT=${TEST_FAULT:-} MAX_IMAGES=${MAX_IMAGES:-}
+  VISION_DIR=${VISION_DIR:-} VISION_BIAS_SHA256=${VISION_BIAS_SHA256:-} VISION_SUMS_SHA256=${VISION_SUMS_SHA256:-} TEST_FAULT=${TEST_FAULT:-} MAX_IMAGES=${MAX_IMAGES:-}
   [ -z "$MAX_IMAGES" ] || [[ $MAX_IMAGES =~ ^[1-9][0-9]*$ ]] || die "MAX_IMAGES must be an image count from 1 (empty: the server's 32), not $MAX_IMAGES"
   MAX_IMAGE_TOKENS=${MAX_IMAGE_TOKENS:-}
   [ -z "$MAX_IMAGE_TOKENS" ] ||
@@ -35,6 +35,10 @@ serve_load() {
   # (the value is not printed: someone may have put the key itself here)
   case $API_KEY_FILE in ""|/*) ;; *) die "API_KEY_FILE must be the absolute path of a file with the keys in it, not a key or a relative path (value not shown)";; esac
   case $MODALITIES in text|text_image) ;; *) die "MODALITIES must be text or text_image, not $MODALITIES";; esac
+  # both ranks, before any file is read: the value goes into the plan text (TF_DS_VISION_ID)
+  if [ "$MODALITIES" = text_image ]; then
+    [[ $VISION_SUMS_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "rank $1: MODALITIES=text_image needs VISION_SUMS_SHA256, the sha256 of the tower sidecar's SHA256SUMS: on node0, sha256sum ${VISION_DIR:-<VISION_DIR>}/SHA256SUMS | cut -d' ' -f1 (the same value on both boxes; a new tower needs a new value)"
+  fi
   BIN=$DEPLOY_DIR/native-hip/bin
   KIT=$DEPLOY_DIR/$KIT_SUBDIR
   [ "$PARALLEL" -ge 1 ] && [ "$PARALLEL" -le "$STREAMS" ] || die "PARALLEL $PARALLEL must be 1 .. STREAMS ($STREAMS)"
@@ -82,6 +86,7 @@ serve_load() {
   case $SPAWN_UNIT in 0|1) ;; *) die "SPAWN_UNIT must be 0 or 1, not $SPAWN_UNIT";; esac
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   REPLY_STATES=${REPLY_STATES:-0}
+  MARKOV_RACE_PARTS=${MARKOV_RACE_PARTS:-0}
   SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} LOG_TIME=${LOG_TIME:-0} HIPBLASLT=${HIPBLASLT:-0} ATTN_SIDE=${ATTN_SIDE:-1}
   [[ $DRAFT_TEMPERATURE =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t <= 100) }' \
@@ -115,7 +120,7 @@ serve_load() {
   [ "$FILL_IMAGES" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_IMAGES=1 needs FILL_SLICE_MS above 0: an image prompt reads in those slices"
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
-  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   # the states inside replies go where the prompt states go
@@ -123,6 +128,15 @@ serve_load() {
     die "REPLY_STATES=1 needs PROMPT_CACHE_GIB > 0 (the prompt cache holds the states)"
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
+  INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
+  case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
+  DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
+  case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
+  [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
+  DRAFT_CONF=${DRAFT_CONF:-0}
+  case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
+  COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-}
+  case "$COLL_FOLD_HCPRE2" in ""|0|1) ;; *) die "COLL_FOLD_HCPRE2 must be empty, 0 or 1, not $COLL_FOLD_HCPRE2";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -131,12 +145,22 @@ serve_load() {
   case "$PREFILL_GEMM_BATCH" in ""|0|1) ;; *) die "PREFILL_GEMM_BATCH must be empty, 0 or 1";; esac
   EXPERTS_FUSED=${EXPERTS_FUSED:-}
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
+  EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
+  [[ $EXPERTS_SPLIT_ROWS =~ ^(0|([0-9]|[1-5][0-9]|6[0-3]),([0-9]|[1-5][0-9]|6[0-3]))$ ]] ||
+    die "EXPERTS_SPLIT_ROWS must be 0 or L,D, each a whole number of rows from 0 to 63, not $EXPERTS_SPLIT_ROWS"
+  if [ "$EXPERTS_SPLIT_ROWS" = 0,0 ]; then EXPERTS_SPLIT_ROWS=0; fi # off, as the engine reads it
+  [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$EXPERTS_FUSED" != 0 ] || die "EXPERTS_FUSED=0 splits the experts at every row count: EXPERTS_SPLIT_ROWS must be 0"
+  [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$WORLD" = 2 ] || die "EXPERTS_SPLIT_ROWS runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+  DENSE_FUSE=${DENSE_FUSE:-0}
+  case "$DENSE_FUSE" in 0|1|check) ;; *) die "DENSE_FUSE must be 0, 1, or check, not $DENSE_FUSE";; esac
   LOAD_RING=${LOAD_RING:-}
   case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
     die "ENGRAM_ROW_CACHE_MIB must be a whole number of MiB up to 65536 (empty or 0: none), not $ENGRAM_ROW_CACHE_MIB"
+  ENGRAM_READAHEAD=${ENGRAM_READAHEAD:-0}
+  case "$ENGRAM_READAHEAD" in 0|1) ;; *) die "ENGRAM_READAHEAD must be 0 or 1, not $ENGRAM_READAHEAD";; esac
   # the SSE keepalive (rank 0; unset, empty or 0: off, the server as before)
   [ -z "${SSE_KEEPALIVE:-}" ] || [[ $SSE_KEEPALIVE =~ ^[0-9]+$ ]] ||
     die "SSE_KEEPALIVE must be a whole number of seconds (0 or empty: off), not $SSE_KEEPALIVE"
@@ -188,6 +212,8 @@ serve_check() {
     if [ "$RANK" = 0 ]; then
       [ -n "$VISION_DIR" ] && [ -f "$VISION_DIR/SHA256SUMS" ] || die "rank 0: MODALITIES=text_image needs VISION_DIR, the tower's sidecar with its SHA256SUMS (tools/dsv41-zig/kit/make_vision_sidecar.py); now '$VISION_DIR'"
       (cd "$VISION_DIR" && sha256sum --quiet -c SHA256SUMS) >&2 || die "rank 0: the vision sidecar $VISION_DIR does not match its SHA256SUMS"
+      sum=$(sha256sum "$VISION_DIR/SHA256SUMS" | cut -d' ' -f1)
+      [ "$sum" = "$VISION_SUMS_SHA256" ] || die "rank 0: $VISION_DIR/SHA256SUMS is $sum, the config pins VISION_SUMS_SHA256='$VISION_SUMS_SHA256'"
     fi
   fi
   if [ -n "$EDIT" ]; then
@@ -311,6 +337,8 @@ serve_env() {
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
+  if [ "$EXPERTS_SPLIT_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_EXPERTS_SPLIT_ROWS="$EXPERTS_SPLIT_ROWS"); fi
+  if [ "$DENSE_FUSE" != 0 ]; then SERVE_ENV+=(TF_DS_DENSE_FUSE="$DENSE_FUSE"); fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
@@ -328,6 +356,8 @@ serve_env() {
   [ "$RANK" = 0 ] && [ "$TOWER_SLICE_MS" != 0 ] && SERVE_ENV+=(TF_DS_TOWER_SLICE_MS="$TOWER_SLICE_MS")
   [ -n "${TRACE_ROUNDS:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_TRACE_ROUNDS="$TRACE_ROUNDS")
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
+  if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
+  [ -n "${COLL_FOLD_HCPRE2:-}" ] && SERVE_ENV+=(TF_DS_COLL_FOLD_HCPRE2="$COLL_FOLD_HCPRE2")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's
@@ -350,10 +380,18 @@ serve_env() {
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
+  # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
+  if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
+  # the drafter's head on the rows its steps read, both ranks (1 changes no gather; check's are in the handshake's plan)
+  if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
+  # the drafter's confidences from aux.draft_conf, each rank its own (hipBLAS's bits: not in the handshake)
+  if [ "$DRAFT_CONF" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_CONF="$DRAFT_CONF"); fi
   # the states inside replies, both ranks alike (the handshake's plan says reply_states=1); nothing at all when off
   if [ "$REPLY_STATES" = 1 ]; then SERVE_ENV+=(TF_DS_REPLY_STATES=1); fi
   # the Engram row cache, each rank its own (not in the handshake: the rows are the tables' bytes); nothing when off
   if [ "${ENGRAM_ROW_CACHE_MIB:-0}" -gt 0 ]; then SERVE_ENV+=(TF_DS_ENGRAM_ROW_CACHE_MIB="$ENGRAM_ROW_CACHE_MIB"); fi
+  # the Engram scale pages asked for ahead, both ranks alike (the same bytes); nothing when off
+  if [ "$ENGRAM_READAHEAD" = 1 ]; then SERVE_ENV+=(TF_DS_ENGRAM_READAHEAD=1); fi
   # each rank log line starts with its UTC time, both ranks alike; nothing at all when off
   if [ "$LOG_TIME" = 1 ]; then SERVE_ENV+=(TF_LOG_TIME=1); fi
   # a dense projection's prompt GEMM through hipBLASLt's solution 1251, both ranks alike (hipblaslt.zig): gfx1151's
@@ -374,6 +412,8 @@ serve_env() {
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ -n "$MAX_IMAGE_TOKENS" ] && SERVE_ENV+=(TF_DS_IMAGE_TOKENS="$MAX_IMAGE_TOKENS")
   [ -n "$TEST_FAULT" ] && SERVE_ENV+=(TF_DS_TEST_FAULT="$TEST_FAULT")
   [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
+  # the vision files in the plan text (both ranks, so their sf-disk namespaces move together): bias and tower sidecar
+  [ "$MODALITIES" = text_image ] && SERVE_ENV+=(TF_DS_VISION_ID="${VISION_BIAS_SHA256:0:16}-${VISION_SUMS_SHA256:0:16}")
   # the launch's identity in the peers' handshake (U46): the deployed commit, the bundle's and serve.conf's hashes
   local commit
   commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' "$DEPLOY_DIR/DEPLOY.json")

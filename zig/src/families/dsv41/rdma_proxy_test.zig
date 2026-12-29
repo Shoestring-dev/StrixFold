@@ -509,3 +509,17 @@ test "rdma loopback: 20 KiB round trips, ready to done (hairpin through one HCA:
         v.len, @as(f64, @floatFromInt(v[v.len / 2])) / 1e3, @as(f64, @floatFromInt(v[v.len * 99 / 100])) / 1e3, @as(f64, @floatFromInt(v[0])) / 1e3, @as(f64, @floatFromInt(v[v.len - 1])) / 1e3, @as(f64, @floatFromInt(sum / v.len)) / 1e3,
     });
 }
+
+test "index selections below the legacy slot threshold still use DMA-BUF without rerouting ordinary gathers" {
+    const t = std.testing;
+    const Rp = @import("rdma_proxy.zig").RdmaProxy;
+    const cap = 4352 * 1024 - 256;
+    try t.expect(Rp.bulkFor(.prompt_index, 4 << 20, cap, true));
+    try t.expect(Rp.bulkFor(.prompt_index, 2 << 20, cap, true));
+    try t.expect(!Rp.bulkFor(.prompt_index, 4 << 20, cap, false));
+    try t.expect(!Rp.bulkFor(.prompt_index, 0, cap, true));
+    try t.expect(!Rp.bulkFor(.prompt_attn, 4 << 20, cap, true));
+    try t.expect(Rp.bulkFor(.prompt_attn, 32 << 20, cap, true));
+    try t.expect(Rp.bulkFor(.prompt_attn, 32 << 20, cap, false));
+    try t.expectEqual(@as(u16, 15), @backingInt(@import("coll.zig").Phase.prompt_index));
+}

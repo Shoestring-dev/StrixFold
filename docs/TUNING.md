@@ -74,6 +74,57 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   top_k 40) and can compare a server's replies byte for byte with a full-path or check-mode server while reporting
   tok/s.
 
+## Faster decode rounds, same output
+
+Settings that make a decode round shorter and leave its bits as they are. Each has its own key, off by default. The times
+are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
+
+- **`INDEX_TILE_SELECT=1` picks the index's tiles without a full sort.** At long contexts an index layer first picks the
+  512 best of its 64-key tiles, then the 512 best keys inside them. With 2,048 or 4,096 tiles that first step sorts all of
+  them; with 8,192 it already takes a top-k. The key makes decode rounds take the top-k at 2,048 and 4,096 too. Prompt reading
+  keeps the sort.
+
+  Which layers that is follows from the round's bucket: the deepest stream's length rounded up to a power of two, at most
+  `CONTEXT`. A layer has one tile per 64 bucket positions divided by its compression ratio (1 in layer 20, 2 in layers 2,
+  8 and 14). So a 128K bucket changes layer 20, 256K layers 2, 8, 14 and 20, and 512K layers 2, 8 and 14. These ranges are
+  worked out from the code, not timed one by one. The count, rounded up, must be exactly 2,048 or 4,096: where `CONTEXT`
+  cuts a bucket to another count, the layer runs as before.
+
+  Measured on one box in a timing run that swept the caches before each launch: 57–59 µs less a selection at 4,096
+  tiles, 18–20 µs at 2,048. The GPU test's own times (`tf-dsv41-hip-glue-test --only index_tiles`) are of warm replays,
+  where it saves less. No tok/s was measured for it alone.
+
+  `INDEX_TILE_SELECT=check` runs both ways in the rounds and layers the key changes, and a tile or an id that differs ends
+  the pair. It is slower, so never use it in a speed run. As with every key here, `serve.conf` must be the same file on
+  both boxes.
+
+- **`EXPERTS_SPLIT_ROWS=L,D` splits the experts' launch again in wide rounds.** A decode round runs an expert layer's
+  gate, up and down products in one persistent launch (`EXPERTS_FUSED`). With few rows that is faster than two launches;
+  with many rows it isn't, in layers whose experts all have 3 bits or more. From L rows a round those layers go back to
+  two launches. From D rows a pass the drafter's stages do too, in passes of fewer than 64 rows; wider ones take the
+  prompt kernels either way. Each is 0 (never) to 63.
+
+  Measured on one box, `12,0` takes 11.2 µs less a layer at 12 rows and 12.3 µs less at 16. Rounds that wide come mostly
+  with several chats. No tok/s was measured for it alone. D has no measured value yet: leave it at 0. The key is
+  refused with `EXPERTS_FUSED=0`, which splits at every width, and without `WORLD=2`.
+
+## Decode kernels
+
+- **`DENSE_FUSE=1` runs attention's two output projections in one launch** (off by default, both boxes, the same bits).
+  The second projection's workgroups wait only for the columns they read, not for the whole first launch. It covers
+  rounds and drafter passes of up to 16 rows, in layers of 4, 5 or 6 bits whose shapes fit; any other layer keeps two
+  launches, and a line at start counts both kinds. On an MS-S1 MAX with the 1214 pack a layer took 1.3–5.8 µs less
+  beside the weight prefetch, which projects to about +0.35% decode. The kit must have the kernel, so rebuild it first.
+  `DENSE_FUSE=check` runs each round of up to 16 rows both ways in the layers that fit and stops the pair at the first
+  differing bit. The drafter keeps two launches in that mode. It is slow, so never use it in a speed run.
+
+- **Decode attention and MoE gathers fold into `hcPre2` by default.** With `COLL_FOLD_HCPRE2` empty or `1`, each
+  device-proxy slot gather reads the peer partial directly from the RX slot inside `coll.collect_hc_mix_part`
+  (`HC_INLINE=1` and drafter stages) or `coll.collect_hc_post` (`HC_INLINE=0`), skipping the standalone `coll.collect`
+  launch and peer buffer round-trip while keeping rank-0 + rank-1 summation and `hcPre2` outputs bit-exact.
+  `COLL_FOLD_HCPRE2=0` disables this fold (`coll_fold_hcpre2=0` in the handshake plan text, so both ranks must agree
+  and setting `0` starts a new disk prompt cache); clock marks (`TF_DS_CLOCK_MARKS=1`) also turn the fold off.
+
 ## TCP retransmits
 
 The engine's small per-token messages need a short retransmit floor, so a lost packet doesn't stall a reply. With the
@@ -136,6 +187,29 @@ it needs a free stream slot and room in the pool like any request. The others wa
 the slice, so keep the size small. With it set, a long prompt is read in slices even when nothing else is answering, so
 that a request can cut in. It is off by default and needs `FILL_SLICE_MS` above 0.
 
+## The drafter pass
+
+Before most decode rounds the drafter runs one pass that drafts up to five tokens a chat. These settings make the pass
+cheaper. Each is off by default, and the replies stay the same.
+
+- **`DRAFT_CONF=1` computes the drafts' confidences in one kernel.** The confidence of a draft decides whether a round
+  verifies it. By default it is an hipBLAS product, with copies and conversions of the rows before it. The kernel adds up
+  the 5,376 products in the order the hipBLAS of ROCm 10.0 does. In the GPU test on two MS-S1 MAXes with that ROCm, one
+  chat's five confidences took 32–34 µs against 215–223 µs for hipBLAS and its copies, and every byte was equal on both
+  boxes for tokens inside the vocabulary. (A token outside it gets no confidence, so it isn't verified.) That saves under
+  0.2 ms a drafter pass; we have no tok/s figure for it alone. Another ROCm's hipBLAS may add up in another order, so
+  after a ROCm change run once with `check`: it computes both on every pass and ends the pair at the first differing
+  byte. It is slow and not for serving. Without the kernel in the kit, 1 keeps hipBLAS (a line in the log says so) and
+  `check` is refused.
+- **`DRAFT_HEAD_ROWS=1` runs the drafter's head only on the rows it reads.** The pass runs its output head, 248 MB of
+  weights on each box, on five rows a chat, and reads as many of them as the longest draft asked for. The head reads its
+  weights once for up to 16 rows, so with four chats the pass reads them twice for 20 rows and, when nobody asks for five
+  drafts, once for the 16 or fewer it needs. We project 1.2–1.4 ms saved on each such pass, from the head's times by row
+  count on two MS-S1 MAXes; we have not timed the switch on against off. With one chat it saves nothing.
+  From 13 chats a pass keeps all its rows, because the head adds up 64 rows or more in another way, with other bits.
+  `check` runs both heads on such a pass and ends the pair at the first difference. A pass that some chat asked for all
+  five drafts trims nothing, so it compares nothing. `check` is slow and takes at most 8 `STREAMS`.
+
 ## Prompt reading and the drive
 
 Prompt reading also reads each token's Engram rows from the tables on the drive, two 4 KiB page reads a row unless the
@@ -145,13 +219,18 @@ question on a long document, a turn whose kept state went) skips the drive: on a
 re-read took 14.0 s with it against 23.6 s without, the same logits either way. It costs that much host memory on each
 rank and does little for a text read for the first time. Empty or 0: off.
 
+`ENGRAM_READAHEAD=1` can shorten a read that misses the page cache. A row's weight and its scale lie on two pages, and a
+reader thread waits for one and then for the other. With the key it first asks the kernel for the scale's page, then reads
+the weight, so the two reads can overlap. The kernel may ignore the request; the bytes are the same either way.
+
+On a pair of MS-S1 MAXes, a cold gather's median went from 2.27 to 2.01 ms on one box and from 1.144 to 1.125 ms on the
+other. From those medians we project 0.2 to 0.4% faster decode; no tok/s was measured. Rows already in the page cache gain
+nothing, and each costs one more system call. The key acts on prompt reading too, which was not timed, and does nothing for
+reads under `ENGRAM_AIO=1`. Off by default.
+
 ## Pictures
 
 Five settings for requests with images, all off by default; each leaves the output unchanged.
-
-**Don't set `IMAGE_ROWS_CACHE_MIB` and `IMAGE_ROWS_BUDGET_MIB` together for now.** With both on, a request whose pictures
-are partly in the cache can reserve memory ahead of an earlier one, and then neither goes on until a client gives up
-([#136](https://github.com/Shoestring-dev/StrixFold/issues/136)). Either one alone can't stall this way.
 
 - `FILL_IMAGES=1` reads a prompt with pictures in `FILL_SLICE_MS` slices like a text prompt, so the chats that are
   answering keep getting rounds while it is read, and a short request (`FILL_CUT_IN`) may cut in on it. Off, such a
@@ -164,5 +243,6 @@ are partly in the cache can reserve memory ahead of an earlier one, and then nei
 - `IMAGE_ROWS_BUDGET_MIB=1280` bounds the tower output that rank 0's encoder holds for requests: an encode that would
   pass it waits, holding no memory, until earlier requests' rows are freed (one request alone, or one a prompt pass
   waits for, always runs). It bounds host memory when several screenshot-heavy requests arrive at once.
+  Builds before #146: set only one of this and `IMAGE_ROWS_CACHE_MIB`; with both, picture requests can stall.
 - `IMAGE_MEMO=65536` makes the server remember each picture's preparation by its bytes, and prepare a picture's
   payload only when the tower encodes it, which saves time and host memory on long screenshot histories.

@@ -20,6 +20,7 @@ const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_index = @import("tri_index.zig");
+const index_rows = @import("prefill_index_rows.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
@@ -256,6 +257,7 @@ pub const Round = struct {
     cblk: u64, // int32 [R, candidate_blocks]
     has_cblk: bool = false,
     cidx: u64, // int64 [R, index_topk]
+    tile_ref: u64 = 0, // TF_DS_INDEX_TILE_SELECT=check: int64 [index layers, 2 forms, tpos | ids, R, index_topk] (tileRef)
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
     tmax: u64, // int64 [R, nb / 64]: each 64-key tile's largest key (past TOPK_FUSED_MAX keys)
@@ -327,6 +329,7 @@ pub const Round = struct {
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
     cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
+    fuse_ref: u64 = 0, // TF_DS_DENSE_FUSE=check: fp32 [layers, 2, rows, D], wo_b's rows of the one launch, then the two
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -345,6 +348,13 @@ pub const Round = struct {
     }
     fn moeOut(rd: *const Round, e: *const Engine) u64 {
         return e.sendOf(rd.pm, rd.gm, rd.r * e.c.hidden * 4);
+    }
+
+    /// Index layer li's block of tile_ref: form 0 _topk_sel's, 1 the top-k's; what 0 the tiles (tpos), 1 the final ids.
+    fn tileRef(rd: *const Round, e: *const Engine, li: usize, form: usize, what: usize) u64 {
+        var n: usize = 0;
+        for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
+        return rd.tile_ref + (4 * n + 2 * form + what) * e.round_rows * e.c.index_topk * 8;
     }
 
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
@@ -408,6 +418,13 @@ pub const Round = struct {
         rd.cblk = try a.take(R * c.candidate_blocks * 4);
         rd.has_cblk = false;
         rd.cidx = try a.take(R * c.index_topk * 8);
+        rd.tile_ref = 0;
+        if (e.tile_select == .check) {
+            var n: usize = 0;
+            for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
+            rd.tile_ref = try a.take(n * 4 * R * c.index_topk * 8);
+        }
+        rd.fuse_ref = if (e.dense_fuse == .check) try a.take(w.layers.len * 2 * R * c.hidden * 4) else 0;
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
         rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
@@ -677,6 +694,10 @@ pub const Round = struct {
     fn g(rd: *const Round, k: Glue) u64 {
         return rd.glue + @as(u64, @backingInt(k)) * max_rows * 8;
     }
+
+    fn fuseRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
+        return rd.fuse_ref + (2 * li + which) * e.round_rows * e.c.hidden * 4;
+    }
 };
 
 /// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
@@ -735,6 +756,52 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
 /// The layer's RoPE table rows (model.py _cs: the compressed table for a compressed layer).
 fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
     return if (lay.ratio != 0) e.compressed else e.plain;
+}
+
+/// topkSelectPruned of rd.keys; a check runs both tile selections over poisoned buffers for checkTileSelect.
+fn selectPruned(e: *const Engine, rd: *const Round, li: usize, nb: usize, kk: usize, vis: u64, out: u64, top: tri_index.TopK, rows: usize) !void {
+    if (e.tile_select != .check or !tri_index.tileTakes(nb, kk)) return tri_index.topkSelectPruned(e.t, rd.keys, nb, rd.tmax, kk, vis, out, rd.pbufs, top, rows, nb);
+    const row = kk * 8;
+    for ([_]bool{ false, true }, 0..) |tiles, form| {
+        var x = top;
+        x.tiles = tiles;
+        for ([_]u64{ rd.pbufs.tpos, out }) |at| try prompt.fill(e, at, 0x55, rows * row);
+        try tri_index.topkSelectPruned(e.t, rd.keys, nb, rd.tmax, kk, vis, out, rd.pbufs, x, rows, nb);
+        for ([_]u64{ rd.pbufs.tpos, out }, 0..) |at, what| try e.ops.copyRows(e.s, at, row, rd.tileRef(e, li, form, what), row, row, rows);
+    }
+}
+
+var tile_checked: bool = false; // the first round compared has been logged
+
+/// TF_DS_INDEX_TILE_SELECT=check, after a synchronized round: the top-k's tiles and final ids against _topk_sel's.
+pub fn checkTileSelect(e: *const Engine, rd: *const Round) !void {
+    var layers: usize = 0;
+    for (e.w.layers, 0..) |lay, li| {
+        // (the layers after the candidate source score its pool: no tiles)
+        if (lay.idx_wq_b == null or li > e.c.candidate_source or !tri_index.tileTakes(rd.bucket / lay.ratio, e.c.index_topk)) continue;
+        layers += 1;
+        for ([_][]const u8{ "tile", "id" }, 0..) |what, j| try sameTiles(e, li, what, rd.tileRef(e, li, 0, j), rd.tileRef(e, li, 1, j), rd.r);
+    }
+    if (!tile_checked and layers > 0) {
+        std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT=check: rank {d}: {d} layers of its {d} rows equal", .{ e.comm.rank, layers, rd.r });
+        tile_checked = true;
+    }
+}
+
+/// Compares a check's two kept blocks (int64 [rows, index_topk]); a difference is logged and aborts the collectives.
+fn sameTiles(e: *const Engine, li: usize, what: []const u8, want_at: u64, got_at: u64, rows: usize) !void {
+    const a = std.heap.page_allocator;
+    const row = e.c.index_topk * 8;
+    const want = try a.alloc(u8, rows * row);
+    defer a.free(want);
+    const got = try a.alloc(u8, rows * row);
+    defer a.free(got);
+    try gpu.copyD2H(e.d, want, want_at);
+    try gpu.copyD2H(e.d, got, got_at);
+    const i = std.mem.indexOfDiff(u8, want, got) orelse return;
+    std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT=check: rank {d} layer {d} row {d} of {d}: {s} {d} differs between the top-k and _topk_sel", .{ e.comm.rank, li, i / row, rows, what, i % row / 8 });
+    e.comm.abort(.device_fault);
+    return error.TileSelectMismatch;
 }
 
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
@@ -866,7 +933,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             const kk = @min(c.index_topk, nb);
             const pow2 = kk & (kk - 1) == 0;
             const after_src = c.candidate_source < li;
-            const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk };
+            const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(@constCast(e)), .run = prompt.torchTopk, .tiles = e.tile_select != .off };
             if (pow2 and after_src and rd.has_cblk) {
                 // past the pool's width: the pool's blocks scored alone (the same keys there; the -inf keys elsewhere
                 // left out: the same top-k), then the selection
@@ -881,7 +948,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                     // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
                     // top-k of every key when there are no more tiles than k)
                     try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
-                    try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    try selectPruned(e, rd, li, nb, kk, vis, rd.cidx, top, R);
                 } else {
                     try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
@@ -905,7 +972,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
                 }
                 if (nb > tri_index.topk_fused_max) {
                     try tri_index.scoreKeys(t, rd.score, rd.tmax, rd.keys, R, nb);
-                    try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
+                    try selectPruned(e, rd, li, nb, kk, vis, rd.cidx, top, R);
                 } else {
                     try tri_index.scoreKeys(t, rd.score, null, rd.keys, R, nb);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
@@ -955,20 +1022,70 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         col += wo.n;
         off += R * wo.k;
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    try rd.mark(e, .a_woa);
-    if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
-    try rd.mark(e, .a_x);
-    if (dense_wo_b) {
-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+    const wo_b: exl3_linear.Call = .{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 };
+    const pair = if (e.dense_fuse != .off and two2d(e) == null and !dense_wo_b) exl3_linear.pairKernel(e.lin, calls[0..lay.groups], wo_b, R) else null;
+    if (pair) |f| {
+        if (e.dense_fuse == .check) try fuseCheck(e, rd, ch, f, li, calls[0..lay.groups], wo_b) else try prompt.fusedPair(e, ch, f, R, calls[0..lay.groups], wo_b);
+        try rd.mark(e, .a_woa); // one launch: all of it is a_woa's
+        try rd.mark(e, .a_x);
     } else {
-        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb_call);
+        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+        try rd.mark(e, .a_woa);
+        if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+        try rd.mark(e, .a_x);
+        if (dense_wo_b) {
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+        } else {
+            var cb_call = [_]exl3_linear.Call{wo_b};
+            try prompt.groupedRotated(e, ch, R, &cb_call);
+        }
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+}
+
+/// TF_DS_DENSE_FUSE=check: the one launch, then the two, each on poisoned wo_b inputs; both runs' rows kept to compare.
+fn fuseCheck(e: *const Engine, rd: *const Round, ch: *const Chunk, f: gpu.Function, li: usize, calls: []exl3_linear.Call, wo_b: exl3_linear.Call) !void {
+    const row = wo_b.layer.n * 4;
+    try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
+    try prompt.fill(e, wo_b.y, 0xff, rd.r * row);
+    try prompt.fusedPair(e, ch, f, rd.r, calls, wo_b);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 0), row, row, rd.r);
+    // the reference run starts from neither the fused rows nor their poison: a run that wrote nothing differs
+    try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
+    try prompt.fill(e, wo_b.y, 0, rd.r * row);
+    try prompt.groupedRotated(e, ch, rd.r, calls);
+    var l = [_]exl3_linear.Call{wo_b};
+    try prompt.groupedRotated(e, ch, rd.r, &l);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 1), row, row, rd.r);
+}
+
+var fuse_checked: bool = false; // the first round compared has been logged
+
+/// TF_DS_DENSE_FUSE=check, after a synchronized round: every fused layer's wo_b rows against the two launches'.
+pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
+    if (rd.r > exl3_linear.pair_rows) return; // two launches: nothing to compare
+    var layers: usize = 0;
+    const n = rd.r * e.c.hidden * 4;
+    const a = std.heap.page_allocator;
+    const got = try a.alloc(u8, n);
+    defer a.free(got);
+    const want = try a.alloc(u8, n);
+    defer a.free(want);
+    for (e.w.layers, 0..) |lay, li| {
+        if (exl3_linear.pairOf(e.lin, lay.wo_a[0..lay.groups], lay.wo_b) == null) continue;
+        layers += 1;
+        try gpu.copyD2H(e.d, got, rd.fuseRef(e, li, 0));
+        try gpu.copyD2H(e.d, want, rd.fuseRef(e, li, 1));
+        const i = std.mem.indexOfDiff(u8, want, got) orelse continue;
+        std.log.err("dsv41: TF_DS_DENSE_FUSE=check: rank {d} layer {d} row {d} of {d} column {d}: the fused launch differs from wo_a then wo_b", .{ e.comm.rank, li, i / (e.c.hidden * 4), rd.r, i % (e.c.hidden * 4) / 4 });
+        e.comm.abort(.device_fault);
+        return error.DenseFuseMismatch;
+    }
+    if (!fuse_checked) std.log.info("dsv41: TF_DS_DENSE_FUSE=check: rank {d}: {d} layers of a {d}-row round equal", .{ e.comm.rank, layers, rd.r });
+    fuse_checked = true;
 }
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
@@ -1023,6 +1140,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         var xsd = ch.xsd;
         xsd.slots = sl - 1;
+        xsd.split_rows = e.experts_split.layers;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
         try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     } else if (two2d(e)) |tw| {
@@ -1032,7 +1150,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else {
+        var xsd = ch.xsd;
+        xsd.split_rows = e.experts_split.layers;
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    }
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -1280,18 +1402,22 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pre_f = cy.pre_f;
     var ntap = cy.ntap;
     var pending: ?u64 = null;
-    var pending_fold: ?coll.Coll.Pending = null;
+    var pending_fold: ?PendingFold = null;
     const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
+    const can_fold_hcpre2 = can_fold and !rd.clk_layers and !rd.clk_marks and tri_hc.coll_fold_hcpre2;
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
-        if (try Probe.reanchor(probe, l, h, pre)) pending = null;
+        if (try Probe.reanchor(probe, l, h, pre)) {
+            pending = null;
+            pending_fold = null;
+        }
         if (lay.engram_wkv) |ew| {
             if (pending_fold) |pf| {
                 try rd.joinSide(e);
-                if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-                    try e.comm.gatherEnd(pf, e.s);
-                    try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+                if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+                    try e.comm.gatherEnd(pf.p, e.s);
+                    try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
                 }
                 pending_fold = null;
             } else if (pending) |gp| {
@@ -1324,7 +1450,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try rd.mark(e, .engram);
         }
         // the attention mixes, the pending post fused in (pre_mix)
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
         try rd.mark(e, .mix_attn);
         if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
             // one launch a tap, straight into its block of the taps buffer
@@ -1337,11 +1463,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
-        try rd.mark(e, .gather_a);
-        try Probe.check(probe, .attn_gather, l, rd.ga);
-        pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
+        if (can_fold_hcpre2) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l)), .own = rd.attnOut(e), .recv = rd.ga };
+            pending = null;
+        } else {
+            if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+            try rd.mark(e, .gather_a);
+            try Probe.check(probe, .attn_gather, l, rd.ga);
+            pending = rd.ga;
+        }
+        h = try mix(e, rd, h, &spare, &pending, &pending_fold, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);
@@ -1350,8 +1481,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (can_fold and !rd.clk_layers and (l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
-            pending_fold = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        if (can_fold and !rd.clk_layers and (can_fold_hcpre2 or l + 1 == end or w.layers[l + 1].engram_wkv != null)) {
+            pending_fold = .{ .p = try rd.gatherBeginPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l)), .own = rd.moeOut(e), .recv = rd.gm };
             pending = null;
         } else {
             if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
@@ -1364,9 +1495,9 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     }
     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
     if (pending_fold) |pf| {
-        if (!try e.comm.gatherEndHcPost(pf, rd.moeOut(e), h, h, rd.post, rd.comb, R, d, e.s)) {
-            try e.comm.gatherEnd(pf, e.s);
-            try tri_basic.hcPost(t, rd.gm, h, rd.post, rd.comb, h, e.world, R, d);
+        if (!try e.comm.gatherEndHcPost(pf.p, pf.own, h, h, rd.post, rd.comb, R, d, e.s)) {
+            try e.comm.gatherEnd(pf.p, e.s);
+            try tri_basic.hcPost(t, pf.recv, h, rd.post, rd.comb, h, e.world, R, d);
         }
         pending_fold = null;
     } else if (pending) |gp| {
@@ -1422,15 +1553,36 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
     const c = e.c;
     try rd.joinSide(e);
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
         rd.side_out = true;
     } else |_| {};
     const sink = mixSink(rd.sink); // TF_DS_HC_INLINE: none, so the mixes then _hc_finish_s with its Sinkhorn half
+    if (pending_fold.*) |pf| {
+        pending_fold.* = null;
+        const h_out = spare.*;
+        if (sink) |sk| {
+            if (tri_hc.hcDotsOn(c.hidden) and try e.comm.gatherEndHcPost(pf.p, pf.own, h, h_out, rd.post, rd.comb, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2PostDone(e.t, h_out, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, sk, R, c.hidden);
+            }
+        } else {
+            if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, rd.post, rd.comb, params[0], rd.part, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, null, R, c.hidden);
+            }
+        }
+        try e.comm.gatherEnd(pf.p, e.s);
+        const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = pf.recv, .world = e.world, .h_out = h_out }, sink, R, c.hidden);
+        spare.* = h;
+        return out;
+    }
     if (pending.*) |gp| {
         const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, rd.x, pre_out, rd.post, rd.comb, rd.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, sink, R, c.hidden);
         pending.* = null;
@@ -1633,6 +1785,88 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
     }
 }
 
+test "TF_DS_INDEX_TILE_SELECT: a round's index layer picks its tiles with the top-k; check keeps both forms' tiles and ids" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        const Op = struct { f: usize, rows: c_uint };
+        var ops: [16]Op = undefined;
+        var n: usize = 0;
+        var fills: usize = 0;
+        var driver: gpu.Driver = undefined;
+        fn launch(f: gpu.abi.Function, x: c_uint, y: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            const h = @intFromPtr(f.?);
+            ops[n] = .{ .f = h, .rows = if (h == 0x500) y else x }; // copy16 has a row a grid y, topk_i64 one a grid x
+            n += 1;
+            return 0;
+        }
+        fn memset(_: ?*anyopaque, _: u8, _: usize, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            fills += 1;
+            return 0;
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = null;
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    F.driver.api.hipMemsetD8Async = F.memset;
+    const d = &F.driver;
+    const tri_aux = @import("tri_aux.zig");
+    var c: @import("config.zig").Config = undefined;
+    c.index_topk = 512;
+    var layers: [3]weights.Layer = undefined;
+    for (&layers) |*lay| lay.idx_wq_b = @as(weights.Linear, undefined);
+    layers[1].idx_wq_b = null;
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    var o: ops_mod.Ops = undefined;
+    o.topk_i64 = .{ .d = d, .handle = @ptrFromInt(0x400) };
+    o.copy16 = .{ .d = d, .handle = @ptrFromInt(0x500) };
+    const aux: tri_aux.Aux = .{ .topk_i64_tiles = @as(gpu.Function, undefined) }; // (a logging Tri launches nothing)
+    var e: Engine = undefined;
+    e.s = .{ .d = d, .handle = null };
+    e.d = d;
+    e.ops = &o;
+    e.c = &c;
+    e.w = &w;
+    e.round_rows = default_rows;
+    var rd: Round = undefined;
+    rd.keys = 1 << 40;
+    rd.tmax = 2 << 40;
+    rd.ktop = 3 << 40;
+    rd.tile_ref = 4 << 40;
+    rd.pbufs = .{ .tpos = 5 << 40, .cand = 6 << 40, .every = 7 << 40 };
+    // the blocks kept for a check: one after another, a layer without an index left out
+    try std.testing.expectEqual(rd.tile_ref + 4 * default_rows * 512 * 8, rd.tileRef(&e, 2, 0, 0));
+    try std.testing.expectEqual(rd.tile_ref + 7 * default_rows * 512 * 8, rd.tileRef(&e, 2, 1, 1));
+    // 1,024, 2,048, 4,096 and 8,192 tiles
+    for ([_]usize{ 65536, 131072, 262144, 524288 }) |nb| for (1..default_rows + 1) |rows| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| {
+        var l: tri.Log = .{ .gpa = std.testing.allocator };
+        defer l.deinit();
+        F.n = 0;
+        F.fills = 0;
+        e.t = .{ .log = &l, .aux = &aux };
+        e.tile_select = mode;
+        const top: tri_index.TopK = .{ .top = rd.ktop, .ctx = @ptrCast(&e), .run = prompt.torchTopk, .tiles = mode != .off };
+        try selectPruned(&e, &rd, 2, nb, 512, 8 << 40, 9 << 40, top, rows);
+        const takes = nb == 131072 or nb == 262144;
+        const twice = takes and mode == .check;
+        const got = l.items.items;
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 2), got.len);
+        if (twice) try std.testing.expectEqualStrings("_topk_sel", got[0].name);
+        const tiles_by_topk = nb == 524288 or (takes and mode != .off);
+        try std.testing.expectEqualStrings(if (tiles_by_topk) "_topk_finish" else "_topk_sel", got[got.len - 2].name);
+        try std.testing.expectEqualStrings("aux.topk_i64_tiles", got[got.len - 1].name);
+        var topks: usize = 0;
+        for (F.ops[0..F.n]) |x| {
+            topks += @intFromBool(x.f == 0x400);
+            try std.testing.expectEqual(rows, x.rows);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(tiles_by_topk)), topks);
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 0), F.n - topks);
+        try std.testing.expectEqual(@as(usize, if (twice) 4 else 0), F.fills);
+    };
+}
+
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
     // refused before it reads the engine or the prefetch stream
     var rd: Round = undefined;
@@ -1663,7 +1897,9 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('W', h(st), h(ev));
             return 0;
         }
-        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        var mode: c_int = -1; // the last launch's Prefetch.mode, from its argument bytes
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            mode = @as(*const ops_mod.Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode;
             push('L', h(st), h(f));
             return 0;
         }
@@ -1724,12 +1960,15 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     // its gather: begin, the fork (main -> prefetch stream), the launch, the join recorded, end; then the join
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
     try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode); // plain loads
+    F.mode = -1;
     try rd.joinPrefetch(&e);
     try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
     try std.testing.expect(!rd.pf_out);
     // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
     try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode);
     try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
     try rd.joinPrefetch(&e);
     F.n = 0;
@@ -1741,4 +1980,46 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
     try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
     try std.testing.expect(rd.pf_pending == null);
+}
+
+test "a round's experts split from TF_DS_EXPERTS_SPLIT_ROWS's first number on, with the shared expert alone too" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var f: exl3_experts.FakeDecode = undefined;
+    f.init();
+    defer f.deinit();
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.experts = 384;
+    c.top_k = 6;
+    c.routed_scaling = 1;
+    c.swiglu_limit = 10;
+    var e: Engine = undefined;
+    f.engine(&e, &c, &log);
+    var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 1, .experts = exl3_experts.FakeDecode.table }};
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    e.w = &w;
+    var ch: Chunk = undefined;
+    ch.xsd = exl3_experts.FakeDecode.scratch;
+    var rd: Round = undefined;
+    rd.pf = null;
+    rd.clk = 0;
+    rd.timer = null;
+    inline for (.{ "x", "gl", "pick", "mw", "pick_r", "mw_r", "pm", "gm" }, 1..) |name, i| @field(rd, name) = i << 24;
+    w.head = .{ .words = 1, .suh = 1, .svh = 1, .k = 5120, .n = 1536, .k2 = 16 };
+    // the widths alternate on the one scratch; the drafter's number changes nothing here
+    for ([_]bool{ false, true }) |alone| {
+        layers[0].shared = if (alone) @as(weights.SharedFfn, undefined) else null;
+        for ([_]exl3_experts.SplitRows{ .{ .layers = 12, .drafter = 1 }, .{ .drafter = 1 } }) |split| {
+            e.experts_split = split;
+            for ([_]usize{ 11, 12, 3, 16, 11 }) |R| {
+                rd.r = R;
+                // (no dense kernels: a shared expert run alone stops the layer after its routed experts' launches)
+                if (alone) try std.testing.expectError(error.NoDenseKernels, moe(&e, &rd, &ch, 0)) else try moe(&e, &rd, &ch, 0);
+                try f.expect(split.layers != 0 and R >= split.layers);
+            }
+        }
+    }
 }

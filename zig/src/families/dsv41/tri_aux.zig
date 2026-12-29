@@ -76,6 +76,18 @@ pub const MarkovRaceArgs = extern struct { lg: u64, tok: u64, slot: u64, cache: 
 /// aux.markov_race's block: a row a workgroup.
 pub const markov_race_block = 1024;
 
+/// tf_ds_aux_markov_race_parts_args: the race over n_part tiles a row; pv fp32 and pi int32 are [n_rows, n_part].
+pub const MarkovRacePartsArgs = extern struct { a: MarkovRaceArgs, pv: u64, pi: u64, n_part: i32, pad0: i32 = 0 };
+pub const markov_race_part_block = 256;
+pub const markov_race_finish_block = 64;
+
+/// tf_ds_aux_draft_conf_args: row i * steps + j reads xc's row i * block + j and the token tok[i * (steps + 1) + j].
+pub const DraftConfArgs = extern struct { xc: u64, emb: u64, tok: u64, w: u64, out: u64, invalid: u64, n_rows: i32, steps: i32, block: i32, vocab: i32 };
+pub const draft_conf_block = 32;
+/// The widths aux.draft_conf is built for.
+pub const conf_d = 5120;
+pub const conf_rank = 256;
+
 /// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
 pub const RoutePartsArgs = extern struct {
     s: u64,
@@ -183,6 +195,9 @@ pub const Aux = struct {
     rope: ?gpu.Function = null,
     route_parts: ?gpu.Function = null, // fast HIP MoE router (kc > 0 or kc == 0, ne <= 512)
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
+    markov_race_part: ?gpu.Function = null, // the same step over a row's tiles (TF_DS_MARKOV_RACE_PARTS), then
+    markov_race_finish: ?gpu.Function = null, // the tiles' reduce
+    draft_conf: ?gpu.Function = null, // the drafter's confidence product, hipBLAS's bits (TF_DS_DRAFT_CONF)
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.

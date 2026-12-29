@@ -58,6 +58,8 @@ pub const params = struct {
     pub const AuxGate = extern struct { a: tri_aux.GateArgs };
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
+    pub const AuxMarkovRaceParts = extern struct { a: tri_aux.MarkovRacePartsArgs };
+    pub const AuxDraftConf = extern struct { a: tri_aux.DraftConfArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
 
     // EXL3: exl3_prefill.zig
@@ -69,6 +71,7 @@ pub const params = struct {
     // exl3_linear.zig: one by-value struct each (RArgs 392 B, GArgs 1,424 B)
     pub const Exl3RotMany = extern struct { a: exl3_linear.RArgs };
     pub const Exl3GLinear = extern struct { a: exl3_linear.GArgs };
+    pub const Exl3GLinearPair = extern struct { a: exl3_linear.GArgs, ctl: u64 };
     // exl3_experts.zig (a/b: gate and up, or down twice)
     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
     // dense.zig (p-par, dense.hip)
@@ -114,6 +117,8 @@ comptime {
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
     sameLayout(tri_aux.TopkTilesArgs, C.tf_ds_aux_topk_tiles_args);
+    sameLayout(tri_aux.DraftConfArgs, C.tf_ds_aux_draft_conf_args);
+    if (C.TF_DS_AUX_DRAFT_CONF_D != tri_aux.conf_d or C.TF_DS_AUX_DRAFT_CONF_RANK != tri_aux.conf_rank) @compileError("abi.h's aux.draft_conf widths are not tri_aux's");
     sameLayout(exl3_prefill.PRotItem, C.tf_ds_exl3_prot_item);
     sameLayout(exl3_prefill.PRotArgs, C.tf_ds_exl3_prot_args);
     sameLayout(exl3_prefill.PGemmItem, C.tf_ds_exl3_pgemm_item);
@@ -226,6 +231,9 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .route_parts = try optional(kit, "aux.route_parts", p.AuxRouteParts),
         // a kit without it (an older one) drafts every stream greedily
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
+        .markov_race_part = try optional(kit, "aux.markov_race_part", p.AuxMarkovRaceParts),
+        .markov_race_finish = try optional(kit, "aux.markov_race_finish", p.AuxMarkovRaceParts),
+        .draft_conf = try optional(kit, "aux.draft_conf", p.AuxDraftConf),
     };
 }
 
@@ -249,6 +257,8 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
+        .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },     .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
+        .{ "aux.draft_conf", &aux_specs.rope, tri_aux.draft_conf_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -276,6 +286,22 @@ test "the aux kernels' specs are registry.json's" {
 /// once, instead of failing its first launch mid-request: the kit's `required` lists hold ids, not specializations.
 pub fn coverage(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels) !void {
     if (scan(w, pf, lg, xk, true).missing > 0) return error.MissingKernel;
+}
+
+/// TF_DS_DENSE_FUSE: a layer (the drafter's too) one launch can run must have its kernel; the others keep two launches.
+pub fn densePairs(w: *const weights.Weights, lg: *const exl3_linear.Kernels) !void {
+    var n: usize = 0;
+    var two: usize = 0;
+    for ([_][]const weights.Layer{ w.layers, if (w.dspark) |ds| ds.blocks else &.{} }) |ls| for (ls) |*lay| {
+        const group = lay.wo_a[0..lay.groups];
+        if (!exl3_linear.pairShape(group, lay.wo_b)) {
+            two += 1;
+        } else if (exl3_linear.pairOf(lg, group, lay.wo_b) == null) {
+            std.log.err("dsv41: TF_DS_DENSE_FUSE: the kit has no exl3.glinear_pair for layer {d}'s K2 {d}", .{ lay.idx, lay.wo_b.k2 });
+            return error.MissingKernel;
+        } else n += 1;
+    };
+    std.log.info("dsv41: TF_DS_DENSE_FUSE: wo_a and wo_b of {d} layers in one launch, up to {d} rows ({d} layers keep two)", .{ n, exl3_linear.pair_rows, two });
 }
 
 fn scan(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels, log: bool) Coverage {
@@ -402,13 +428,16 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     return k;
 }
 
-/// The dense decode path: exl3.rot_many, and exl3.glinear by {k2, cb, warps 4 | 8}.
+/// The dense decode path: exl3.rot_many, exl3.glinear by {k2, cb, warps 4 | 8}, exl3.glinear_pair (if any) by k2.
 pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
     var k: exl3_linear.Kernels = .{ .module = undefined, .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
     for (kit.entries, 0..) |*e, i| if (std.mem.eql(u8, e.k.id, "exl3.glinear")) {
         const warps = try specValue(e, "warps", 8);
         if (warps != 4 and warps != 8) return error.KitManifest;
         k.glinear[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)][if (warps == 8) 1 else 0] = try bindAt(kit, i, "exl3.glinear", params.Exl3GLinear);
+    } else if (std.mem.eql(u8, e.k.id, "exl3.glinear_pair")) {
+        if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1 or try specValue(e, "warps", 4) != 4) return error.KitManifest;
+        k.glinear_pair[try specValue(e, "k2", 16)] = try bindAt(kit, i, "exl3.glinear_pair", params.Exl3GLinearPair);
     };
     return k;
 }
@@ -601,7 +630,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .draft_conf = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -617,6 +646,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(norm.route(t, 16, 0, 32, 6, 2.5, 384, 48, 64, 2048, 384, 7), .{.{ ax.route_parts.?, p.AuxRouteParts }});
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
+    try expectPacked(mk.raceParts(t, .{ .part = ax.markov_race_part.?, .finish = ax.markov_race_finish.? }, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ ax.markov_race_part.?, p.AuxMarkovRaceParts }, .{ ax.markov_race_finish.?, p.AuxMarkovRaceParts } });
+    try expectPacked(@import("draft.zig").confRows(t, ax.draft_conf.?, .{ .xc = 16, .emb = 32, .tok = 48, .w = 64, .out = 80, .invalid = 96, .n_rows = 33, .steps = 3, .block = 5, .vocab = 129280 }), .{.{ ax.draft_conf.?, p.AuxDraftConf }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
@@ -673,6 +704,8 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try std.testing.expect(seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][0].?.handle) or seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][1].?.handle));
     try expectLaunch(0, p.Exl3GLinear, .{ .d = &fake_driver, .handle = @ptrFromInt(seen.launches[0].handle) });
     seen.n = 0;
+    lg.glinear_pair[6] = fake(&n);
+    try expectPacked(exl3_linear.glinearPair(lg.glinear_pair[6].?, s, &.{call}, call, 4, 0x5000, 0x6000), .{.{ lg.glinear_pair[6].?, p.Exl3GLinearPair }});
 
     var xk: exl3_experts.Kernels = .{
         .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
@@ -731,6 +764,17 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var dsc_fused = dsc;
     dsc_fused.fused_ctl = 0x2d0000;
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
+    });
+    // TF_DS_EXPERTS_SPLIT_ROWS: from its least rows on the three launches again, one row fewer the pair
+    var ex3 = ex;
+    ex3.k2_gu = .{ 6, 8 };
+    ex3.k2_d = .{ 6, 10 };
+    dsc_fused.split_rows = 4;
+    try expectPacked(exl3_experts.decode(&xk, s, ex3, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp }, // (range 1 too)
+    });
+    try expectPacked(exl3_experts.decode(&xk, s, ex3, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 3, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
 }

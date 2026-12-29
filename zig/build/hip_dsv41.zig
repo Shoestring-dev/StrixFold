@@ -213,7 +213,7 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 }
 
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
-const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
+const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
@@ -449,6 +449,17 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     gpu_test.dependOn(&install_coll.step);
     const coll_build = b.step("dsv41-hip-coll-build", "Build only the isolated HIP collective test program (does not run GPU work)");
     coll_build.dependOn(&install_coll.step);
+    const coll_fold_test = b.addExecutable(.{ .name = "tf-dsv41-coll-fold-hc-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_hip/coll_fold_hc_test.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "gpu", .module = rs_gpu }, .{ .name = "dsv41", .module = rs_family } },
+    }) });
+    const install_coll_fold = b.addInstallArtifact(coll_fold_test, .{ .dest_dir = .{ .override = install_test } });
+    gpu_test.dependOn(&install_coll_fold.step);
+    const coll_fold_build = b.step("dsv41-hip-coll-fold-test", "Build the GPU bitwise test for coll.collect_hc_mix_part and coll.collect_hc_post");
+    coll_fold_build.dependOn(&install_coll_fold.step);
 }
 
 /// `dsv41_assets`: tools/dsv41-hip/assets' chat template (the file deploys pin) as `chat_template`, for server tests.
