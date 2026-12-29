@@ -128,7 +128,19 @@ fn readDirect(fd: std.c.fd_t, bounce: []align(dio.alignment) u8, out: []u8, at: 
     @memcpy(out, try f.read(bounce, at, out.len));
 }
 
+/// Tests: the table reads and read-ahead requests in the order they were made, kept while `on`.
+const calls = if (builtin.is_test) struct {
+    const Call = struct { ask: bool, fd: std.c.fd_t, at: u64, bytes: usize };
+    var on = false;
+    var n: std.atomic.Value(usize) = .init(0);
+    var list: [32]Call = undefined;
+    fn add(c: Call) void {
+        if (on) list[n.fetchAdd(1, .acq_rel)] = c;
+    }
+} else void;
+
 fn preadAll(fd: std.c.fd_t, out: []u8, at: u64) !void {
+    if (builtin.is_test) calls.add(.{ .ask = false, .fd = fd, .at = at, .bytes = out.len });
     var done: usize = 0;
     while (done < out.len) {
         const n = std.c.pread(fd, out.ptr + done, out.len - done, @intCast(at + done));
@@ -139,6 +151,12 @@ fn preadAll(fd: std.c.fd_t, out: []u8, at: u64) !void {
         if (n == 0) return error.EndOfFile;
         done += @intCast(n);
     }
+}
+
+/// Asks the kernel to start reading a range of a file into the page cache, without waiting; a refusal changes nothing.
+fn willNeed(fd: std.c.fd_t, at: u64, bytes: usize) void {
+    if (builtin.is_test) calls.add(.{ .ask = true, .fd = fd, .at = at, .bytes = bytes });
+    if (builtin.os.tag == .linux) _ = std.os.linux.fadvise(fd, @intCast(at), @intCast(bytes), std.os.linux.POSIX_FADV.WILLNEED);
 }
 
 /// Reader threads that wait for a gather and share its rows by an atomic counter.
@@ -153,6 +171,8 @@ pub const Pool = struct {
     job: ?*Job = null,
     /// Worker threads inside work() on the current job: gather() returns (and its job goes) only once they are out.
     active: usize = 0,
+    /// TF_DS_ENGRAM_READAHEAD: a row's scale page is asked for before its weight is read (the buffered reads).
+    readahead: bool = false,
 
     const Job = struct {
         t: Table,
@@ -234,6 +254,8 @@ pub const Pool = struct {
                     const w = j.out_w[i * j.t.row_w ..][0..j.t.row_w];
                     const s = j.out_s[i * j.t.row_s ..][0..j.t.row_s];
                     var row_ok = true;
+                    // the scale's page can come while this thread waits for the weight's
+                    if (p.readahead and !j.direct) willNeed(j.t.fd_s, j.t.base_s + id * j.t.row_s, j.t.row_s);
                     if (j.direct and j.t.fd_wd >= 0) {
                         readDirect(j.t.fd_wd, &bounce, w, j.t.base_w + id * j.t.row_w) catch {
                             j.failed.store(true, .monotonic);
@@ -343,5 +365,37 @@ test "rows of a toy table by id, on the pool" {
     try pool.gatherDecode(tab, &.{ 5, 0, 2 }, &w, &s, &bf_fused);
     engram.decodeRows(&w, &s, &bf_ref, 3, 4, 1, 1);
     try std.testing.expectEqualSlices(u16, &bf_ref, &bf_fused);
+    try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{6}, w[0..4], s[0..1]));
+    // TF_DS_ENGRAM_READAHEAD: the same bytes; on, each row's scale range is asked for before its weight is read
+    const ids = [_]i64{ 5, 0, 2 };
+    calls.on = true;
+    defer calls.on = false;
+    for ([_]bool{ false, true }) |on| {
+        pool.readahead = on;
+        calls.n.store(0, .release);
+        @memset(&w, 0);
+        @memset(&s, 0);
+        try pool.gather(tab, &ids, &w, &s);
+        try std.testing.expectEqualSlices(u8, &.{ 20, 21, 22, 23, 0, 1, 2, 3, 8, 9, 10, 11 }, &w);
+        try std.testing.expectEqualSlices(u8, &.{ 29, 24, 26 }, &s);
+        const made = calls.list[0..calls.n.load(.acquire)];
+        try std.testing.expectEqual(ids.len * @as(usize, if (on) 3 else 2), made.len);
+        for (ids) |id| {
+            const row: u64 = @intCast(id);
+            const weight: calls.Call = .{ .ask = false, .fd = tab.fd_w, .at = tab.base_w + row * 4, .bytes = 4 };
+            const scale: calls.Call = .{ .ask = true, .fd = tab.fd_s, .at = tab.base_s + row, .bytes = 1 };
+            var at: [2]?usize = @splat(null);
+            for (made, 0..) |c, k| {
+                if (std.meta.eql(c, scale)) at[0] = k;
+                if (std.meta.eql(c, weight)) at[1] = k;
+            }
+            try std.testing.expect(at[1] != null and (at[0] != null) == on);
+            if (on) try std.testing.expect(at[0].? < at[1].?);
+        }
+    }
+    // the direct reads ask for nothing
+    calls.n.store(0, .release);
+    try pool.gatherDirect(tab, &ids, &w, &s);
+    for (calls.list[0..calls.n.load(.acquire)]) |c| try std.testing.expect(!c.ask);
     try std.testing.expectError(error.ReadFailed, pool.gather(tab, &.{6}, w[0..4], s[0..1]));
 }
