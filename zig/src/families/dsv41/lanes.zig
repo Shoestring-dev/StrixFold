@@ -46,8 +46,15 @@ pub const image_piece = 32 << 10;
 
 /// A request's image span rows, all its pictures together.
 pub fn spanRows(images: []const lanes.stream.Image) usize {
+    return spanRowsPast(images, 0);
+}
+
+/// A request's image span rows past a resumed prefix (`start`: 0 when fresh).
+pub fn spanRowsPast(images: []const lanes.stream.Image, start: usize) usize {
     var n: usize = 0;
-    for (images) |img| n += img.tokens;
+    for (images) |img| if (fill_spans.pastResume(img.at, img.tokens, start)) {
+        n += img.tokens;
+    };
     return n;
 }
 
@@ -65,6 +72,8 @@ test "a request's image rows are capped at the rows both HIP ranks reserved" {
     try std.testing.expect(!imageRowsFit(4096, spanRows(&over)));
     try std.testing.expect(imageRowsFit(32768, 32768) and !imageRowsFit(32768, 32769));
     try std.testing.expect(imageRowsFit(null, spanRows(&over)) and imageRowsFit(null, 1 << 20));
+    try std.testing.expectEqual(@as(usize, 2049), spanRowsPast(&over, 2048));
+    try std.testing.expect(imageRowsFit(4096, spanRowsPast(&over, 2048)));
 }
 
 /// Empties rank 1's host copy of a prompt's image rows: kept up to `keep` bytes (the default cap's), freed past it.
@@ -833,6 +842,7 @@ pub const Lanes = struct {
     vocab: ?*const grammar.Vocab = null,
     /// sf-disk's tier on this rank (attachDisk; null: off).
     disk: ?*disk_mod.Disk = null,
+    image_rows_cap: ?usize = null, // test override for m.imageRowsCap() when gpu.backend != .hip
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
@@ -1008,7 +1018,6 @@ pub const Lanes = struct {
         if (len == 0) return error.EmptyPrompt;
         // one stream's context (its extent goes anywhere in the pool by placement)
         if (len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return error.PromptTooLong;
-        if (!imageRowsFit(m.imageRowsCap(), spanRows(s.images))) return error.TooManyImageRows;
         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
         if (self.streams.fetchRemove(s)) |old| {
             self.used[old.value.slot] = false;
@@ -1065,7 +1074,14 @@ pub const Lanes = struct {
             if (disk_k > 0) kept = null; // (left kept in memory: not failed)
         };
         errdefer if (self.passDisk()) |d| d.endPass(); // (the pass's end: closeFill)
-        const placed: Resume = if (kept) |sn| try self.placeResume(taken[0..nt], size, sn, key, s.cache_spans) else blk: {
+        const cap = self.image_rows_cap orelse m.imageRowsCap();
+        // check before placement so a refused request never evicts another chat's kept state
+        const best_resume: usize = if (kept) |sn| sn.at else if (disk_k > 0) @as(usize, disk_k) * model.chunk_rows else 0;
+        if (!imageRowsFit(cap, spanRowsPast(s.images, best_resume))) return error.TooManyImageRows;
+        // if placeResume drops `kept`, the pass falls back to disk (<= kept.at) or 0; check that before evicting
+        const fallback_k: u32 = if (kept != null and s.images.len > 0) (if (self.passDisk()) |d| if (!d.off and keyed) diskLongest(d, len, m.cfg.window, 0) else 0 else 0) else 0;
+        const fallback_fits = s.images.len == 0 or imageRowsFit(cap, spanRowsPast(s.images, @as(usize, fallback_k) * model.chunk_rows));
+        const placed: Resume = if (kept) |sn| try self.placeResume(taken[0..nt], size, sn, key, s.cache_spans, fallback_fits) else blk: {
             const b = try self.placeKept(taken[0..nt], size, null);
             self.staleOver(b, b + size, null); // the rows this stream writes are no kept state's
             break :blk .{ .base = b, .kept = null };
@@ -1078,9 +1094,10 @@ pub const Lanes = struct {
             why = placed.why;
             // or from sf-disk's state, as long as the kept one or shorter (the ask above wanted a longer one)
             if (self.passDisk()) |d| if (!d.off and keyed) {
-                disk_k = diskLongest(d, len, m.cfg.window, 0);
+                disk_k = if (s.images.len > 0) fallback_k else diskLongest(d, len, m.cfg.window, 0);
             };
         }
+        // kept.at and fallback_k were already checked above; only a failed diskResume can still drop start to 0
         kept = placed.kept;
         if (self.peer != null) {
             var rb: [192]u8 = undefined;
@@ -1151,6 +1168,7 @@ pub const Lanes = struct {
             try fill_spans.rowSpans(gpa, s.images, start, &spans);
             var need: usize = 0;
             for (spans.items) |sp| need += sp.len;
+            if (!imageRowsFit(cap, need)) return error.TooManyImageRows;
             try rows.ensureTotalCapacityPrecise(gpa, need * row_bytes); // the pass's rows exactly, no doubling
             for (s.images, 0..) |img, k| {
                 if (!fill_spans.pastResume(img.at, img.tokens, start)) continue;
@@ -1661,7 +1679,7 @@ pub const Lanes = struct {
     }
 
     /// Where a prompt that resumes the kept state `sn` goes, decided before anything goes stale.
-    fn placeResume(self: *Lanes, live: []const [2]usize, size: usize, sn: *Snap, key: []const u32, spans: []const image_key.KeySpan) !Resume {
+    fn placeResume(self: *Lanes, live: []const [2]usize, size: usize, sn: *Snap, key: []const u32, spans: []const image_key.KeySpan, fallback_fits: bool) !Resume {
         const gpa = self.gpa;
         const past = sn.base + size > self.m.pool_cap;
         const held = clashes(live, sn.base, sn.base + size);
@@ -1682,6 +1700,7 @@ pub const Lanes = struct {
         }
         if (moved and !movable) {
             if (self.held != null) return error.KeptStateLost; // a cut-in waits for the paused pass: nothing goes stale
+            if (!fallback_fits) return error.TooManyImageRows; // fallback without `sn` exceeds cap: leave kept states intact
             // the extent leaves the pool, or the wait ran out: the source goes stale first (before 0.1: it last)
             noteStale(sn, "its prompt's extent fits neither in place nor beside it; the prompt runs from 0 or from a state on disk");
             sn.stale = true;
@@ -3072,13 +3091,13 @@ test "a state inside a reply: on the next turn's path by its ids; a turn without
     var reply: Snap = .{ .id = 2, .at = 4 * c, .base = 0, .end = 5 * c, .path = path, .reply = true, .buf = undefined };
     for ([_]*Snap{ &history, &reply }) |sn| try ln.snaps.append(gpa, sn);
     // the next turn resumes it in place, and the history's state stays
-    const on = try ln.placeResume(&.{}, 8 * c, &reply, turn, &spans);
+    const on = try ln.placeResume(&.{}, 8 * c, &reply, turn, &spans, true);
     try std.testing.expect(!on.moved and on.base == 0 and !reply.stale and !history.stale);
     // a new try without the reply resumes the history in place: no copy, the reply's state stale
     const retry = try gpa.dupe(u32, turn);
     defer gpa.free(retry);
     for (retry[len..]) |*t| t.* +%= 7;
-    const off = try ln.placeResume(&.{}, 8 * c, &history, retry, &spans);
+    const off = try ln.placeResume(&.{}, 8 * c, &history, retry, &spans, true);
     try std.testing.expect(!off.moved and off.base == 0 and !history.stale and reply.stale);
 }
 
@@ -3146,7 +3165,7 @@ test "a resume whose move cannot fit beside its own rows runs in place and stale
     var sibling: Snap = .{ .id = 3, .at = 1_028_096, .base = at, .end = at + 1_036_288, .path = 9, .buf = undefined };
     var source: Snap = .{ .id = 4, .at = 1_026_048, .base = at, .end = at + 1_036_288, .path = pathKey(key[0..1_026_048], &.{}), .buf = undefined };
     for ([_]*Snap{ &other_cut, &other, &sibling, &source }) |sn| try ln.snaps.append(gpa, sn);
-    const r = try ln.placeResume(&.{}, 1_036_288, &source, key, &.{});
+    const r = try ln.placeResume(&.{}, 1_036_288, &source, key, &.{}, true);
     try std.testing.expectEqual(at, r.base);
     try std.testing.expectEqual(@as(?*Snap, &source), r.kept);
     try std.testing.expect(!r.moved and !source.stale);
@@ -3174,7 +3193,7 @@ test "a resume from a shared cut with room after one eviction moves; the other c
     var history: Snap = .{ .id = 3, .at = 5 * c, .base = 0, .end = 8 * c, .path = pathKey(first[0 .. 5 * c], &.{}), .buf = undefined };
     for ([_]*Snap{ &third, &cut, &history }) |sn| try ln.snaps.append(gpa, sn);
     // the second conversation resumes the cut: in place would stale the history; a move fits once the third gives room
-    const r = try ln.placeResume(&.{}, 8 * c, &cut, second, &.{});
+    const r = try ln.placeResume(&.{}, 8 * c, &cut, second, &.{}, true);
     try std.testing.expectEqual(@as(usize, 8 * c), r.base);
     try std.testing.expect(r.moved and r.kept == &cut);
     try std.testing.expect(third.stale and !cut.stale and !history.stale);
@@ -3194,7 +3213,7 @@ test "a resume whose extent leaves the pool and cannot move: its source goes sta
     var other: Snap = .{ .id = 1, .at = 2 * c, .base = 13 * c, .end = 15 * c, .path = 5, .buf = undefined };
     var source: Snap = .{ .id = 2, .at = 4 * c, .base = 6 * c, .end = 12 * c, .path = pathKey(key[0 .. 4 * c], &.{}), .buf = undefined };
     for ([_]*Snap{ &other, &source }) |sn| try ln.snaps.append(gpa, sn);
-    const r = try ln.placeResume(&.{}, 11 * c, &source, key, &.{});
+    const r = try ln.placeResume(&.{}, 11 * c, &source, key, &.{}, true);
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base); // placed as a new request, clear of the other state
     try std.testing.expect(!other.stale);
@@ -3258,12 +3277,12 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
     try ln.snaps.append(gpa, &source);
     const live = [_][2]usize{.{ 6 * c, 9 * c }};
-    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
-    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}, true));
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}, true));
     try std.testing.expect(!source.stale and source.wanted != 0);
     // the wait ran out: the source goes stale, the request is placed as a new one
     source.wanted = m.now() - held_wait_ns - 1;
-    const r = try ln.placeResume(&live, 6 * c, &source, key, &.{});
+    const r = try ln.placeResume(&live, 6 * c, &source, key, &.{}, true);
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base);
 }
@@ -4149,4 +4168,66 @@ fn failedPairThenServe() noreturn {
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {
     try std.testing.expectEqual(@as(?u8, pair_exit.code), try pair_exit.statusUnderHeldFini(failedPairThenServe, 5000));
+}
+
+test "fillStart refuses TooManyImageRows before placement without evicting another chat's kept state" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.context_cap = 2 * model.chunk_rows;
+    m.eng.round_rows = 4;
+    m.streams = 1;
+    m.image_rows = 4;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .image_rows_cap = 4 };
+    defer {
+        ln.snaps.clearRetainingCapacity();
+        ln.deinit();
+    }
+    var other: Snap = .{ .id = 1, .at = model.chunk_rows, .base = 0, .end = 2 * model.chunk_rows, .buf = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    try ln.snaps.append(gpa, &other);
+    const prompt = [_]u32{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    const imgs = [_]lanes.stream.Image{.{ .at = 0, .tokens = 5, .bytes = "" }};
+    var s = try lanes.Stream.init(gpa, .{ .id = "over", .prompt = &prompt, .max_new = 4, .images = &imgs });
+    defer s.deinit(gpa);
+    try std.testing.expectError(error.TooManyImageRows, ln.fillStart(&s));
+    try std.testing.expect(!other.stale);
+    try std.testing.expectEqual(@as(usize, 0), ln.streams.count());
+}
+
+test "fillStart refuses TooManyImageRows when placeResume would drop kept state and fallback exceeds cap" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    var m: Model = undefined;
+    m.context_cap = 12 * c;
+    m.pool_cap = 12 * c;
+    m.cfg.window = 4;
+    m.eng.round_rows = 4;
+    m.streams = 1;
+    m.image_rows = 4;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .image_rows_cap = 4 };
+    defer {
+        ln.snaps.clearRetainingCapacity();
+        ln.deinit();
+    }
+    var other: Snap = .{ .id = 1, .at = 4 * c, .base = 0, .end = 4 * c, .buf = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    var source: Snap = .{ .id = 2, .at = 4 * c, .base = 4 * c, .end = 8 * c, .buf = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    try ln.snaps.appendSlice(gpa, &.{ &other, &source });
+    const prompt = try gpa.alloc(u32, 5 * c);
+    defer gpa.free(prompt);
+    @memset(prompt, 1);
+    const imgs = [_]lanes.stream.Image{
+        .{ .at = 0, .tokens = 4, .bytes = "" },
+        .{ .at = @intCast(4 * c), .tokens = 3, .bytes = "" },
+    };
+    const spans = [_]image_key.KeySpan{
+        .{ .at = 0, .len = 4, .digest = @splat(1) },
+        .{ .at = @intCast(4 * c), .len = 3, .digest = @splat(2) },
+    };
+    var s = try lanes.Stream.init(gpa, .{ .id = "fallback-over", .prompt = prompt, .max_new = 4 * c, .images = &imgs });
+    defer s.deinit(gpa);
+    s.reuse.saved = &source;
+    s.cache_key = prompt;
+    s.cache_spans = &spans;
+    try std.testing.expectError(error.TooManyImageRows, ln.fillStart(&s));
+    try std.testing.expect(!source.stale and !other.stale);
+    try std.testing.expectEqual(@as(usize, 0), ln.streams.count());
 }
