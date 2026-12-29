@@ -27,7 +27,7 @@ fn model() !Config {
 
 // The served HIP geometry: six rows/stream, sixteen per shared round, eight streams,
 // five held proposals. This remains a host fake: it has no HIP tap rings or peer wire.
-fn servedModel() !Config {
+pub fn servedModel() !Config {
     const ms = [_]f64{ 36.06, 43.76, 50.38, 56.29, 59.52, 61.52, 66.27, 71.02, 75.77, 80.52, 85.27, 90.02, 94.77, 99.52, 104.27, 109.02 };
     var costs: [16]@import("config.zig").Cost = undefined;
     for (&costs, ms, 1..) |*c, value, width| c.* = .{ .width = @intCast(width), .ms = value };
