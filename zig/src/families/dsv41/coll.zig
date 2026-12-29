@@ -144,6 +144,8 @@ pub const Coll = struct {
         gather_end_add2_bf16: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, count: usize) Error!bool = null,
         gather_end_hc_post: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: usize, d: usize) Error!bool = null,
         gather_end_hc_mix_part: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize) Error!bool = null,
+        /// The next sublayer's input row alone (tri_hc.late_rows): the post, the collapse and the norm, no mixes.
+        gather_end_hc_row: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, norm: u64, out: u64, eps: f32, rows: usize, d: usize) Error!bool = null,
         gather_end_head_rows: ?*const fn (ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) Error!bool = null,
         /// Optional COLL_DTYPE=bf16 endpoint (device-proxy transports only): stages `count` fp32 elements rounded to
         /// bf16 into a slot (halving wire bytes) and rounds own in place to f32(bf16); finished by gatherEnd or
@@ -254,6 +256,11 @@ pub const Coll = struct {
         return c.timer == null and c.world == 2 and (c.vtable.gather_end_add2_bf16 != null or c.vtable.gather_end_hc_post != null or c.vtable.gather_end_hc_mix_part != null or c.vtable.gather_end_head_rows != null);
     }
 
+    /// Whether the transport can end a gather in the next input row (gatherEndHcRow).
+    pub fn canHcRow(c: Coll) bool {
+        return c.canFold() and c.vtable.gather_end_hc_row != null;
+    }
+
     pub fn canBf16(c: Coll) bool {
         return c.world == 2 and c.vtable.gather_begin_bf16 != null;
     }
@@ -295,6 +302,14 @@ pub const Coll = struct {
         if (p.ticket != null or c.timer != null) return false;
         const f = c.vtable.gather_end_hc_mix_part orelse return false;
         return f(c.ptr, stream, own, h_in, h_out, post, comb, fn_w, part, rows, d);
+    }
+
+    /// Folds gatherEnd + the post + the collapse and norm when supported; else returns false, `p` still pending.
+    pub fn gatherEndHcRow(c: Coll, p: Pending, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, norm: u64, out: u64, eps: f32, rows: usize, d: usize, stream: gpu.Stream) Error!bool {
+        // Opaque bulk tickets finish through gather_finish, never the device-proxy slot.
+        if (p.ticket != null or c.timer != null) return false;
+        const f = c.vtable.gather_end_hc_row orelse return false;
+        return f(c.ptr, stream, own, h_in, h_out, post, comb, pre_in, norm, out, eps, rows, d);
     }
 
     /// Folds gatherEnd + 2x copyRows head transpose when supported; returns false (leaving `p` pending) otherwise.

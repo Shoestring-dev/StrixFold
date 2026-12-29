@@ -137,6 +137,14 @@ serve_load() {
   case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
   COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-}
   case "$COLL_FOLD_HCPRE2" in ""|0|1) ;; *) die "COLL_FOLD_HCPRE2 must be empty, 0 or 1, not $COLL_FOLD_HCPRE2";; esac
+  COLL_FOLD_LATE=${COLL_FOLD_LATE:-0}
+  [[ $COLL_FOLD_LATE =~ ^(0|[1-9][0-9]?)$ ]] && [ "$COLL_FOLD_LATE" -le 64 ] || die "COLL_FOLD_LATE must be 0 or a row count from 1 to 64, not $COLL_FOLD_LATE"
+  if [ "$COLL_FOLD_LATE" != 0 ]; then
+    [ "$HC_INLINE" = 1 ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs HC_INLINE=1"
+    [ "$COLL_FOLD_HCPRE2" != 0 ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_FOLD_HCPRE2 empty or 1"
+    case "${COLL_TIME:-}" in ""|0) ;; *) die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_TIME empty or 0 (rank 0 alone would time its gathers, and a timed one is not folded)";; esac
+    [ "$COLL_KIND" != host ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_KIND=proxy or TRANSPORT=rdma"
+  fi
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -358,6 +366,8 @@ serve_env() {
   [ -n "${HEAD_ARGMAX:-}" ] && SERVE_ENV+=(TF_DS_HEAD_ARGMAX="$HEAD_ARGMAX")
   if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
   [ -n "${COLL_FOLD_HCPRE2:-}" ] && SERVE_ENV+=(TF_DS_COLL_FOLD_HCPRE2="$COLL_FOLD_HCPRE2")
+  # the least rows whose mixes leave their coefficients to the next gather, both ranks alike; nothing at all when off
+  if [ "$COLL_FOLD_LATE" != 0 ]; then SERVE_ENV+=(TF_COLL_FOLD_LATE="$COLL_FOLD_LATE"); fi
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's
