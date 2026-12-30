@@ -25,7 +25,7 @@ pub fn ports() u16 {
 }
 
 /// Fewer cores than the two ranks' ten threads that wait.
-fn few() bool {
+pub fn few() bool {
     return (std.Thread.getCpuCount() catch 1) < 12;
 }
 

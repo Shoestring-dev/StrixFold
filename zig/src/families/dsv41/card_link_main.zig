@@ -4,6 +4,8 @@ const slab = @import("card/slab.zig");
 const net = @import("link.zig");
 const core = @import("card/link_core.zig");
 const play = @import("card/link_play.zig");
+const fill = @import("card/fill_slab.zig");
+const fill_play = @import("card/fill_play.zig");
 const linux = std.os.linux;
 const us = std.time.ns_per_us;
 
@@ -18,10 +20,11 @@ const Args = struct {
     sets: usize = 1,
     play_cpu: ?u16 = null,
     rounds: usize = 300,
+    chunks: usize = 0,
 };
 
 fn usage() u8 {
-    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:S,R,S2,R2..]] [--play-cpu N] [--rounds N]\n", .{});
+    std.debug.print("usage: tf-dsv41-card-link loopback|rank0|rank1 [--ip A] [--ip2 B] [--port P] [--cpus S,R[,S2,R2][:S,R,S2,R2..]] [--play-cpu N] [--rounds N] [--chunks N]\n", .{});
     return 2;
 }
 
@@ -45,6 +48,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.play_cpu = try std.fmt.parseInt(u16, v, 10);
         } else if (std.mem.eql(u8, k, "--rounds")) {
             o.rounds = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, k, "--chunks")) {
+            o.chunks = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, k, "--cpus")) {
             var sets = std.mem.splitScalar(u8, v, ':');
             o.sets = 0;
@@ -55,7 +60,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
         } else return usage();
     }
-    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null) or (o.sets > 1 and o.ip2 == null)) return usage();
+    if (i != argv.len or (o.rank == null) != (o.ip == null) or (o.rank == null and o.ip2 != null) or (o.sets > 1 and o.ip2 == null) or (o.chunks > 0 and o.rank != null and o.ip2 == null)) return usage();
     if (o.rank) |r| {
         try run(init.io, r, &o, null);
         return 0;
@@ -102,6 +107,7 @@ fn run(io: std.Io, rank: u32, o: *const Args, clock: ?*play.Clock) !void {
     }
     const gpa = std.heap.c_allocator;
     const t0 = core.monotonicNs();
+    if (o.chunks > 0) return runChunks(io, gpa, rank, o);
     for (0..o.sets) |set| try runSet(io, gpa, rank, o, set, clock);
     std.debug.print("rank {d}: {d} ms in all\n", .{ rank, (core.monotonicNs() - t0) / std.time.ns_per_ms });
 }
@@ -183,6 +189,56 @@ fn runSet(io: std.Io, gpa: std.mem.Allocator, rank: u32, o: *const Args, set: us
     std.debug.print(" us\n", .{});
 }
 
+/// Prompt chunks on both cables, on the first set of cores.
+fn runChunks(io: std.Io, gpa: std.mem.Allocator, rank: u32, o: *const Args) !void {
+    const home: [4]u8 = .{ 127, 0, 0, 1 };
+    const mem = try slab.Slab.map(); // (the process' end unmaps both)
+    mem.init(rank, 10 * std.time.ns_per_s);
+    const chunks = try fill.Fill.map(rank);
+    chunks.init(rank, 10 * std.time.ns_per_s);
+    const l = try core.Core.open(gpa, io, mem, .{
+        .rank = rank,
+        .ip = o.ip orelse home,
+        .ip2 = if (o.rank == null) home else o.ip2,
+        .port = o.port,
+        .progress_ns = 2 * std.time.ns_per_s,
+        .cpus = o.cpus[0][if (o.rank == null) 4 * rank else 0..][0..4].*,
+        .identity = try std.fmt.allocPrint(gpa, "bench=4 chunks={d}", .{o.chunks}),
+    });
+    defer l.close();
+    try l.attach(chunks.s);
+    const e: fill_play.End = .{ .mem = chunks, .link = l };
+    var epoch: u32 = 0;
+    const took = try gpa.alloc(u64, o.chunks);
+    for ([_]usize{ 1024, 1500, 2048 }) |rows| for ([_]enum { checked, played, flood }{ .checked, .played, .flood }) |what| {
+        const n = if (what == .checked) 1 else o.chunks;
+        const x = fill_play.shape(1, rows, 128);
+        for (took[0..n]) |*ns| {
+            epoch += 1;
+            var y = x;
+            y.epoch = epoch;
+            try play.meet(rank, .{ .mem = mem, .link = l });
+            const t0 = core.monotonicNs();
+            if (what == .flood) {
+                ns.* = try fill_play.flood(rank, e, &y);
+            } else {
+                try fill_play.chunk(rank, e, &y, .{ .check = what == .checked });
+                ns.* = core.monotonicNs() - t0;
+            }
+        }
+        if (rank == 1) continue;
+        std.mem.sort(u64, took[0..n], {}, std.sort.asc(u64));
+        const ns: f64 = @floatFromInt(took[n / 2]);
+        const out: f64 = @floatFromInt(fill_play.sent(&x, 0, 0, 1, std.math.maxInt(u16)));
+        const back: f64 = @floatFromInt(fill_play.sent(&x, 1, 0, 1, std.math.maxInt(u16)));
+        std.debug.print("{d} rows, {s}: {d} chunk(s), median {d:.1} ms, {d:.2} ms a layer; {d:.2} GB/s out, {d:.2} back\n", .{ rows, switch (what) {
+            .checked => "every byte checked",
+            .played => "no work, flags in order",
+            .flood => "every flag up at once",
+        }, n, ns / 1e6, ns / 1e6 / fill.layers, out / ns, back / ns });
+    };
+}
+
 fn show(l: anytype) void {
     const v = l.items;
     if (v.len == 0) return std.debug.print(" -", .{});
@@ -196,4 +252,5 @@ fn micros(ns: u64) f64 {
 
 test {
     _ = @import("card/link_test.zig");
+    _ = @import("card/link_fill_test.zig");
 }
