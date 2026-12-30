@@ -122,6 +122,8 @@ test {
     refAll(card_fill);
     refAll(card_state);
     _ = @import("card/state_test.zig");
+    refAll(@import("card/fill_state.zig"));
+    _ = @import("card/fill_state_test.zig");
     refAll(markov_tokens);
     refAll(draft);
     refAll(scheduler_costs);

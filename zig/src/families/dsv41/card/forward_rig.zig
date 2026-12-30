@@ -164,6 +164,7 @@ pub const Rig = struct {
             .embed = r.embed,
         } };
         m.card = &r.j;
+        m.card_fill = null;
         try r.openEngram(a);
     }
 

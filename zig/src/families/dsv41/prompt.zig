@@ -2201,6 +2201,12 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     return true;
 }
 
+/// replayCut's kv-source update alone, for ch.n rows from ch.start whose x came from the card (card/fill.zig).
+pub fn cutKeyStore(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize) !void {
+    if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
+    try kvSourceUpdate(e, ch, cs, sh, li, false);
+}
+
 /// DSpark tap j (_forward_k at a tap layer): a pending MoE gather posted into the streams first (hc_post, not fused),
 /// then h.to(fp32).mean(1).to(bf16) into tap j's rows.
 pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {

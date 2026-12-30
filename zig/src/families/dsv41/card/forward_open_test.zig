@@ -2,6 +2,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const api = @import("api.zig");
+const fill = @import("fill_api.zig");
 const forward = @import("forward.zig");
 const prompt = @import("../prompt.zig");
 const model = @import("../model.zig");
@@ -42,6 +43,27 @@ test "a rank that waits for the other to open waits longer than a card's start m
     for ([_]u64{ 1, 20, 600 }) |s| try t.expect(forward.openWaitS(s * std.time.ns_per_s) > api.card_start_s + 2 * s);
 }
 
+test "TF_DS_CARD_PREFILL: off by default, needs the card, and is in the plan of both ranks" {
+    const names = [_][*:0]const u8{ "TF_DS_CARD", "TF_DS_CARD_PREFILL" };
+    defer for (names) |n| {
+        _ = c_env.unsetenv(n);
+    };
+    var pb: [40]u8 = undefined;
+    for ([_]struct { [*:0]const u8, [*:0]const u8, ?[]const u8 }{
+        .{ "0", "0", "" },
+        .{ "0", "1", null },
+        .{ "", "1", null },
+        .{ "1", "", " card=1 card_port=29652" },
+        .{ "1", "0", " card=1 card_port=29652" },
+        .{ "1", "1", " card=1 card_port=29652 card_prefill=1" },
+        .{ "1", "2", null },
+    }) |x| {
+        for (names, [_][*:0]const u8{ x[0], x[1] }) |n, v| _ = c_env.setenv(n, v, 1);
+        const got = forward.settings(29620);
+        if (x[2]) |want| try t.expectEqualStrings(want, forward.Settings.plan(try got, &pb)) else try t.expectError(error.BadSetting, got);
+    }
+}
+
 test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes the start scripts' names" {
     const names = [_][*:0]const u8{ "TF_DS_CARD", "TF_DS_CARD_PORT", "TF_DS_CARD_SEND_CPU", "TF_DS_CARD_RECV_CPU", "TF_DS_CARD_SEND_CPU2", "TF_DS_CARD_RECV_CPU2", "TF_DS_CARD_LIB", "TF_DS_CARD_WEIGHTS" };
     defer for (names) |n| {
@@ -52,7 +74,7 @@ test "TF_DS_CARD: off reads nothing else and says nothing in the plan; on takes 
         if (v) |x| _ = c_env.setenv("TF_DS_CARD", x, 1);
         try t.expectEqual(null, try forward.settings(29620));
     }
-    var pb: [32]u8 = undefined;
+    var pb: [40]u8 = undefined;
     try t.expectEqualStrings("", forward.Settings.plan(null, &pb));
     _ = c_env.setenv("TF_DS_CARD", "yes", 1);
     try t.expectError(error.BadSetting, forward.settings(29620));
@@ -78,6 +100,13 @@ fn noCard(_: std.mem.Allocator, _: std.Io, _: api.Slab, _: *const api.CardOption
     return error.NoCard;
 }
 fn noLink(_: std.mem.Allocator, _: std.Io, _: api.Slab, _: *const api.LinkOptions) anyerror!api.Link {
+    return error.NoCard;
+}
+
+fn noFillCard(_: std.mem.Allocator, _: std.Io, _: api.Card, _: fill.Fill) anyerror!fill.Card {
+    return error.NoCard;
+}
+fn noFillLink(_: api.Link, _: fill.Fill) anyerror!fill.Link {
     return error.NoCard;
 }
 
@@ -137,6 +166,24 @@ test "a start with the card on is refused beside whatever needs the iGPUs' own r
         try forward.conflicts(&m, &second); // (rank 0's alone)
         @field(m.card_set.?, n) = was;
     }
+    // prompt chunks on the card have a list of their own, which is not read without them
+    m.index_rows = .check;
+    m.prefill_chunk = 4096;
+    try forward.conflicts(&m, &good);
+    m.card_set.?.prefill = true;
+    try Bad.is(&m, good);
+    m.index_rows = .off;
+    try Bad.is(&m, good);
+    m.prefill_chunk = 2048;
+    try Bad.is(&m, good); // (a build without them)
+    var both = good;
+    both.open_fill_card = noFillCard;
+    both.open_fill_link = noFillLink;
+    try forward.conflicts(&m, &both);
+    try Bad.is(&m, second);
+    second.open_fill_link = noFillLink;
+    try forward.conflicts(&m, &second);
+    m.card_set.?.prefill = false;
     prompt.replay_floor = false;
     try Bad.is(&m, good);
     m.card_set = null; // off: the same settings are nobody's business

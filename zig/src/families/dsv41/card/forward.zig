@@ -213,11 +213,13 @@ pub const Settings = struct {
     recv_cpu2: u16,
     lib: ?[:0]const u8,
     weights: ?[]const u8,
+    /// TF_DS_CARD_PREFILL=1: prompt chunks' layers 0 to 19 on the card too (fill_api.zig).
+    prefill: bool = false,
 
-    /// The handshake's plan text: ranks that differ refuse each other. card=, not the port, keeps states on disk apart.
-    pub fn plan(x: ?Settings, buf: *[32]u8) []const u8 {
+    /// The handshake's plan text: ranks that differ refuse each other. All but the port keeps states on disk apart.
+    pub fn plan(x: ?Settings, buf: *[40]u8) []const u8 {
         const s = x orelse return "";
-        return std.fmt.bufPrint(buf, " card=1 card_port={d}", .{s.port}) catch unreachable;
+        return std.fmt.bufPrint(buf, " card=1 card_port={d}{s}", .{ s.port, if (s.prefill) " card_prefill=1" else "" }) catch unreachable;
     }
 };
 
@@ -237,14 +239,15 @@ fn number(name: [:0]const u8) !?u16 {
     return std.fmt.parseInt(u16, v, 10) catch refused("{s} is not a number this takes: {s}", .{ name, v });
 }
 
-fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
+pub fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
     std.log.warn("dsv41: CARD=1: " ++ fmt, args);
     return error.BadSetting;
 }
 
-/// TF_DS_CARD: null when unset, empty or 0, and then nothing else is read.
+/// TF_DS_CARD: null when unset, empty or 0, and then only TF_DS_CARD_PREFILL is read, which needs it.
 pub fn settings(control_port: u16) !?Settings {
-    if (!try flag("TF_DS_CARD")) return null;
+    const prefill = try flag("TF_DS_CARD_PREFILL");
+    if (!try flag("TF_DS_CARD")) return if (prefill) refused("TF_DS_CARD_PREFILL=1 needs TF_DS_CARD=1", .{}) else null;
     return .{
         .port = try number("TF_DS_CARD_PORT") orelse control_port +| 32,
         .send_cpu = try number("TF_DS_CARD_SEND_CPU") orelse 2,
@@ -253,6 +256,7 @@ pub fn settings(control_port: u16) !?Settings {
         .recv_cpu2 = try number("TF_DS_CARD_RECV_CPU2") orelse 5,
         .lib = env("TF_DS_CARD_LIB"),
         .weights = env("TF_DS_CARD_WEIGHTS"),
+        .prefill = prefill,
     };
 }
 
@@ -273,6 +277,7 @@ pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!voi
         .{ o.phase_timer, "a profile by phase" },
     };
     for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
+    if (x.prefill) try @import("fill_conflicts.zig").check(m, o);
     if (o.open_link == null) return refused("this build has no card link", .{});
     if (o.engram_dir == null) return refused("both ranks need the Engram tables (TF_DS_ENGRAM, --engram)", .{});
     if (m.context_cap > glue.index_n_max) return refused("a context of at most {d} positions, not {d}", .{ glue.index_n_max, m.context_cap });
