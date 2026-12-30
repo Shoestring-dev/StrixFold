@@ -300,6 +300,15 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     const card_step = b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)");
     card_step.dependOn(&slab_tests.step);
     step.dependOn(&slab_tests.step);
+    // Linux only, as the card is: futexes, sendmsg, TCP options
+    if (host.result.os.tag == .linux) {
+        // the ranks' second connection over loopback, and its benchmark for two nodes
+        const link = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card_link_main.zig"), .target = host, .optimize = .safe, .link_libc = true });
+        const link_tests = b.addRunArtifact(b.addTest(.{ .root_module = link }));
+        card_step.dependOn(&link_tests.step);
+        step.dependOn(&link_tests.step);
+        b.step("dsv41-card-link", "tf-dsv41-card-link into zig-out/bin: the card link's checks and times, loopback or two nodes (no GPU)").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-link", .root_module = link }), .{}).step);
+    }
     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
     cli.addImport("cuda", cuda);
     cli.addImport("core", mods.core);
