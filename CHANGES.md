@@ -43,6 +43,7 @@ This covers `main` up to 21 December 2026. Rows without a name are ours. "Off" m
 | **Server** | | |
 | The thinking loop guard, from `serve.conf` and for longer cycles | `LOOP_GUARD` | [#16](https://github.com/Shoestring-dev/StrixFold/pull/16), [#17](https://github.com/Shoestring-dev/StrixFold/pull/17) dturini12 |
 | A `response_format` schema shown in the prompt | `SCHEMA_PROMPT`, off | [#67](https://github.com/Shoestring-dev/StrixFold/pull/67) dturini12 |
+| Tool calls sent as they are written | `STREAM_CALLS`, off | |
 | Prompt cache and disk counters on `/metrics` | | [#87](https://github.com/Shoestring-dev/StrixFold/pull/87) jabata |
 | A UTC time on each log line | `LOG_TIME`, off | [#76](https://github.com/Shoestring-dev/StrixFold/pull/76) dturini12 |
 | **Set-up** | | |

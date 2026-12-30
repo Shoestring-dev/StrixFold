@@ -6,6 +6,7 @@ const errors = @import("errors.zig");
 const fields_mod = @import("fields.zig");
 const reply_text = @import("reply_text.zig");
 const reply_dsv41 = @import("reply_dsv41.zig");
+const reply_dsv41_stream = @import("reply_dsv41_stream.zig");
 const tool_stream = @import("tool_stream.zig");
 const tool_parse = @import("tool_parse.zig");
 const prompt_mod = @import("prompt.zig");
@@ -28,6 +29,8 @@ pub const Input = struct {
     tools: []const Value = &.{},
     /// false (``tool_choice`` "none"): a DeepSeek-V4.1 calls block is text; other dialects read calls only with tools.
     calls: bool = true,
+    /// ``parallel_tool_calls: false``: the reply keeps one call, so none is sent before the reply has ended.
+    one_call: bool = false,
     prompt: ?Prompt = null,
     max_tokens: ?i64 = null,
     temperature: f64 = 0,
@@ -300,6 +303,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
         if (sink != null and input.tools.len > 0 and srv.dialect != .deepseek_v41) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
+        if (sink != null and input.tools.len > 0 and srv.config.dsv41_stream_calls and srv.dialect == .deepseek_v41 and input.calls and !input.one_call) gen.live = .init(a, gen.thinking);
         gen.loop(gone) catch |e| break :blk e;
         break :blk gen.finish(cx, prepared.prompt_len, received, submitted, thinking, effort, prepared.sampled, prepared.drafts);
     };
@@ -373,6 +377,7 @@ const Generation = struct {
     tools: []const Value,
     read_calls: bool = true, // Input.calls
     calls: ?tool_stream.Streamer = null,
+    live: ?reply_dsv41_stream.Streamer = null, // V4.1's calls as they are written (Config.dsv41_stream_calls)
     collected: std.ArrayList(u32) = .empty,
     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
     visible: reply_text.Incremental = .{},
@@ -444,7 +449,8 @@ const Generation = struct {
             // the official reading's prefix: reasoning and content, the calls only when the reply ends (finish)
             const v = if (g.read_calls) reply_dsv41.shown(text, g.thinking) else reply_dsv41.prose(text, g.thinking, false);
             try g.showUpTo(sink, &g.streamed_reasoning, v.reasoning, "reasoning_content");
-            return g.showUpTo(sink, &g.streamed, v.content, null);
+            try g.showUpTo(sink, &g.streamed, v.content, null);
+            return g.sendCalls(sink, try g.callDeltas(text));
         }
         var answer = text;
         if (g.thinking) {
@@ -477,6 +483,17 @@ const Generation = struct {
         if (piece.len == 0) return;
         try shown.set(g.a, now, piece);
         try g.emit(sink, if (key) |k| try deltaOf(g.a, k, piece) else .{ .string = piece });
+    }
+
+    /// What `text`, the reply so far, adds to the calls sent as they are written; nothing when they wait for its end.
+    fn callDeltas(g: *Generation, text: []const u8) Allocator.Error![]const Value {
+        var out: std.ArrayList(Value) = .empty;
+        if (g.live) |*s| try s.feed(text, &out);
+        return out.items;
+    }
+
+    fn sendCalls(g: *Generation, sink: Sink, deltas: []const Value) Failure!void {
+        for (deltas) |d| try g.emit(sink, d);
     }
 
     fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
@@ -579,17 +596,23 @@ const Generation = struct {
         var content: []const u8 = text;
         var reasoning: ?[]const u8 = null;
         var calls: ?[]Value = null;
+        var live = false; // a call went out as it was written
         if (v41) {
-            const p: reply_dsv41.Parsed = if (g.read_calls) try reply_dsv41.parse(a, text, g.thinking) else blk: {
+            var p: reply_dsv41.Parsed = if (g.read_calls) try reply_dsv41.parse(a, text, g.thinking) else blk: {
                 const t = reply_dsv41.prose(text, g.thinking, true);
                 break :blk .{ .reasoning = t.reasoning, .content = t.content, .calls = &.{} };
             };
+            const deltas = try g.callDeltas(text);
+            live = g.live != null and g.live.?.streamed();
+            // a block cut off, or one the encoder cannot read: the client has its calls, so it is not text as well
+            if (live and p.calls.len == 0) p.content = reply_dsv41.shown(text, g.thinking).content;
             content = p.content;
             reasoning = if (p.reasoning.len > 0) p.reasoning else null;
             calls = try reply_dsv41.openai(a, p.calls);
             if (g.sink) |sink| {
                 try g.showUpTo(sink, &g.streamed_reasoning, p.reasoning, "reasoning_content");
                 try g.showUpTo(sink, &g.streamed, p.content, null);
+                try g.sendCalls(sink, deltas);
             }
         } else if (g.thinking) {
             const split = try reply_text.splitThinking(a, text, true, g.srv.markers);
@@ -667,8 +690,9 @@ const Generation = struct {
             .stop_sequence = g.stops.matched(raw),
             .reasoning = reasoning,
             .calls = calls,
-            .tool_calls_streamed = g.calls != null and g.calls.?.streamed,
-            .finish_reason = reason,
+            .tool_calls_streamed = live or (g.calls != null and g.calls.?.streamed),
+            // every call sent is whole, though text the encoder refuses follows them: they are calls to make
+            .finish_reason = if (live and calls == null and g.live.?.closed() and std.mem.eql(u8, reason, "stop")) "tool_calls" else reason,
             .prompt_tokens = prompt_len,
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
             .completion_tokens = g.collected.items.len,

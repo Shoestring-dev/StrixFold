@@ -245,6 +245,7 @@ const Reply = struct {
     items: std.ArrayList(*json.Object) = .empty,
     current: ?*json.Object = null,
     calls: std.AutoArrayHashMapUnmanaged(i64, *json.Object) = .empty,
+    arguments: std.AutoArrayHashMapUnmanaged(i64, std.ArrayList(u8)) = .empty, // each call's, grown in place
     seq: u64 = 0,
     final: ?Value = null,
 
@@ -382,7 +383,9 @@ const Reply = struct {
                 break :blk made;
             };
             if (textOf(function.get("arguments"))) |args| {
-                try r.put(item, "arguments", .{ .string = std.mem.concat(r.a, u8, &.{ item.get("arguments").?.string, args }) catch return error.Closed });
+                const grown = r.arguments.getOrPutValue(r.a, at, .empty) catch return error.Closed;
+                grown.value_ptr.appendSlice(r.a, args) catch return error.Closed;
+                try r.put(item, "arguments", .{ .string = grown.value_ptr.items });
                 try r.event("response.function_call_arguments.delta", &.{ .{ "item_id", item.get("id").? }, .{ "output_index", try r.int(r.index(item)) }, .{ "delta", .{ .string = args } } });
             }
         }

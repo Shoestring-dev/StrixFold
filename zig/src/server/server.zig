@@ -52,6 +52,8 @@ pub const Config = struct {
     sse_keepalive_ms: u32 = 0,
     /// TF_DSV41_SCHEMA_PROMPT=1: a request's schema in its prompt as ``## Response Format``; off: the prompt as before.
     dsv41_schema_prompt: bool = false,
+    /// TF_DSV41_STREAM_CALLS=1: a streamed V4.1 reply sends its tool calls as they are written; off: at its end.
+    dsv41_stream_calls: bool = false,
     dashboard: bool = false,
     /// Sampling when a request names none (generation_config.json and the serve flags), or null for greedy.
     default_sampling: ?Value = null,

@@ -188,6 +188,11 @@ When a model end token arrives inside a whole tool call before its closing marku
 markup and returns the call. A partial value, missing key value, empty block, or unoffered call that cannot
 parse as one complete call remains content.
 
+A streamed DeepSeek-V4.1 reply sends its tool calls once it has ended. With `STREAM_CALLS=1` in `serve.conf`
+(`TF_DSV41_STREAM_CALLS=1`) each goes out as it is written: its name first, then its arguments in pieces, which join
+to the same text. What a client has received can't be taken back, so a call the length cuts off arrives as an
+unfinished one with `finish_reason` `length`, where without the setting the block is content.
+
 With `parallel_tool_calls: false`, the server buffers tool deltas until it can return the first valid
 completed call. Prose and reasoning can still stream. Usage counts the entire decoded reply, including
 additional calls omitted from the response. Otherwise both servers stream each Qwen XML call as it is written: a
