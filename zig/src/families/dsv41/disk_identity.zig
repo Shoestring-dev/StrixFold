@@ -10,6 +10,12 @@ const block_tokens = disk.block_tokens;
 const Plane = disk.Plane;
 const envVar = disk.envVar;
 
+/// A plan setting that changes no kept state's bytes.
+fn keepsStates(tok: []const u8) bool {
+    for ([_][]const u8{ "conf=", "disk=", "card_port=" }) |k| if (std.mem.startsWith(u8, tok, k)) return true;
+    return false;
+}
+
 /// A rank's namespace text (pd.namespaceOf names its directory): what its states' bytes depend on, less conf=/disk=.
 pub fn identityText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -30,7 +36,7 @@ pub fn identityText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     try w(&out, a, "arch={s}", .{parts.arch});
     var it = std.mem.tokenizeScalar(u8, parts.plan, ' ');
     while (it.next()) |tok| {
-        if (std.mem.startsWith(u8, tok, "conf=") or std.mem.startsWith(u8, tok, "disk=")) continue;
+        if (keepsStates(tok)) continue;
         try w(&out, a, "plan.{s}", .{tok});
     }
     try w(&out, a, "engram={s}", .{parts.engram});
@@ -61,7 +67,7 @@ pub fn seedText(a: std.mem.Allocator, parts: Parts) ![]u8 {
     try w(&out, a, "kit_sha256={s}", .{parts.kit_sha256});
     var it = std.mem.tokenizeScalar(u8, parts.plan, ' ');
     while (it.next()) |tok| {
-        if (std.mem.startsWith(u8, tok, "conf=") or std.mem.startsWith(u8, tok, "disk=")) continue;
+        if (keepsStates(tok)) continue;
         try w(&out, a, "plan.{s}", .{tok});
     }
     try w(&out, a, "block_tokens={d}", .{block_tokens});

@@ -53,6 +53,7 @@ pub const card = @import("card/api.zig");
 pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
 pub const card_state = @import("card/state.zig");
 pub const card_link = @import("card/link.zig");
+pub const card_rounds = @import("card/forward.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const draft = @import("draft.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");

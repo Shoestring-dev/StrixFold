@@ -69,6 +69,10 @@ test {
     _ = @import("card/state.zig");
     _ = @import("card/state_test.zig");
     _ = @import("card/link.zig");
+    _ = @import("card/forward.zig");
+    _ = @import("card/forward_test.zig");
+    _ = @import("card/forward_keep_test.zig");
+    _ = @import("card/forward_open_test.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");

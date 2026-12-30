@@ -78,7 +78,7 @@ test "the identity: every input on its own line; the plan's conf= and disk= toke
     var diff: [128]u8 = undefined;
     try std.testing.expectEqualStrings("plan.pool", pd.identityDiff(&diff, text, t2));
     var same = parts;
-    same.plan = "drafts=true pool=8192 conf=9999 kv=x"; // serve.conf's hash and the disk flag do not change it
+    same.plan = "drafts=true pool=8192 conf=9999 kv=x card_port=29652"; // (nor do serve.conf's hash, the disk flag and the port)
     const t3 = try identityText(a, same);
     defer a.free(t3);
     try std.testing.expectEqualStrings(text, t3);
