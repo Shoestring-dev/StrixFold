@@ -181,6 +181,57 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+  # large gathers on two host threads, one a cable (unset, empty or 1: one thread, nothing exported)
+  COLL_PROMPT_THREADS=${COLL_PROMPT_THREADS:-1} COLL_PROMPT_CPU=${COLL_PROMPT_CPU:-23}
+  case $COLL_PROMPT_THREADS in 1|2) ;; *) die "COLL_PROMPT_THREADS must be 1 or 2 (empty: 1), not $COLL_PROMPT_THREADS";; esac
+  [ "$COLL_PROMPT_THREADS" = 1 ] || serve_prompt_cpu
+}
+
+# serve_prompt_cpu (COLL_PROMPT_THREADS=2): the settings it needs, and COLL_PROMPT_CPU as a core nothing else here uses.
+serve_prompt_cpu() {
+  local v engine others=()
+  [ -n "$TP_STRIPE" ] || die "COLL_PROMPT_THREADS=2 needs the second cable (TP_STRIPE)"
+  case ${COLL_BULK:-} in ""|legacy) ;; *) die "COLL_PROMPT_THREADS=2 does nothing with COLL_BULK=$COLL_BULK, which moves the large gathers over RDMA: leave one of them empty";; esac
+  v=$(serve_core "$COLL_PROMPT_CPU") || die "COLL_PROMPT_CPU must be a core number, not $COLL_PROMPT_CPU"
+  COLL_PROMPT_CPU=$v
+  if [ -n "${ENGINE_CPUS:-}" ]; then
+    engine=$(serve_cpus "$ENGINE_CPUS") || die "COLL_PROMPT_THREADS=2 has to know the engine's cores: ENGINE_CPUS $ENGINE_CPUS is not a taskset list"
+    [[ " $engine " != *" $COLL_PROMPT_CPU "* ]] ||
+      die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is one of the engine's cores (ENGINE_CPUS $ENGINE_CPUS): that thread spins and needs a core of its own"
+  fi
+  # (the proxy threads run only with these kinds, the second only with a split threshold; its default is the engine's)
+  case $COLL_KIND in proxy|rdma) others=(COLL_PROXY_CPU);; esac
+  [ "$COLL_KIND" != proxy ] || [[ ${COLL_PROXY_STRIPE_KIB:-0} =~ ^0+$ ]] || others+=(COLL_PROXY_CPU2)
+  local COLL_PROXY_CPU2=${COLL_PROXY_CPU2:-7}
+  for v in "${others[@]}"; do
+    [ "$(serve_core "${!v:-}")" != "$COLL_PROMPT_CPU" ] || die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is $v's core"
+  done
+}
+
+# serve_core N: the core number without leading zeros (00007: 7); fails on anything else.
+serve_core() { [[ $1 =~ ^0*([0-9]{1,4})$ ]] && echo "$((10#${BASH_REMATCH[1]}))"; }
+
+# serve_cpus LIST: the cores of a taskset list (0-5,8-21, 0-31:2), one space between; fails on anything else.
+serve_cpus() {
+  local part out=() IFS=,
+  [[ $1 =~ ^0*[0-9]{1,4}(-0*[0-9]{1,4}(:0*[0-9]{1,4})?)?(,0*[0-9]{1,4}(-0*[0-9]{1,4}(:0*[0-9]{1,4})?)?)*$ ]] || return 1
+  for part in $1; do
+    [[ $part =~ ^([0-9]+)(-([0-9]+)(:([0-9]+))?)?$ ]]
+    local lo=$((10#${BASH_REMATCH[1]})) hi=$((10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}})) by=$((10#${BASH_REMATCH[5]:-1}))
+    [ "$lo" -le "$hi" ] && [ "$by" -ge 1 ] || return 1
+    for ((; lo <= hi; lo += by)); do out+=("$lo"); done
+  done
+  IFS=' '; echo "${out[*]}"
+}
+
+# serve_prompt_cpu_check (COLL_PROMPT_THREADS=2): this box has COLL_PROMPT_CPU, and it is online.
+serve_prompt_cpu_check() {
+  local list from=${SERVE_CPU_ONLINE:-/sys/devices/system/cpu/online}
+  list=$(cat "$from" 2>/dev/null) && list=$(serve_cpus "$list") || {
+    echo "serve_lib: rank $RANK: NOT checked that core COLL_PROMPT_CPU $COLL_PROMPT_CPU exists: no list of cores in $from" >&2
+    return 0
+  }
+  [[ " $list " == *" $COLL_PROMPT_CPU "* ]] || die "rank $RANK: COLL_PROMPT_CPU $COLL_PROMPT_CPU is not a core of $(hostname) that is online"
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -259,6 +310,7 @@ if need_report == "1":
         sys.exit(f"verify report {report}: status {r.get('status')}, rank {r.get('rank')}, manifest "
                  f"{r.get('manifest_sha256', 'not recorded')}; wanted pass for rank {rank} and manifest {sha}")
 PY
+  [ "$COLL_PROMPT_THREADS" = 1 ] || serve_prompt_cpu_check
   [ "$TRANSPORT" = rdma ] && serve_rdma_check
   return 0
 }
@@ -335,6 +387,7 @@ serve_env() {
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
   [ -n "${COLL_GPU_WARN_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WARN_S="$COLL_GPU_WARN_S")
+  if [ "$COLL_PROMPT_THREADS" = 2 ]; then SERVE_ENV+=(TF_COLL_PROMPT_THREADS=2 TF_COLL_PROMPT_CPU="$COLL_PROMPT_CPU"); fi
   # rank 0's Pillow child runs python3 -I, which ignores PYTHONPATH: a Pillow the box lacks comes by TF_PIL_PATH
   [ -n "${PIL_PATH:-}" ] && [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_PIL_PATH="$PIL_PATH")
   # COLL_TIME (1 or sync; empty: off): TF_DS_COLL_TIME, rank 0's collective time by kind on its lanes lines

@@ -35,6 +35,18 @@ the settings we have measured. [serve.conf](../tools/dsv41-hip/serve.conf) expla
   every kernel update. What it does to StrixFold's own speed isn't measured.
 - **Split the traffic over both cables.** A second proxy thread and a 16 KiB stripe (`COLL_PROXY_STRIPE_KIB=16`) gave
   one chat +6.6% and four chats +8.9%, with identical output.
+- **Large gathers can use a thread a cable.** A gather too large for a proxy slot (`COLL_SLOT_KIB`) goes through
+  `tcp_host`, which splits its pieces of `COLL_STRIPE_MIB` or more over both cables on one host thread. One thread can't
+  fill two fast cables both ways. `COLL_PROMPT_THREADS=2` gives the second cable a thread of its own on core
+  `COLL_PROMPT_CPU` (23 by default). It spins during those gathers and sleeps otherwise. The bytes and the replies are the
+  same. In practice these are a prompt's gathers. A decode round has one only if it gathers the full logits of 18 rows or
+  more at the default slot size (17 with `COLL_KIND=host`). It needs both cables (`TP_STRIPE`) and is refused with bulk
+  RDMA (`COLL_BULK=rdma_dma` or `rdma_dmabuf`), which moves those gathers itself. Off by default.
+
+  Measured on a pair of Minisforum MS-S1 MAXes with AMD's host-to-host setting on. A gather of 40 MiB a box went from
+  16.8 ms to 12.4 ms (two runs each way). On the server, three runs each way, two of them with an unrelated check merged
+  in and off: a cold 80K prompt was read in 44.4 s instead of 47.0 (−5.5%), a cold 16K one in 8.9 s instead of 9.3
+  (−4.2%). Follow-up turns gained little or nothing. Slower links aren't measured.
 - **Both directions share the bandwidth.** Expect about 44.5 Gb/s in total, both directions together, not twice the
   one-way number.
 - **One cable costs more than its bandwidth.** On a pair of Bosgame M5s, one cable (`TP_STRIPE` empty,
