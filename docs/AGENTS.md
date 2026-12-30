@@ -78,26 +78,30 @@ It runs until the harness's step or call limit, then ends on one more "Let me…
 
 ## Settings for daily use
 
-The shipped `serve.conf` is for a first start and for benchmarks. For agents, change these in your `my.conf`, the same
-on both boxes, and restart the pair:
+The shipped `serve.conf` is for a first start and for benchmarks. For agents, add
+[`serve.agents.conf`](../tools/dsv41-hip/serve.agents.conf) to the end of your `my.conf`, the same on both boxes, and
+restart the pair ([the commands](GETTING-STARTED.md#serve)). The last line for a key wins, so nothing further up needs
+to change. It sets:
 
-```
-TEMPERATURE=1.0     # for a request that sends none; one that sends its own keeps it
-TOP_K_MAX=56        # needed with it: the engine samples only with a top_k
-SEED_RANDOM=1       # a fresh seed for a request that sends none
-MAX_TOKENS=262144   # for a request that sends none; cut to what CONTEXT and the pool leave after the prompt
-```
+- **Sampling** for a request that sends none: `TEMPERATURE=1.0` with `TOP_K_MAX=56` and a fresh seed. DeepSeek's
+  [model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) recommends temperature 1.0 and at least 256K
+  output tokens, hence `MAX_TOKENS=262144`, which is cut to what `CONTEXT` leaves after the prompt.
+- **Thinking on** (`THINKING=1`). A request turns it off with `reasoning_effort: "none"`. `DRAFT_TEMPERATURE=0.9` makes
+  sampled thinking a little faster and leaves the text as it is.
+- **Four chats at once** that share a pool, a prompt cache, and short requests that go ahead of a long prompt
+  (`FILL_CUT_IN`, `FILL_ROUNDS_AUTO`).
 
-DeepSeek's [model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) recommends temperature 1.0 and at
-least 256K output tokens. That needs a larger `CONTEXT` than the shipped 8,192:
-[Longer context](GETTING-STARTED.md#longer-context). With `STREAMS` above 1, a request without `max_tokens` can hold the
-rest of the pool while it runs, so set a smaller `MAX_TOKENS` if other chats have to wait.
+`CONTEXT` and `POOL` fit the inputs that Getting started prepares: 65,487 tokens a chat. Agents soon need more, and that
+takes inputs with longer RoPE tables: [Longer context](GETTING-STARTED.md#longer-context). If you set a `POOL` below
+`STREAMS` x `CONTEXT`, a request without `max_tokens` can hold the rest of the pool while it runs, so set a smaller
+`MAX_TOKENS` if other chats have to wait.
 
 ## Long thinking
 
 Thinking is off in the shipped configuration (`THINKING=0` in
-[`tools/dsv41-hip/serve.conf`](../tools/dsv41-hip/serve.conf)). With it on, a separate loop can show up in very long
-reasoning (over about 25K tokens of thinking): the model repeats the same stretch of tokens inside its thinking.
+[`tools/dsv41-hip/serve.conf`](../tools/dsv41-hip/serve.conf)) and on in `serve.agents.conf`. With it on, a separate
+loop can show up in very long reasoning (over about 25K tokens of thinking): the model repeats the same stretch of
+tokens inside its thinking.
 
 serve.conf turns on the server's `--loop-guard` (`LOOP_GUARD=1`, the default; `0` turns it off). It watches the thinking
 for one exact cycle of up to 64 tokens repeated for 256 tokens, then closes the thinking, and the reply goes on. The
