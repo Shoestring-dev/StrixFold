@@ -130,13 +130,14 @@ are from a pair of Minisforum MS-S1 MAXes with the 1214 pack.
 `CARD=1` moves the part of a decode round that isn't routed experts to one NVIDIA card in or beside node0: attention, the
 index, the mixes, the router, the shared expert and the head. The routed experts stay on both iGPUs, and so do prompts and
 the drafter. It is off by default. Tested with one card, an RTX 3080 10 GB on PCIe 4.0 x4.
+[EGPU-CARD.md](EGPU-CARD.md) has the setup, step by step.
 
 Before you turn it on:
 
 - **Replies are worded differently.** The card rounds differently from the iGPUs, so a greedy reply isn't the one `CARD=0`
   gives. Prompt states on disk are kept apart for the two.
 - **There is no fallback.** If the card or its driver fails, the pair ends, and it doesn't start without the card. Set
-  `CARD=0` on both boxes and restart.
+  `CARD=0`, and `CARD_PREFILL=0` if you had turned it on, on both boxes and restart: `CARD=0` alone is refused then.
 - **A broken logit ends the pair.** One NaN or infinite logit in any row of a round does, even in the row of a draft that
   would be refused. With `CARD=0` a NaN among a sampled row's candidates only sends that round the slower way.
 - **It doesn't free the iGPU round's memory.** The iGPUs' own round buffers, about 256 MiB a box, stay allocated.
@@ -159,6 +160,19 @@ the two `...2` keys pin them, and the engine uses `CARD_ENGINE_CPUS` in place of
 
 `CARD=1` is refused with `EDIT`, `WINDOW_LOGITS`, and `check` in `HEAD_ARGMAX`, `INDEX_TILE_SELECT`,
 `ROUND_INDEX_ROWS` or `DENSE_FUSE`: those read or change what only a round on the iGPUs has.
+
+### Long prompts on the card
+
+`CARD_PREFILL=1` also moves the first 20 of the 40 layers of a prompt's chunks to the card, again without the routed experts.
+It needs `CARD=1` and is off by default. The other 20 layers, and every chunk that isn't 1,024 to 2,048 rows of plain text,
+stay on the iGPUs.
+
+- **Prompt states differ from the iGPUs' own**, so replies do too, and states on disk are kept apart from those with `0`.
+- **It takes memory:** 173 MiB more of locked host memory on node0, 89 MiB on node1, and 521 MiB on the card
+  (logged at start by the build this was tested with, with `CONTEXT` 1M, `POOL` 2M and `STREAMS=4`).
+- **The Engram tables must be on a drive that keeps up.** A chunk needs up to 200 MB of rows a layer within
+  `COLL_GPU_WAIT_S`, about 20 MB/s at 10 s. A slower read ends the pair.
+- It takes `PREFILL_CHUNK_ROWS` empty or 2048, and is refused with `PREFILL_INDEX_ROWS=check`.
 
 ## TCP retransmits
 

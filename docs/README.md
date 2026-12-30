@@ -22,6 +22,7 @@ New here? Start with [GETTING-STARTED.md](GETTING-STARTED.md).
 | [BUILD_AND_RUN.md](../tools/dsv41-hip/BUILD_AND_RUN.md) | Every command in order: build, inputs, deploy, serve, check, measure |
 | [serve.conf](../tools/dsv41-hip/serve.conf) | Every setting, explained line by line |
 | [TUNING.md](TUNING.md) | The link between the boxes, power, several chats, pictures |
+| [EGPU-CARD.md](EGPU-CARD.md) | One NVIDIA card beside node0: fitting it, the driver, the weight file, and what to do when it fails |
 | [DEEPSEEK-1214.md](DEEPSEEK-1214.md) | Serving DeepSeek-V4.1-Flash-1214 |
 | [UNCENSORED.md](UNCENSORED.md) | Serving dealignai's fine-tune from the official pack |
 | [api.md](api.md) | The server's HTTP API. An upstream page that StrixFold keeps up to date |
