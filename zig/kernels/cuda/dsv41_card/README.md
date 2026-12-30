@@ -4,6 +4,8 @@ CUDA kernels for one NVIDIA card that does the work of a DeepSeek-V4.1 decode ro
 the residual state, attention and its index, the router, the shared expert, the Engram gate and the head. A round has
 1 to 16 rows. The card does both ranks' share, so nothing here is split by rank or exchanged.
 
+`PROMPT.md` has the kernels for long prompts.
+
 This page holds what a launcher has to know: the order of the launches, limits, alignment, scratch and what may overlap.
 The headers hold the argument structs, the grids and the `*_ok` checks. How to build and test: `tools/dsv41-cuda/README.md`.
 

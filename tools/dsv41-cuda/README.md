@@ -49,6 +49,9 @@ reads them, tells the ranks apart by what the files hold, and refuses a damaged 
 | `mix/t_mix.py` | yes | the residual state against fp64 and against the HIP kernels' arithmetic on the CPU (`hipemu.c`); alignment limits; the sm_86 against the sm_89 build, on a card that runs both | 6 builds, 2 controls, a fault for every misaligned field |
 | `route/t_route.py` | yes | the 40 real gates against fp64, exact ties | 4 builds, 1 control |
 | `route/t_shared.py` | yes | the shared expert's activation, sums, casts, copies past 4 GiB, launch checks (`valid.c`, CPU) | 4 builds |
+| `fill/fill.py check` | yes | a prompt chunk of 2,048 rows through six layers, every output of every launch against fp64 (`ref.py`); the same bits for five other cuts and with inputs in host memory | |
+| `fill/fixtures.py exact` | yes | sums whose right answer is known: sparse rows through the linears, exact index weights | |
+| `fill/fixtures.py broken` | yes | | 19 builds, each by the check meant for it |
 
 Nearly every test also asks that a row's bits do not depend on the other rows of its launch, and that 20 repeats agree.
 

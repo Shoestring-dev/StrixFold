@@ -10,7 +10,7 @@ one() { # name, command: its output to the log
     if "$@" > "$log/$n" 2>&1; then echo "ok     $n ($((SECONDS - t)) s): $(tail -n 1 "$log/$n")"; else bad=$((bad + 1)); echo "FAILED $n: see $log/$n"; fi
 }
 locked() { if [ -n "$TF_CARD_LOCK" ]; then flock "$TF_CARD_LOCK" "$@"; else "$@"; fi; } # for the tests that fault on purpose
-one headers bash -e -c 'for h in attn dense index_abi link mix_abi route; do cc -std=c99 -Wall -Werror -fsyntax-only -xc "$0/$h.h"; done; echo "6 headers are C99"' "$kernels"
+one headers bash -e -c 'for h in attn dense index_abi link mix_abi route fill fill_link; do cc -std=c99 -Wall -Werror -fsyntax-only -xc "$0/$h.h"; done; echo "8 headers are C99"' "$kernels"
 for t in dense/plan_test guards_test; do
     n=${t##*/}; one "${n%_test}" bash -e -c 'cc -std=c99 -Wall -Werror -I"$0" "$1" -o "$2"; "$2"' "$kernels" "$here/$t.c" "$TF_CARD_OUT/$n"
 done
@@ -32,6 +32,9 @@ for sm in $sms; do
         one mix locked $py "$here/mix/t_mix.py"
         one route $py "$here/route/t_route.py"
         one shared $py "$here/route/t_shared.py"
+        one prompt $py "$here/fill/fill.py" check --quiet
+        one prompt-exact $py "$here/fill/fixtures.py" exact
+        one prompt-broken $py "$here/fill/fixtures.py" broken
     fi
     said="$said sm_$sm: $((bad - before)) failed."
 done
