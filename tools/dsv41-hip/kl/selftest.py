@@ -8,7 +8,7 @@ import kl
 from kl import FORMAT, HEAD, META, Broken, answer, crc, kl_terms, load, logsoftmax, lost, report, sequence, settled, tv
 
 
-def write(path, logits, meta, texts, k, full_every, a=None, how=""):
+def write(path, logits, meta, texts, k, full_every, a=None, how="", window=0):
     """An OUT file from whole logits (a: the file of A it goes by, how: its nudge), as forced.zig makes it (its own tests hold the Zig side to the same layout)."""
     lp = logsoftmax(logits)
     head, first = load(a) if a else (None, None)
@@ -29,7 +29,7 @@ def write(path, logits, meta, texts, k, full_every, a=None, how=""):
     r["m"]["top"], r["m"]["top_lp"] = best, np.take_along_axis(lp, best, 1)
     r["m"]["target_lp"] = lp[np.arange(n), meta["target"]]
     run = os.urandom(16).hex()
-    line = json.dumps(dict(forced=FORMAT, run=run, a=head["run"] if a else run, how=how, texts_sha256=texts, sequence=sequence(meta), records=n, k=k, vocab=lp.shape[1], full_every=full_every, ref=ref is not None)).encode().ljust(HEAD - 1) + b"\n"
+    line = json.dumps(dict(forced=FORMAT, run=run, a=head["run"] if a else run, how=how, texts_sha256=texts, sequence=sequence(meta), records=n, k=k, vocab=lp.shape[1], full_every=full_every, window=window, ref=ref is not None)).encode().ljust(HEAD - 1) + b"\n"
     for name, x in ((path, r), (path + ".full", logits[::full_every].astype("<f4"))):
         with open(name, "wb") as f:
             f.write(line)

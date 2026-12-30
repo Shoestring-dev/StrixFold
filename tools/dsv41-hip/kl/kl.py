@@ -36,7 +36,7 @@ import numpy as np
 
 HEAD = 4096
 META = np.dtype([("done", "<u4"), ("text", "<u4"), ("j", "<u4"), ("round", "<u4"), ("rows", "u1"), ("row", "u1"), ("width", "u1"), ("at", "u1"), ("streams", "u1"), ("pad", "u1", 3),
-                 ("ms", "<f4"), ("target", "<u4"), ("target_lp", "<f4"), ("top", "<u4", 2), ("top_lp", "<f4", 2), ("rest", "<f4"), ("spare", "<u4"), ("ids", "<u4")])
+                 ("ms", "<f4"), ("target", "<u4"), ("target_lp", "<f4"), ("top", "<u4", 2), ("top_lp", "<f4", 2), ("rest", "<f4"), ("resumed", "<u4"), ("ids", "<u4")])
 FORMAT = 3
 BLOCK, DRAWS, ALPHA = 100, 20000, 0.01
 MIN_TEXTS, MIN_POSITIONS = 5, 1500

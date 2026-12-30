@@ -140,7 +140,7 @@ test "TF_DS_FORCE_REF with a token past the vocabulary, one twice, or another li
     const a = try forced.Forced.open(gpa, t.io, paths[0], paths[1], null, 20, 16, "");
     var logits: [20]f32 = undefined;
     for (&logits, 0..) |*v, i| v.* = @floatFromInt(i);
-    for ([_]i32{ 5, 6 }, 0..) |id, j| _ = try a.row(0, j, 0, 1, id, 0, .{ .round = 0, .rows = 1, .streams = 1, .ms = 1 }, &logits);
+    for ([_]i32{ 5, 6 }, 0..) |id, j| _ = try a.row(.{ .text = 0, .pass = 0 }, j, 0, 1, id, 0, .{ .round = 0, .rows = 1, .streams = 1, .ms = 1 }, &logits);
     a.close();
     const good = try dir.dir.readFileAlloc(t.io, "a", gpa, .limited(1 << 20));
     defer gpa.free(good);
@@ -164,10 +164,10 @@ test "a result that cannot be written ends the check with the error that ends th
     var pb: [2][128]u8 = undefined;
     const x = try forced.Forced.open(gpa, t.io, try std.fmt.bufPrint(&pb[0], ".zig-cache/tmp/{s}/texts.json", .{&dir.sub_path}), try std.fmt.bufPrint(&pb[1], ".zig-cache/tmp/{s}/a", .{&dir.sub_path}), null, 20, 16, "");
     defer x.close();
-    x.full.close(t.io);
-    x.full = try std.Io.Dir.cwd().openFile(t.io, "/dev/full", .{ .mode = .write_only });
+    x.outs[0].full.close(t.io);
+    x.outs[0].full = try std.Io.Dir.cwd().openFile(t.io, "/dev/full", .{ .mode = .write_only });
     const logits: [20]f32 = @splat(1);
-    try t.expectError(error.KlCheckFailed, x.row(0, 0, 0, 1, 5, 0, .{ .round = 0, .rows = 1, .streams = 1, .ms = 1 }, &logits));
+    try t.expectError(error.KlCheckFailed, x.row(.{ .text = 0, .pass = 0 }, 0, 0, 1, 5, 0, .{ .round = 0, .rows = 1, .streams = 1, .ms = 1 }, &logits));
     const all = try dir.dir.readFileAlloc(t.io, "a", gpa, .limited(1 << 20));
     defer gpa.free(all);
     try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, all[forced.head_bytes..][0..4], .little)); // (the record does not say it is there)
@@ -224,4 +224,125 @@ test "TF_DS_FORCE: a text's window of sixteen rows, and one that its end cuts, g
         const row = if (j < 16) j else j - 16;
         try t.expect(m.done == 1 and m.j == j and m.round == @intFromBool(j >= 16) and m.row == row and m.top[0] == 1000 + row and m.target == 11 + j);
     }
+}
+
+test "TF_DS_PREFILL_KL's texts: a pass for each file, the prompt's last rows first, each pass once and in its turn" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "texts.json", .data = "{\"k\": 3, \"full_every\": 4, \"window\": 4, \"texts\": [" ++
+        "{\"name\": \"one\", \"prompt\": [1, 2, 3, 4, 5, 6], \"rows\": [2], \"tokens\": [7, 8, 9]}," ++
+        "{\"name\": \"two\", \"prompt\": [1, 2, 3, 4, 5, 6, 7, 8], \"rows\": [2], \"tokens\": [9, 10], \"from\": 2}]}" });
+    var pb: [2][256]u8 = undefined;
+    const texts = try std.fmt.bufPrint(&pb[0], ".zig-cache/tmp/{s}/texts.json", .{&dir.sub_path});
+    const outs = try std.fmt.bufPrint(&pb[1], ".zig-cache/tmp/{s}/a,.zig-cache/tmp/{s}/c1", .{ &dir.sub_path, &dir.sub_path });
+    const x = try forced.Forced.open(gpa, t.io, texts, outs, null, 20, 16, "-,1");
+    defer x.close();
+    // a row's logits: its likeliest is its own token, a little less so in the second pass
+    const say = struct {
+        fn row(out: []f32, id: u32, pass: usize) void {
+            for (out, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i)) / 8;
+            out[id] = 3 - @as(f32, @floatFromInt(pass)) / 4;
+        }
+    }.row;
+    for (0..2) |pass| for (x.texts, 0..) |text, i| {
+        var s: lanes_core.Stream = try .init(gpa, .{ .id = text.name, .prompt = text.prompt, .max_new = @intCast(text.tokens.len), .eos = &.{} });
+        defer s.deinit(gpa);
+        const at = (try x.begin(gpa, &s)).?;
+        try t.expectEqual(forced.At{ .text = @intCast(i), .pass = @intCast(pass) }, at);
+        // too early for another pass: this one has not ended
+        if (i == 0) {
+            var again: lanes_core.Stream = try .init(gpa, .{ .id = text.name, .prompt = text.prompt, .max_new = @intCast(text.tokens.len), .eos = &.{} });
+            defer again.deinit(gpa);
+            try t.expectError(error.BadForcedRequest, x.begin(gpa, &again));
+        }
+        // a text that ends before its rows are written is not through: it can be asked for again
+        if (i == 0) {
+            // (one of them twice is no more of them)
+            for (0..6) |_| _ = try x.row(at, 0, 0, 1, 7, 0, .{ .round = 5, .rows = 1, .streams = 1, .ms = 1 }, &@as([20]f32, @splat(0)));
+            try t.expect(!x.ended(at));
+            var again: lanes_core.Stream = try .init(gpa, .{ .id = text.name, .prompt = text.prompt, .max_new = @intCast(text.tokens.len), .eos = &.{} });
+            defer again.deinit(gpa);
+            try t.expectEqual(at, (try x.begin(gpa, &again)).?);
+        }
+        try x.resumed(at, text.from);
+        try t.expectError(error.ForcedTextReadElsewhere, x.resumed(at, text.from + 1));
+        // the window's rows come from two chunks
+        const first = text.prompt.len - 4;
+        const k = x.sink(at).?;
+        for ([_][2]usize{ .{ first, 1 }, .{ first + 1, 3 } }) |c| {
+            var logits: [3 * 20]f32 = undefined;
+            for (0..c[1]) |r| say(logits[r * 20 ..][0..20], text.prompt[c[0] + r], pass);
+            try k.take(k.ctx, c[0], c[1], logits[0 .. c[1] * 20]);
+        }
+        try t.expectError(error.KlCheckFailed, k.take(k.ctx, first - 1, 1, &@as([20]f32, @splat(0))));
+        for (text.tokens, 0..) |id, j| {
+            var logits: [20]f32 = undefined;
+            say(&logits, id, pass);
+            _ = try x.row(at, j, 0, 1, @intCast(id), 0, .{ .round = 5, .rows = 1, .streams = 1, .ms = 1 }, &logits);
+        }
+        try t.expectEqual(pass == 0 and i == 1, x.ended(at)); // (nothing follows the last pass)
+    };
+    var first_run: [32]u8 = undefined;
+    for ([_][]const u8{ "a", "c1" }, 0..) |name, pass| {
+        const b = try readOut(&dir, name);
+        defer gpa.free(b);
+        const size = forced.Forced.recordBytes(3, pass > 0);
+        try t.expectEqual(forced.head_bytes + (4 + 2 + 4 + 1) * size, b.len);
+        const ids = [_]u32{ 3, 4, 5, 6, 7, 8, 5, 6, 7, 8, 9 }; // each record's row
+        const next = [_]u32{ 4, 5, 6, 7, 8, 9, 6, 7, 8, 9, 10 };
+        for (ids, next, 0..) |id, target, n| {
+            const m: *const forced.Meta = @ptrCast(@alignCast(b[forced.head_bytes + n * size ..].ptr));
+            const j = if (n < 6) n else n - 6;
+            try t.expect(m.done == 1 and m.text == @intFromBool(n >= 6) and m.j == j and m.top[0] == id and m.target == target);
+            try t.expect((m.streams == 0) == (j < 4) and m.resumed == 2 * m.text);
+            // the first value kept is the row's own token's in both files: the second goes by the first one's tokens
+            const lp = std.mem.bytesToValue(f32, b[forced.head_bytes + n * size + @sizeOf(forced.Meta) + @as(usize, if (pass > 0) 0 else 12) ..][0..4]);
+            try t.expectEqual(m.top_lp[0], lp);
+        }
+        const full = try readOut(&dir, if (pass > 0) "c1.full" else "a.full");
+        defer gpa.free(full);
+        try t.expectEqual(forced.head_bytes + 3 * 20 * 4, full.len);
+        try t.expectEqualSlices(u8, b[0..forced.head_bytes], full[0..forced.head_bytes]);
+        // both go by the first one's run, each has a number and a nudge of its own
+        const File = struct { run: []const u8, a: []const u8, how: []const u8, sequence: u32 };
+        const head = try std.json.parseFromSlice(File, gpa, std.mem.trimEnd(u8, b[0..forced.head_bytes], " \n"), .{ .ignore_unknown_fields = true });
+        defer head.deinit();
+        var sequence: std.hash.Crc32 = .init();
+        for (next, 0..) |target, n| sequence.update(std.mem.sliceAsBytes(&[3]u32{ @intFromBool(n >= 6), @intCast(if (n < 6) n else n - 6), target }));
+        try t.expectEqual(sequence.final(), head.value.sequence);
+        try t.expectEqualStrings(([_][]const u8{ "-", "1" })[pass], head.value.how);
+        if (pass == 0) @memcpy(&first_run, head.value.run);
+        try t.expectEqualStrings(&first_run, head.value.a);
+        try t.expectEqual(pass == 0, std.mem.eql(u8, &first_run, head.value.run));
+    }
+    var s: lanes_core.Stream = try .init(gpa, .{ .id = "one", .prompt = x.texts[0].prompt, .max_new = 3, .eos = &.{} });
+    defer s.deinit(gpa);
+    try t.expectError(error.BadForcedRequest, x.begin(gpa, &s)); // a third pass has no file
+}
+
+test "TF_DS_PREFILL_KL's texts: a prompt whose admission fails gives its pass back" {
+    if (gpu.backend != .hip) return error.SkipZigTest;
+    var r: Rig = undefined;
+    try r.init(0, .{ .every = false, .seed = 0 });
+    defer r.deinit();
+    r.m.streams = 2;
+    r.m.pool_cap = 1 << 16;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "texts.json", .data = "{\"k\": 2, \"full_every\": 1, \"window\": 1, \"texts\": [{\"name\": \"x\", \"prompt\": [1, 2, 3], \"rows\": [1], \"tokens\": [5, 6]}]}" });
+    var pb: [2][128]u8 = undefined;
+    const x = try forced.Forced.open(gpa, t.io, try std.fmt.bufPrint(&pb[0], ".zig-cache/tmp/{s}/texts.json", .{&dir.sub_path}), try std.fmt.bufPrint(&pb[1], ".zig-cache/tmp/{s}/a", .{&dir.sub_path}), null, r.m.vocab, 16, "-");
+    defer x.close();
+    var ln: lanes.Lanes = .{ .gpa = gpa, .m = &r.m, .peer = null, .forced = x, .image_rows_cap = 100 };
+    defer ln.streams.deinit(gpa);
+    defer for (&ln.seqs) |*q| q.deinit(gpa);
+    var s: lanes_core.Stream = try .init(gpa, .{ .id = "x", .prompt = &.{ 1, 2, 3 }, .max_new = 2, .eos = &.{}, .images = &.{.{ .at = 1, .tokens = 9, .bytes = "" }} });
+    defer s.deinit(gpa);
+    // (a picture past the prompt's end: refused after the pass was given out)
+    for (0..2) |_| try t.expectError(error.BadImageSpan, ln.backend().prefill(&s));
+    try t.expectEqual(forced.At{ .text = 0, .pass = 0 }, (try x.begin(gpa, &s)).?);
+}
+
+fn readOut(dir: *t.TmpDir, name: []const u8) ![]align(4) u8 {
+    return dir.dir.readFileAllocOptions(t.io, name, gpa, .limited(1 << 24), .@"4", null);
 }

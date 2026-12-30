@@ -12,7 +12,7 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
-  unset FORCE FORCE_OUT FORCE_REF NUDGE NUDGE_SEED  # only the config sets them, never the shell that starts the rank
+  unset FORCE FORCE_OUT FORCE_REF NUDGE NUDGE_SEED PREFILL_KL  # only the config sets them, never the shell that starts the rank
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -193,11 +193,18 @@ serve_kl_test() {
 
 # serve_kl_load: the KL check's keys (serve.conf describes them); all empty: nothing is exported
 serve_kl_load() {
-  FORCE=${FORCE:-} FORCE_OUT=${FORCE_OUT:-} FORCE_REF=${FORCE_REF:-} NUDGE=${NUDGE:-} NUDGE_SEED=${NUDGE_SEED:-0}
-  local v
+  FORCE=${FORCE:-} FORCE_OUT=${FORCE_OUT:-} FORCE_REF=${FORCE_REF:-} NUDGE=${NUDGE:-} NUDGE_SEED=${NUDGE_SEED:-0} PREFILL_KL=${PREFILL_KL:-}
+  local v outs one='(-|[0-9]{1,5}|e[0-9]+:[0-9]+:[0-9]+:[0-9]+)'
   case $NUDGE in ""|0) NUDGE=;; 1|2|same) serve_kl_test NUDGE;; *) die "NUDGE must be 1, 2, same or empty, not $NUDGE";; esac
   [[ $NUDGE_SEED =~ ^[0-9]{1,5}$ ]] && [ "$((10#$NUDGE_SEED))" -le 65535 ] || die "NUDGE_SEED must be 0 to 65535, not $NUDGE_SEED"
   [ -z "$NUDGE" ] || [ "$WORLD" = 2 ] || die "NUDGE runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+  if [ -n "$PREFILL_KL" ]; then
+    serve_kl_test PREFILL_KL
+    [[ $PREFILL_KL =~ ^$one(,$one)*$ ]] || die "PREFILL_KL is a list of -, seeds and eLAYER:FROM:TO:STEPS, not $PREFILL_KL"
+    [ "$WORLD" = 2 ] || die "PREFILL_KL runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+    [ -n "$FORCE" ] || die "PREFILL_KL needs FORCE and FORCE_OUT"
+    ! serve_disk_on || die "PREFILL_KL needs PROMPT_DISK_GIB=0: no other server may find a changed prompt's kept state"
+  fi
   [ -n "$FORCE$FORCE_OUT$FORCE_REF" ] || return 0
   serve_kl_test FORCE
   [ -n "$FORCE" ] && [ -n "$FORCE_OUT" ] || die "FORCE and FORCE_OUT go together (FORCE_REF is optional)"
@@ -205,6 +212,10 @@ serve_kl_load() {
     printf -v "$v" %s "${!v//\$HOME/$HOME}"  # (nothing else of a shell's is read in it)
     case ${!v} in ""|/*) ;; *) die "$v must be an absolute path on rank 0's box, not ${!v}";; esac
   done
+  IFS=, read -ra outs <<<"$FORCE_OUT,"
+  for v in "${outs[@]}"; do case $v in /*) ;; *) die "FORCE_OUT must be absolute paths, not $FORCE_OUT";; esac; done
+  [ -n "$PREFILL_KL" ] || [ ${#outs[@]} = 1 ] || die "FORCE_OUT takes several files with PREFILL_KL only"
+  v=${PREFILL_KL//[^,]/}; [ $((${#v} + 1)) = ${#outs[@]} ] || die "PREFILL_KL=$PREFILL_KL needs a file in FORCE_OUT for every entry"
   [ "$FORCE_REF" != "$FORCE_OUT" ] || die "FORCE_REF is FORCE_OUT, which the start empties"
 }
 
@@ -416,6 +427,7 @@ serve_env() {
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the KL check: the nudge on both ranks (the handshake's plan names it), the texts on rank 0, whose rounds rank 1 follows
   if [ -n "$NUDGE" ]; then SERVE_ENV+=(TF_DS_NUDGE="$NUDGE" TF_DS_NUDGE_SEED="$((10#$NUDGE_SEED))"); fi
+  if [ -n "$PREFILL_KL" ]; then SERVE_ENV+=(TF_DS_PREFILL_KL="$PREFILL_KL"); fi
   if [ -n "$FORCE" ] && [ "$RANK" = 0 ]; then
     SERVE_ENV+=(TF_DS_FORCE="$FORCE" TF_DS_FORCE_OUT="$FORCE_OUT")
     [ -z "$FORCE_REF" ] || SERVE_ENV+=(TF_DS_FORCE_REF="$FORCE_REF")

@@ -1,14 +1,15 @@
 #!/bin/bash
 # run.sh TEXTS.json RUN_ID CONF [--build DEPLOY_DIR] [KEY=VALUE...]: the KL check (docs/KL-CHECK.md), on node1.
-#   TEXTS.json   quick.json or normal.json of texts.py
+#   TEXTS.json   quick.json or normal.json of texts.py, or prompt-quick.json or prompt-normal.json of prompt_texts.py
 #   RUN_ID       names the results, ~/tfp/qual/out/kl-RUN_ID: never used before, it starts with a letter or a digit
 #   CONF         the serve.conf of your pair, on this box; it is only read
 #   --build      the deployment under test, with this tool in it, in the same place on both boxes ('$HOME/...').
 #                Without it CONF's own deployment is tested, with the settings that follow
 #   KEY=VALUE    serve.conf settings of the run under test
 # Four servers start one after another on 127.0.0.1:KL_PORT of node0: a, CONF as it is; b, the one under test; c1 and c2, a
-# nudged by a rounding error. Then kl.py compares them. Stop your own server first, and start it again afterwards: run.sh
-# does neither. Each run takes both boxes' GPU locks and RUN_S seconds at most (default 1800). On every way out, TERM, INT
+# nudged by a rounding error. Then kl.py compares them. With prompt_texts.py's texts two servers are enough: the first
+# reads them for a, c1 and c2, the second for b, and prompt_kl.py compares.
+# Stop your own server first, and start it again afterwards: run.sh does neither. Each run takes both boxes' GPU locks and RUN_S seconds at most (default 1800). On every way out, TERM, INT
 # and HUP too, both servers are stopped and the locks given back; if that cannot be confirmed, the last lines say on which
 # box and what to look at. Nothing on the boxes watches over run.sh: if it is killed with SIGKILL, or node0 can no longer be
 # reached, a server can keep running, and a lock holder for RUN_S + 1800 seconds. To look, on each box (R: node0 0, node1 1):
@@ -36,6 +37,7 @@ for v in "$HOME" "$KDIR" "$TEXTS" "$CONF" "$BUILD"; do [[ $v != *[[:space:]]* ]]
 for kv in "$@"; do [[ $kv =~ ^[A-Z][A-Z0-9_]*=[^\']*$ && $kv != *$'\n'* ]] || wrong "not KEY=VALUE, or a quote in it: $kv"; done
 for kv in "$@"; do case $kv in SERVE_HOST=*|SERVE_PORT=*|RUN_ROOT=*|FORCE*=*) wrong "${kv%%=*} is the check's own";; esac; done
 python3 -c 'import numpy' || wrong "kl.py needs numpy on this box"
+PROMPTS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("window", 0))' "$TEXTS") || exit 2
 OUT=$HOME/tfp/qual/out/kl-$RID D=tfp/qual/kl/$RID   # D: under $HOME, on both boxes
 P="\$HOME/$D"
 
@@ -53,7 +55,8 @@ conf_of() {
     cat "$CONF"; echo
     echo "# ---- the KL check's run $name (kl/run.sh)"
     echo "SERVE_HOST=127.0.0.1"; echo "SERVE_PORT=$KL_PORT"; echo "API_KEY_FILE="; echo "RUN_ROOT='$P/runs'"
-    echo "PROMPT_CACHE_GIB=0"; echo "PROMPT_DISK_GIB=0"; echo "REPLY_STATES=0"
+    if [ "$PROMPTS" = 0 ]; then echo "PROMPT_CACHE_GIB=0"; else echo "PROMPT_CACHE_GIB=2"; fi  # (some prompts go on from others)
+    echo "PROMPT_DISK_GIB=0"; echo "REPLY_STATES=0"
     if [ "$STREAMS" -lt 2 ]; then echo "STREAMS=2"; fi
     if [ "$PARALLEL" -lt 2 ]; then echo "PARALLEL=2"; fi
     if [ "$ROUND_ROWS" -lt 16 ]; then echo "ROUND_ROWS=16"; fi
@@ -66,10 +69,14 @@ mkdir -p "$HOME/tfp/qual/out" "$HOME/tfp/qual/kl"
 mkdir "$OUT" 2>/dev/null || wrong "$OUT exists: take another RUN_ID"
 mkdir "$HOME/$D" 2>/dev/null || wrong "$HOME/$D exists: take another RUN_ID"
 under=("$@"); [ -z "$BUILD" ] || under+=("DEPLOY_DIR=$BUILD")
-runs=(a b c1 c2) compare=kl.py
-conf_of a "FORCE=$P/texts.json" "FORCE_OUT=$P/a.out"
+runs=(a b c1 c2) first=$P/a.out compare=kl.py
+if [ "$PROMPTS" != 0 ]; then
+  runs=(a b) first=$P/a.out,$P/c1.out,$P/c2.out compare=prompt_kl.py
+  under=(PREFILL_KL=- ${under[@]+"${under[@]}"})  # (another PREFILL_KL among the settings plants an error in b)
+fi
+conf_of a "FORCE=$P/texts.json" "FORCE_OUT=$first" $([ "$PROMPTS" = 0 ] || echo PREFILL_KL=-,0,1)
 conf_of b ${under[@]+"${under[@]}"} "FORCE=$P/texts.json" "FORCE_OUT=$P/b.out" "FORCE_REF=$P/a.out"
-for s in 1 2; do conf_of c$s "FORCE=$P/texts.json" "FORCE_OUT=$P/c$s.out" "FORCE_REF=$P/a.out" NUDGE=2 "NUDGE_SEED=$((s - 1))"; done
+[ "$PROMPTS" != 0 ] || for s in 1 2; do conf_of c$s "FORCE=$P/texts.json" "FORCE_OUT=$P/c$s.out" "FORCE_REF=$P/a.out" NUDGE=2 "NUDGE_SEED=$((s - 1))"; done
 cp "$OUT"/*.conf "$HOME/$D/"; cp "$TEXTS" "$OUT/texts.json"
 ssh -n node0 "mkdir -p tfp/qual/kl && mkdir $D" || wrong "node0 not reached, or it has $D already: take another RUN_ID"
 scp -q "$OUT"/*.conf "$OUT/texts.json" "$KDIR/drive.py" "node0:$D/" || { echo "node0 not reached" >&2; exit 1; }
@@ -133,7 +140,7 @@ own_root() {
   [ "$(box0 "RANK=0 c=$QCONF0; $q" | tail -1)" = "$QHOME0/$D/runs" ] && [ "$(box1 "RANK=1 c=$QCONF1; $q" | tail -1)" = "$HOME/$D/runs" ]
 }
 
-# one NAME: a server, its texts, its file brought here; everything stopped and released again
+# one NAME: a server, its texts, its files brought here; everything stopped and released again
 one() {
   set +m
   QCONF="\$HOME/$D/$1.conf" QRUN=kl-$RID-$1
@@ -152,9 +159,9 @@ one() {
   ql_lock || { echo "the GPU locks are taken: is your own server still running?" >&2; exit 1; }
   ql_start || { echo "run $1 did not start: ~/${QOUT#"$HOME/"}/driver.log" >&2; exit 1; }
   [ -n "$(ql_pid0)" ] || { echo "run $1: port $QPORT answers, but rank 0 has ended: ~/${QOUT#"$HOME/"}/driver.log" >&2; exit 1; }
-  outs=$D/$1.out
+  outs=$D/$1.out; if [ "$PROMPTS" != 0 ] && [ "$1" = a ]; then outs+=,$D/c1.out,$D/c2.out; fi
   SSH_S=$RUN_S ssh -n node0 "python3 $D/drive.py http://127.0.0.1:$QPORT $D/texts.json $outs $(printf %q "$QNAME")" 2>&1 | tee "$OUT/$1.log" || exit 1
-  local left0 left1; stop_ranks  # (rank 0 closes the file)
+  local left0 left1; stop_ranks  # (rank 0 closes its files)
   [ $left0 = 0 ] || { echo "run $1: rank 0 was not seen to stop" >&2; exit 1; }
   for f in ${outs//,/ }; do scp -q "node0:$f" "node0:$f.full" "$OUT/" || exit 1; done
   exit 0

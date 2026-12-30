@@ -5,12 +5,13 @@ kernel, another order of a sum or another device rounds differently, and from th
 check answers the question that is left: **is the output still as good, or did I add a bug?**
 
 It is a test tool. With its settings empty, a server does the same work and gives the same bits as without it. What
-stays is a few empty fields in memory: 88 bytes a server and 24 bytes a request, on each box.
+stays is a few empty fields in memory: 272 bytes a server and 32 bytes a request, on each box.
 
 - [What it measures](#what-it-measures)
 - [Run it](#run-it)
 - [Read the report](#read-the-report)
 - [A worked example](#a-worked-example)
+- [When prompts are read another way](#when-prompts-are-read-another-way)
 - [What it cannot tell you](#what-it-cannot-tell-you)
 - [How it works inside](#how-it-works-inside)
 
@@ -186,12 +187,95 @@ Look at the largest KL. 3.86 nats at one position sounds terrible. It is a colum
 model can only guess, and the nudged runs have positions like it: 5.13 in `c1`. Without the nudged runs I would have
 hunted a bug that was not there.
 
+## When prompts are read another way
+
+The check above looks at decode rounds. A change to the prompt pass needs its own texts and its own questions, because a
+prompt leaves one state behind and everything after it shares that state's error.
+
+```sh
+python3 tools/dsv41-hip/kl/prompt_texts.py MODEL_DIR/tokenizer.json BOOKS_DIR TEXTS_DIR
+tools/dsv41-hip/kl/run.sh TEXTS_DIR/prompt-normal.json my-prompts path/to/serve.conf SETTING=1
+```
+
+The books are the same. `prompt-quick.json` has 14 prompts of up to 10,000 tokens (2,866 positions),
+`prompt-normal.json` has 39 of up to 57,000 (8,425 positions). Some go on from the kept state of another, and some
+repeat a passage from far back. What is recorded is each prompt's last 128 rows, straight from the prompt pass, and 63
+to 319 positions of decode after it. Two servers are enough: the first reads every prompt three times, for `a`, `c1` and
+`c2`, and the second makes `b`. The nudge changes the prompt pass, before every fourth layer of the first half of the
+model. On my pair the server was away for about 12 minutes with `prompt-normal.json`.
+
+The nudge acts on a prompt chunk of 1,024 rows or more, in the same layers whether the chunk is read whole or in two
+halves.
+
+The report is `prompt_kl.py`'s and reads like the other one, with the same answers and exit codes. `SAME` needs at least
+8 families, 1,500 positions, enough of the tokens kept, an answer to all seven questions and a control that says `SAME`.
+Names are drawn anew for a whole family of prompts (a prompt and those that go on from it), never for single positions.
+Two of the questions are new: is one family worse, and does the error grow with the prompt's length?
+
+### A real bug it found
+
+I had moved the first half of the prompt pass to an NVIDIA card. The kernels passed 40 of 40 comparisons with known
+values, and 14 of 14 stored replies were bit-identical with the new code switched on. That said nothing: they were all
+short prompts, which most likely never reached it. Then this check (`prompt-quick.json`, measured on 2026-12-30, one run
+each, same pair and pack as above, earlier builds):
+
+| | Mean KL `b` / nudged | 95 % interval | Same likeliest token, `b` | Nudged | Answer |
+|---|---|---|---|---|---|
+| With the bug | 14.343 | 5.275 to 32.657 | 96.55 % | 98.67 and 98.60 % | `DIFFERENT` |
+| Fixed | 0.994 | 0.905 to 1.082 | 98.92 % | 98.67 and 98.60 % | `SAME` |
+| Fixed, `prompt-normal.json` | 0.922 | 0.812 to 1.032 | 98.35 % | 98.27 and 98.24 % | `SAME` |
+
+A step gave back its output where its input was wanted. Every kernel was right and the wiring was wrong. The report's
+list of reads helped to find the place: several prompts that fit in one chunk were 20 to 114 times worse, most longer
+ones hardly.
+
+Two things about these numbers. The runs are stored in the earlier file format, converted like the ones above. And in
+those builds the nudge also changed layers of the second half of the model when a chunk was read whole. This version
+does not. So `c1` and `c2` were nudged a little more on such chunks than they would be now, and new ratios can come out
+higher. That holds for the planted errors below too.
+
+### Errors I planted, and the ones it missed
+
+`PREFILL_KL=eLAYER:FROM:TO:STEPS` as the setting under test plants an error: before that layer, every value of those
+rows of each chunk goes that many bf16 steps up or down at random. I tried it with `prompt-quick.json` (measured, one
+run each):
+
+| Planted in rows 0 to 2,047 | Mean KL `b` / nudged | Answer |
+|---|---|---|
+| 1 step before layer 7 | 0.679 | `SAME`: **missed** |
+| 4 steps before layer 7 | 0.730 | `SAME`: **missed** |
+| 16 steps before layer 7 | 1.077 | `SAME`: **missed** |
+| 64 steps before layer 7 | 4.893 | `DIFFERENT` |
+| 64 steps before layer 0 | 2.893 | `DIFFERENT` |
+| 64 steps before layer 15 | 8.177 | `DIFFERENT` |
+
+Sixteen steps is an error of up to about 12 % in every value of one layer, and the check called it a rounding. The model
+absorbs that much, and its words are no worse than a nudged run's. So the check says whether the output suffers. It does
+**not** say that the code is free of bugs.
+
+How large must an excess be? I took the KLs of real runs and put an excess on them (derived, `prompt_kl.py --power`, 200
+trials a cell). The table has the smallest size I tried that was found in at least 8 of 10 trials. In the first number a
+prompt's state adds no error of its own to a run, in the second it adds a clear one. My pair was between the two.
+
+| The KL is larger | `prompt-quick.json` | `prompt-normal.json` |
+|---|---|---|
+| everywhere | 2 times in both | 1.5 times in both |
+| more and more with the prompt's length | 5 to 10 times | 3 to 5 times |
+| only in the last rows of a chunk | 10 times to not found at 10 | 5 to 10 times |
+
 ## What it cannot tell you
 
 - **`SAME` is not a proof.** It says that this change did no more harm than a rounding, on these texts, down to the size
   the interval gives. A bug that is smaller than the noise, or that needs a case these texts don't have, stays unseen.
   Keep your other tests: kernels against known values, and bit-identical replies wherever they can be had.
-- **It checks decode rounds only.** Prompts are read by all four runs, but the check does not look at that by itself.
+- **Two kinds of texts, two checks.** `quick.json` and `normal.json` judge decode rounds, `prompt-quick.json` and
+  `prompt-normal.json` judge how prompts are read. If you changed both, run both.
+- **Small or rare prompt errors stay unseen.** An error of 16 steps or fewer before layer 7 was missed. Two swapped
+  rows, one bad row or one stale slot in a kept window can be missed as well: they touch few of the words that are
+  measured. I tried a second tool that compares the kept states themselves. It is not included, because I set its limits
+  after I had seen the data and it still missed several planted errors. Use direct kernel tests for such bugs.
+- **Only prompt chunks of 1,024 rows and more are nudged.** A change that acts on shorter ones, or on pictures, has no
+  yardstick here.
 - **It does not check the drafter.** The words are forced, so no draft is ever judged. A broken drafter makes a server
   slow, not wrong, and this check will not notice.
 - **It does not check the short ways of the output head.** Forced rounds always bring all the logits to the host.
@@ -224,12 +308,19 @@ own `serve.conf` and with any `SERVE_HOST` but 127.0.0.1:
   over the same tokens. Each record also keeps a checksum of those tokens, and `kl.py` refuses runs that were made
   against another `a`. A file of other texts, or one with a record that is not whole, is refused at the start.
 - A result that cannot be written, on a full disk for example, ends both ranks with an error.
+- `PREFILL_KL` (both ranks, compared in the handshake): `zig/src/families/dsv41/prefill_kl.zig`. A comma list, and
+  `FORCE_OUT` is then a comma list of as many files. The texts are asked for once for each entry: `-` reads as always, a
+  number is a nudge with that seed, and `eLAYER:FROM:TO:STEPS` plants an error. When a pass ends, the prompt states it
+  kept go stale, so that the next pass reads every prompt itself.
 - `NUDGE` and `NUDGE_SEED` (both ranks, compared in the handshake): `zig/src/families/dsv41/nudge.zig`. Both ranks hold
   the same values and change them alike.
 
 The texts' file is `{"k": 1024, "full_every": 61, "texts": [{"name", "group", "prompt": [ids], "tokens": [ids], "rows":
 [16, 8, ...]}]}`. Texts of one `group` are sent at the same time, at most 32. You can write your own: longer ones, or
-the kind of text your change could hurt. A text of n tokens gives n - 1 positions.
+the kind of text your change could hurt. A text of n tokens gives n - 1 positions. Prompt texts have `"window": 128`
+beside `k` and `"from"` in each text: how many tokens a kept state must bring. A read that starts elsewhere is refused.
+
+To give another change its own kind of pass, add it to `Pass` in `prefill_kl.zig`.
 
 `python3 tools/dsv41-hip/test_kl.py` tests the tools without a pair (it needs `numpy`): made-up runs with a known
 answer, among them planted errors that must be found and pure noise that must not be flagged.

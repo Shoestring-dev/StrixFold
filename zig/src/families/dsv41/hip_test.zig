@@ -70,6 +70,7 @@ test {
     _ = @import("forced_test.zig");
     _ = @import("forced_chances.zig");
     _ = @import("nudge.zig");
+    _ = @import("prefill_kl.zig");
     _ = @import("stop_marker.zig");
     _ = @import("pair_exit.zig");
     _ = @import("disk.zig");

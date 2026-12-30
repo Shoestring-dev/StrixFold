@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """drive.py BASE TEXTS.json OUT MODEL: one run of the KL check (docs/KL-CHECK.md), on rank 0's box, to a server started with
 FORCE=TEXTS.json FORCE_OUT=OUT. Each text's prompt is sent as a completion, the texts of one group (at most 32) at the same time.
-Then OUT is looked through for positions nobody wrote. Python's own library only."""
+Then OUT is looked through for positions nobody wrote. With prompt_texts.py's texts OUT is PREFILL_KL's comma list, and the texts
+go one at a time, all of them once for every file. Python's own library only."""
 import json
 import os
 import re
@@ -80,16 +81,26 @@ def main(base, texts, out, model):
         sys.exit("BASE is a test server on this box: http://127.0.0.1:PORT")
     with open(texts) as f:
         file = json.load(f)
-    most = max(sum(t["group"] == g["group"] for t in file["texts"]) for g in file["texts"])
+    bad, t0 = [], time.time()
+    outs = out.split(",")
+    if file.get("window"):
+        groups = [(o, [t]) for o in outs for t in file["texts"]]
+    else:
+        groups = [(out, [t for t in file["texts"] if t["group"] == g]) for g in sorted({t["group"] for t in file["texts"]})]
+    most = max(len(now) for _, now in groups)
     if most > GROUP:
         sys.exit(f"{texts}: a group of {most} texts, at most {GROUP} are sent at the same time")
-    bad, t0 = [], time.time()
-    for g in sorted({t["group"] for t in file["texts"]}):
-        together(base, model, [t for t in file["texts"] if t["group"] == g], bad)
+    for i, (o, now) in enumerate(groups):
+        if i == 0 or o != groups[i - 1][0]:
+            print(f"---- {o}", flush=True)
+        together(base, model, now, bad)
         if bad:
             break
-    wrong, right = written(out)
-    bad += wrong
+    right = 0
+    for o in outs:
+        wrong, n = written(o)
+        bad += wrong
+        right += n
     print(f"{'FAILED: ' + '; '.join(bad) if bad else 'ALL POSITIONS WRITTEN'} ({right} in {time.time() - t0:.0f} s)", flush=True)
     return bool(bad)
 

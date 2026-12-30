@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""test_kl.py: the KL check's tools (docs/KL-CHECK.md) without a pair: kl.py on made-up runs whose answer is known, its record
-layout against forced.zig's, and kl/run.sh with two made-up boxes. Needs numpy; without it nothing is tested, and it says so."""
+"""test_kl.py: the KL check's tools (docs/KL-CHECK.md) without a pair: kl.py and prompt_kl.py on made-up runs whose answer is known, their
+record layout against forced.zig's, and kl/run.sh with two made-up boxes. Needs numpy; without it nothing is tested, and it says so."""
 import contextlib
 import ctypes
 import hashlib
@@ -68,9 +68,7 @@ SYSTEMCTL = r"""#!/bin/bash
 
 
 def server(port, fuse):
-    """A made-up rank 0: at its start it writes the file of a run (`made` in kl.py), then it answers with the texts."""
-    import http.server
-
+    """A made-up rank 0: at its start it writes the files of its runs (`made` in selftest.py), then it answers with the texts."""
     import selftest
     env = os.environ
     body = open(env["TF_DS_FORCE"], "rb").read()
@@ -81,10 +79,25 @@ def server(port, fuse):
         if os.fork():
             time.sleep(100)
         signal.alarm(8)
-    runs, m = selftest.made("larger" if fuse == "1" else "noise", 5, [len(t["tokens"]) - 1 for t in texts])
     ref = env.get("TF_DS_FORCE_REF")
+    if "TF_DS_PREFILL_KL" in env:
+        import prompt_kl
+        passes = env["TF_DS_PREFILL_KL"].split(",")
+        assert passes == ["-", "0", "1"] or len(passes) == 1
+        runs, m, _, _ = prompt_kl.made("layer" if passes[0] != "-" else "noise", 5)
+        first = ref
+        for path, r, how in zip(env["TF_DS_FORCE_OUT"].split(","), [runs[1]] if ref else [runs[0], *runs[2:]], passes, strict=True):
+            selftest.write(path, r, m, sha, 64, 61, first, how, prompt_kl.WINDOW)
+            first = first or path
+        return answer(port, texts, fuse, ghost)
+    runs, m = selftest.made("larger" if fuse == "1" else "noise", 5, [len(t["tokens"]) - 1 for t in texts])
     seed = env["TF_DS_NUDGE_SEED"] if "TF_DS_NUDGE" in env else None
     selftest.write(env["TF_DS_FORCE_OUT"], runs[0 if ref is None else 2 + int(seed) if seed else 1], m, sha, 64, 61, ref, f"nudge=2/{seed}" if seed else "")
+    answer(port, texts, fuse, ghost)
+
+
+def answer(port, texts, fuse, ghost):
+    import http.server
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def reply(self, x):
@@ -140,7 +153,7 @@ def layout(kl, selftest):
     line = re.search(r'const line = "(.*)";', zig)[1]
     if re.findall(r'\\"(\w+)\\":', line) != names or f'\\"forced\\": {kl.FORMAT},' not in line:
         return False
-    return list(fields.values()) == list(mine.values()) and set(fields) ^ set(mine) <= {"spare", "resumed"} and at == kl.META.itemsize
+    return list(fields.values()) == list(mine.values()) and set(fields) == set(mine) and at == kl.META.itemsize
 
 
 def driver():
@@ -204,7 +217,7 @@ def boxes(d):
         (home / "deploy/DEPLOY.json").write_text('{"commit": "70cfb8c"}')
         for f in ("rope-plain-cos", "rope-plain-sin", "rope-compressed-cos", "rope-compressed-sin"):
             with open(home / f"deploy/ds-kit/{f}.f32", "wb") as x:
-                x.truncate(16384 * 128)
+                x.truncate(65536 * 128)
         for r in "01":
             (tools / f"serve-rank{r}.sh").write_text(RANK.replace("@RANK@", r).replace("@TOOLS@", str(HERE)))
             (tools / f"serve-rank{r}.sh").chmod(0o755)
@@ -237,13 +250,13 @@ def reaper(on):
             pass
 
 
-def run(d, name, *more, stop=None, conf="my.conf", **extra):
+def run(d, name, *more, texts="texts.json", stop=None, conf="my.conf", **extra):
     """run.sh's exit code, what it said and what still runs. stop: a signal for its own process alone once that file is there."""
     env = {**os.environ, "HOME": str(d / "node1"), "KL_TEST": str(d), "KL_TEST_PYTHON": sys.executable, "PATH": f"{d}/bin:{os.environ['PATH']}", "KL_PORT": str(free_port()), **extra}
     env.pop("TF_SERVE_CONF", None)
     env["PYTHONPATH"] = str(Path(sys.modules["numpy"].__file__).parents[1])  # (it may be under the real home)
     with open(d / f"{name.strip('.')}.said", "w+") as said:
-        p = subprocess.Popen(["bash", KL / "run.sh", d / "texts.json", name, d / conf, *more], env=env, stdout=said, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(["bash", KL / "run.sh", d / texts, name, d / conf, *more], env=env, stdout=said, stderr=subprocess.STDOUT)
         if stop:
             end = time.monotonic() + 60
             while not list(d.glob(stop[1])) and time.monotonic() < end:
@@ -265,8 +278,9 @@ def main():
     except ImportError as e:
         print(f"SKIPPED: {e}")
         return 0
+    import prompt_kl
     import selftest
-    bad = selftest.selftest(20)
+    bad = selftest.selftest(20) + prompt_kl.selftest(20)
 
     def check(name, ok, text=""):
         nonlocal bad
@@ -349,6 +363,15 @@ def main():
         for f in left:
             with contextlib.suppress(OSError):
                 os.kill(int((d / f).read_text()), signal.SIGKILL)
+        texts = prompt_kl.fake_texts()
+        for i, x in enumerate(texts):
+            x["prompt"][0] = i
+        (d / "prompts.json").write_text(json.dumps(dict(k=64, full_every=61, window=prompt_kl.WINDOW, texts=texts)))
+        code, out, left = run(d, "p-same", "HC_SIDE=1", texts="prompts.json")
+        check("run.sh, prompts: a setting that only rounds: SAME", code == 0 and "ANSWER: SAME" in out and not left, out)
+        check("run.sh, prompts: two servers", len(list(d.glob("node0/tfp/qual/kl/p-same/runs/kl-*"))) == 2)
+        code, out, left = run(d, "p-bug", "PREFILL_KL=e7:0:2048:64", texts="prompts.json")
+        check("run.sh, prompts: a planted error: DIFFERENT, exit 1", code == 1 and "ANSWER: DIFFERENT" in out and not left, out)
     print("FAILED" if bad else "all passed")
     return bad > 0
 

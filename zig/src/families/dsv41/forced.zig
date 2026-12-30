@@ -2,6 +2,7 @@
 const std = @import("std");
 const lanes = @import("lanes");
 const chances = @import("forced_chances.zig");
+const prefill_kl = @import("prefill_kl.zig");
 
 pub const head_bytes = 4096;
 /// A stream's widest forced window: its rings hold the window before it and this many rows (prompt.ring_extra).
@@ -12,14 +13,24 @@ pub const Text = struct {
     prompt: []const u32,
     tokens: []const u32,
     rows: []const u8,
-    at: u32 = 0, // its first record (made by open)
+    from: u32 = 0, // the rows a kept state brings
+    // made by open
+    at: u32 = 0, // its first record
+    asked: u8 = 0,
+    ended: u8 = 0,
+    got: u32 = 0, // its records written in the pass asked for last, each counted once
 
     pub fn records(t: *const Text) usize {
         return t.tokens.len - 1;
     }
 };
 
-const File = struct { k: u32, full_every: u32, texts: []Text };
+const File = struct { k: u32, full_every: u32, window: u32 = 0, texts: []Text };
+
+/// A request of a text: which one, and in which pass over the file.
+pub const At = struct { text: u32, pass: u8 };
+
+const Out = struct { file: std.Io.File, full: std.Io.File, ref: bool };
 
 pub const Meta = extern struct {
     done: u32 = 1, // 0: never written; 1: right; 2: a logit that is not finite, the chances are NaN
@@ -30,7 +41,7 @@ pub const Meta = extern struct {
     row: u8, // in the round
     width: u8, // of the stream's window
     at: u8, // in the window
-    streams: u8,
+    streams: u8, // 0: a prompt's row (rows, row: of its chunk's part of the window; at: in the window)
     pad: [3]u8 = @splat(0),
     ms: f32, // the round's, without the logits' way to the host
     target: u32, // tokens[j + 1]
@@ -38,7 +49,7 @@ pub const Meta = extern struct {
     top: [2]u32 = @splat(0), // this run's two likeliest
     top_lp: [2]f32 = @splat(std.math.nan(f32)),
     rest: f32 = std.math.nan(f32), // the chance of all tokens without a value below
-    spare: u32 = 0,
+    resumed: u32 = 0, // the rows a kept state brought to the prompt
     ids: u32 = 0, // the crc32 of the tokens the values are of, in their order
 };
 
@@ -58,9 +69,11 @@ pub const Forced = struct {
     k: usize,
     vocab: usize,
     full_every: usize,
-    out: std.Io.File,
-    full: std.Io.File,
+    window: usize,
+    outs: []Out,
     ref: []const u8, // REF's records (empty: none)
+    now: At = undefined, // the prompt pass in hand (sink)
+    seen: []bool, // [records], in the pass asked for last
     listed: []bool, // [vocab], false between two rows
     ids: []u32, // [k]
     record: []align(4) u8,
@@ -84,45 +97,70 @@ pub const Forced = struct {
             for ([_][]const u32{ t.prompt, t.tokens }) |ids| for (ids) |id| if (id >= vocab) return error.BadForcedFile;
             for (file.texts[0..i]) |o| if (std.mem.eql(u32, o.prompt, t.prompt)) return error.ForcedPromptTwice;
             t.at = @intCast(n);
-            n += t.records();
-            for (0..t.records()) |j| sequence.update(std.mem.sliceAsBytes(&[3]u32{ @intCast(i), @intCast(j), t.tokens[j + 1] }));
+            if (file.window > 0 and (t.prompt.len < file.window or t.from > t.prompt.len - file.window)) return error.BadForcedFile;
+            n += file.window + t.records();
+            for (0..file.window + t.records()) |j| {
+                const p = t.prompt.len - file.window + j + 1; // (the token after the record's row)
+                sequence.update(std.mem.sliceAsBytes(&[3]u32{ @intCast(i), @intCast(j), if (p < t.prompt.len) t.prompt[p] else t.tokens[p - t.prompt.len] }));
+            }
         }
         var sha: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
-        x.* = .{ .arena = x.arena, .io = io, .texts = file.texts, .k = file.k, .vocab = vocab, .full_every = file.full_every, .out = undefined, .full = undefined, .ref = &.{}, .listed = try a.alloc(bool, vocab), .ids = try a.alloc(u32, file.k), .record = undefined };
+        x.* = .{ .arena = x.arena, .io = io, .texts = file.texts, .k = file.k, .vocab = vocab, .full_every = file.full_every, .window = file.window, .outs = &.{}, .ref = &.{}, .seen = try a.alloc(bool, n), .listed = try a.alloc(bool, vocab), .ids = try a.alloc(u32, file.k), .record = undefined };
+        @memset(x.seen, false);
         @memset(x.listed, false);
         const head = try a.alloc(u8, head_bytes);
-        const of: Of = .{ .texts_sha256 = &std.fmt.bytesToHex(sha, .lower), .sequence = sequence.final(), .records = n, .k = x.k, .vocab = vocab, .full_every = x.full_every };
-        var random: [16]u8 = undefined;
-        io.random(&random);
-        const run = std.fmt.bytesToHex(random, .lower);
-        var first: Run = .{ .run = &run, .how = how };
+        const of: Of = .{ .texts_sha256 = &std.fmt.bytesToHex(sha, .lower), .sequence = sequence.final(), .records = n, .k = x.k, .vocab = vocab, .full_every = x.full_every, .window = x.window };
+        var a_run: ?[]const u8 = null; // (its number: REF's, or the first file's)
         if (ref) |p| {
             const all = try cwd.readFileAlloc(io, p, a, .limited(1 << 32));
             if (all.len != head_bytes + n * recordBytes(x.k, false)) return error.ForcedRefIsOfAnotherFile;
-            first = std.json.parseFromSliceLeaky(Run, a, std.mem.trimEnd(u8, all[0..head_bytes], " \n"), .{ .ignore_unknown_fields = true }) catch return error.ForcedRefIsOfAnotherFile;
-            if (first.run.len != run.len) return error.ForcedRefIsOfAnotherFile;
+            const first = std.json.parseFromSliceLeaky(Run, a, std.mem.trimEnd(u8, all[0..head_bytes], " \n"), .{ .ignore_unknown_fields = true }) catch return error.ForcedRefIsOfAnotherFile;
+            if (first.run.len != 32) return error.ForcedRefIsOfAnotherFile;
+            a_run = first.run;
             try firstLine(head, first, first.run, of, false);
             if (!std.mem.eql(u8, all[0..head_bytes], head)) return error.ForcedRefIsOfAnotherFile;
             x.ref = all[head_bytes..];
             for (0..n) |i| if (!x.whole(x.ref[i * recordBytes(x.k, false) ..][0..recordBytes(x.k, false)])) return error.ForcedRefNotWhole;
         }
-        try firstLine(head, .{ .run = &run, .how = how }, first.run, of, ref != null);
-        x.record = try a.alignedAlloc(u8, .@"4", recordBytes(x.k, ref != null));
-        x.out = try cwd.createFile(io, out, .{});
-        errdefer x.out.close(io);
-        x.full = try cwd.createFile(io, try std.mem.concat(a, u8, &.{ out, ".full" }), .{});
-        errdefer x.full.close(io);
-        try x.out.setLength(io, head_bytes + n * x.record.len); // (a record nobody wrote reads as done = 0)
-        try x.out.writePositionalAll(io, head, 0);
-        try x.full.writePositionalAll(io, head, 0);
+        x.record = try a.alignedAlloc(u8, .@"4", recordBytes(x.k, false));
+        const outs = try a.alloc(Out, std.mem.countScalar(u8, out, ',') + 1);
+        errdefer x.closeOuts();
+        var it = std.mem.splitScalar(u8, out, ',');
+        var hows = std.mem.splitScalar(u8, how, ',');
+        for (outs, 0..) |*o, i| {
+            const name = it.next().?;
+            if (name.len == 0) return error.BadForcedOut;
+            o.ref = ref != null or i > 0;
+            o.file = try cwd.createFile(io, name, .{ .read = true });
+            o.full = cwd.createFile(io, try std.mem.concat(a, u8, &.{ name, ".full" }), .{}) catch |err| {
+                o.file.close(io);
+                return err;
+            };
+            x.outs = outs[0 .. i + 1];
+            var random: [16]u8 = undefined;
+            io.random(&random);
+            const run = std.fmt.bytesToHex(random, .lower);
+            if (a_run == null) a_run = try a.dupe(u8, &run);
+            try firstLine(head, .{ .run = &run, .how = hows.next() orelse "" }, a_run.?, of, o.ref);
+            try o.file.setLength(io, head_bytes + n * recordBytes(x.k, o.ref)); // (a record nobody wrote reads as done = 0)
+            try o.file.writePositionalAll(io, head, 0);
+            try o.full.writePositionalAll(io, head, 0);
+        }
         std.log.warn("dsv41: TF_DS_FORCE={s}: a test: requests with one of its {d} prompts are answered with its text, {d} positions to {s}", .{ path, x.texts.len, n, out });
         return x;
     }
 
+    fn closeOuts(x: *Forced) void {
+        for (x.outs) |o| {
+            o.full.close(x.io);
+            o.file.close(x.io);
+        }
+        x.outs = &.{};
+    }
+
     pub fn close(x: *Forced) void {
-        x.full.close(x.io);
-        x.out.close(x.io);
+        x.closeOuts();
         const gpa = x.arena.child_allocator;
         x.arena.deinit();
         gpa.destroy(x);
@@ -150,7 +188,7 @@ pub const Forced = struct {
     }
 
     /// The request's text, its tokens forced on the stream; null: a request like any other.
-    pub fn begin(x: *Forced, gpa: std.mem.Allocator, s: *lanes.Stream) !?u32 {
+    pub fn begin(x: *Forced, gpa: std.mem.Allocator, s: *lanes.Stream) !?At {
         const i = for (x.texts, 0..) |*t, i| {
             if (std.mem.eql(u32, t.prompt, s.prompt())) break i;
         } else return null;
@@ -159,47 +197,120 @@ pub const Forced = struct {
             std.log.err("dsv41: TF_DS_FORCE: {s} needs max_tokens {d} (not {d}) and ignore_eos", .{ t.name, t.tokens.len, s.max_new });
             return error.BadForcedRequest;
         }
+        const pass = if (x.window > 0) t.asked else 0;
+        if (pass > 0) for (x.texts) |*o| if (pass >= x.outs.len or o.ended < pass) {
+            std.log.warn("dsv41: TF_DS_FORCE: {s} is asked for time {d} before every text of the pass before had its reply, or there is no such pass", .{ t.name, pass + 1 });
+            return error.BadForcedRequest;
+        };
         s.think_open = false; // (neither its budget nor the loop guard may cut the text)
         s.think_budget = 0;
         s.loop_guard = false;
         s.force_rows = t.rows;
         s.force.clearRetainingCapacity();
         try s.force.appendSlice(gpa, t.tokens);
-        return @intCast(i);
+        t.asked += @intFromBool(x.window > 0);
+        t.got = 0;
+        @memset(x.seen[t.at..][0 .. x.window + t.records()], false);
+        return .{ .text = @intCast(i), .pass = pass };
+    }
+
+    /// The admission that `begin` was for failed: the pass is there to be asked for again.
+    pub fn giveBack(x: *Forced, at: At) void {
+        if (x.window > 0) x.texts[at.text].asked = at.pass;
+    }
+
+    /// The text's stream is gone. True when that ends a pass over the file which another follows.
+    pub fn ended(x: *Forced, at: At) bool {
+        if (x.window == 0) return false;
+        const mine = &x.texts[at.text];
+        if (mine.got != x.window + mine.records()) { // (cancelled, or failed: never a pass that is through)
+            std.log.warn("dsv41: TF_DS_FORCE: {s} ended after {d} of {d} positions: its pass {d} is not over", .{ mine.name, mine.got, x.window + mine.records(), at.pass + 1 });
+            mine.asked = at.pass;
+            return false;
+        }
+        mine.ended = at.pass + 1;
+        for (x.texts) |*t| if (t.ended != at.pass + 1) return false;
+        return at.pass + 1 < x.outs.len;
+    }
+
+    /// The prompt pass of a text begins at row `start`: as the file says, or its passes would not compare.
+    pub fn resumed(x: *Forced, at: At, start: usize) !void {
+        const t = &x.texts[at.text];
+        if (t.from == start) return;
+        std.log.warn("dsv41: TF_DS_FORCE: {s} is read from row {d}, not from {d} as its file says: a kept state is missing, or one too many is there", .{ t.name, start, t.from });
+        return error.ForcedTextReadElsewhere;
+    }
+
+    /// What takes the prompt's last rows of `at` (prefill_kl.Run.sink); null when the file does not ask for them.
+    pub fn sink(x: *Forced, at: At) ?prefill_kl.Sink {
+        if (x.window == 0) return null;
+        x.now = at;
+        return .{ .ctx = x, .take = takeRows };
+    }
+
+    fn takeRows(ctx: *anyopaque, start: usize, n: usize, logits: []const f32) anyerror!void {
+        const x: *Forced = @ptrCast(@alignCast(ctx));
+        const t = &x.texts[x.now.text];
+        const first = t.prompt.len - x.window;
+        if (start < first or start + n > t.prompt.len or logits.len != n * x.vocab) return error.KlCheckFailed;
+        for (0..n) |r| {
+            const p = start + r;
+            const i = p - first;
+            _ = try x.put(x.now, t.at + i, .{ .text = x.now.text, .j = @intCast(i), .round = std.math.maxInt(u32), .rows = @intCast(n), .row = @intCast(r), .width = @intCast(x.window), .at = @intCast(i), .streams = 0, .ms = 0, .target = if (p + 1 < t.prompt.len) t.prompt[p + 1] else t.tokens[0], .resumed = t.from }, logits[r * x.vocab ..][0..x.vocab]);
+        }
     }
 
     /// One row's record: row `at` of a window whose first row is token `first` of the text. The model's own next token.
-    pub fn row(x: *Forced, text: u32, first: usize, at: usize, width: usize, id: i32, in_round: usize, r: Round, logits: []const f32) !u32 {
-        const t = &x.texts[text];
+    pub fn row(x: *Forced, which: At, first: usize, at: usize, width: usize, id: i32, in_round: usize, r: Round, logits: []const f32) !u32 {
+        const t = &x.texts[which.text];
         const j = first + at;
         if (j >= t.tokens.len or id != @as(i64, t.tokens[j])) return error.ForcedRowIsNotTheText;
         if (j + 1 == t.tokens.len) return 0; // (the text's last token: nothing follows)
-        const n = t.at + j;
-        const m: *Meta = @ptrCast(x.record.ptr);
-        m.* = .{ .text = text, .j = @intCast(j), .round = r.round, .rows = @intCast(r.rows), .row = @intCast(in_round), .width = @intCast(width), .at = @intCast(at), .streams = @intCast(r.streams), .ms = @floatCast(r.ms), .target = t.tokens[j + 1] };
-        const values = x.record[@sizeOf(Meta)..];
+        const i = x.window + j;
+        return x.put(which, t.at + i, .{ .text = which.text, .j = @intCast(i), .round = r.round, .rows = @intCast(r.rows), .row = @intCast(in_round), .width = @intCast(width), .at = @intCast(at), .streams = @intCast(r.streams), .ms = @floatCast(r.ms), .target = t.tokens[j + 1], .resumed = t.from }, logits);
+    }
+
+    /// Record n of the pass's file. The likeliest token.
+    fn put(x: *Forced, which: At, n: usize, meta: Meta, logits: []const f32) !u32 {
+        const o = x.outs[which.pass];
+        const size = recordBytes(x.k, false);
+        const record = x.record[0..recordBytes(x.k, o.ref)];
+        const m: *Meta = @ptrCast(record.ptr);
+        const values = record[@sizeOf(Meta)..];
         const lps: []f32 = @alignCast(std.mem.bytesAsSlice(f32, values[values.len - 4 * x.k ..]));
-        if (x.ref.len > 0) {
-            @memcpy(std.mem.sliceAsBytes(x.ids), x.ref[n * recordBytes(x.k, false) + @sizeOf(Meta) ..][0 .. 4 * x.k]);
-        } else {
+        if (!o.ref) {
             chances.likeliest(logits, x.ids);
             @memcpy(values[0 .. 4 * x.k], std.mem.sliceAsBytes(x.ids));
+        } else if (x.ref.len > 0) {
+            @memcpy(std.mem.sliceAsBytes(x.ids), x.ref[n * size + @sizeOf(Meta) ..][0 .. 4 * x.k]);
+        } else {
+            // the file of this server's own first pass
+            const have = x.record[0 .. @sizeOf(Meta) + 4 * x.k];
+            const read = x.outs[0].file.readPositionalAll(x.io, have, head_bytes + n * size) catch 0;
+            if (read != have.len or !x.whole(have)) {
+                std.log.warn("dsv41: TF_DS_FORCE_OUT: record {d} of the first pass is not whole: the check is over", .{n});
+                return error.KlCheckFailed;
+            }
+            @memcpy(std.mem.sliceAsBytes(x.ids), have[@sizeOf(Meta)..]);
         }
+        m.* = meta;
         m.ids = std.hash.Crc32.hash(std.mem.sliceAsBytes(x.ids));
         chances.measure(logits, x.ids, x.listed, m, lps);
-        x.write(n, logits) catch |err| {
+        x.write(o, n, record, logits) catch |err| {
             std.log.warn("dsv41: TF_DS_FORCE_OUT cannot be written ({s}): the check is over", .{@errorName(err)});
             return error.KlCheckFailed;
         };
+        x.texts[which.text].got += @intFromBool(!x.seen[n]);
+        x.seen[n] = true;
         return m.top[0];
     }
 
     /// Record n, its `done` last: a record that says 1 has all its values, the whole logits too.
-    fn write(x: *Forced, n: usize, logits: []const f32) !void {
-        const at = head_bytes + n * x.record.len;
-        if (n % x.full_every == 0) try x.full.writePositionalAll(x.io, std.mem.sliceAsBytes(logits), head_bytes + n / x.full_every * logits.len * 4);
-        try x.out.writePositionalAll(x.io, x.record[4..], at + 4);
-        try x.out.writePositionalAll(x.io, x.record[0..4], at);
+    fn write(x: *Forced, o: Out, n: usize, record: []const u8, logits: []const f32) !void {
+        const at = head_bytes + n * record.len;
+        if (n % x.full_every == 0) try o.full.writePositionalAll(x.io, std.mem.sliceAsBytes(logits), head_bytes + n / x.full_every * logits.len * 4);
+        try o.file.writePositionalAll(x.io, record[4..], at + 4);
+        try o.file.writePositionalAll(x.io, record[0..4], at);
     }
 };
 
@@ -208,14 +319,14 @@ const Run = struct { run: []const u8, how: []const u8 };
 
 /// What every run of a texts' file has in common.
 const Of = struct { texts_sha256: []const u8, sequence: u32, // of each record's text, j and target
-    records: usize, k: usize, vocab: usize, full_every: usize };
+    records: usize, k: usize, vocab: usize, full_every: usize, window: usize };
 
 /// OUT's first line, and OUT.full's. a: the run whose tokens it goes by, REF's or itself.
 fn firstLine(head: []u8, r: Run, a: []const u8, of: Of, ref: bool) !void {
     @memset(head, ' ');
     head[head.len - 1] = '\n';
-    const line = "{{\"forced\": 3, \"run\": \"{s}\", \"a\": \"{s}\", \"how\": \"{s}\", \"texts_sha256\": \"{s}\", \"sequence\": {d}, \"records\": {d}, \"k\": {d}, \"vocab\": {d}, \"full_every\": {d}, \"ref\": {}}}";
-    _ = try std.fmt.bufPrint(head[0 .. head.len - 1], line, .{ r.run, a, r.how, of.texts_sha256, of.sequence, of.records, of.k, of.vocab, of.full_every, ref });
+    const line = "{{\"forced\": 3, \"run\": \"{s}\", \"a\": \"{s}\", \"how\": \"{s}\", \"texts_sha256\": \"{s}\", \"sequence\": {d}, \"records\": {d}, \"k\": {d}, \"vocab\": {d}, \"full_every\": {d}, \"window\": {d}, \"ref\": {}}}";
+    _ = try std.fmt.bufPrint(head[0 .. head.len - 1], line, .{ r.run, a, r.how, of.texts_sha256, of.sequence, of.records, of.k, of.vocab, of.full_every, of.window, ref });
 }
 
 // ---- tests ----
@@ -257,7 +368,7 @@ const Loop = struct {
                 const id = if (r == 0) w.pending else w.tokens[r - 1];
                 var logits: [100]f32 = @splat(0);
                 logits[id] = 1; // (each record tells its row's token)
-                _ = try l.x.row(text, first, r, w.rows(), @intCast(id), row0 + r, .{ .round = l.x.rounds, .rows = rows, .streams = windows.len, .ms = 1 }, &logits);
+                _ = try l.x.row(.{ .text = text, .pass = 0 }, first, r, w.rows(), @intCast(id), row0 + r, .{ .round = l.x.rounds, .rows = rows, .streams = windows.len, .ms = 1 }, &logits);
             }
             row0 += w.rows();
         }
@@ -289,7 +400,7 @@ fn through(dir: *std.testing.TmpDir, json: []const u8, ref: bool, widths: *std.A
     for (x.texts, ss[0..x.texts.len], 0..) |t, *s, i| {
         s.* = try .init(gpa, .{ .id = t.name, .prompt = t.prompt, .max_new = @intCast(t.tokens.len), .eos = &.{}, .think_close = &.{ 90, 91 }, .think_end = 91, .think_budget = 5, .loop_guard = true });
         l.texts[i] = s;
-        try t_.expectEqual(@as(?u32, @intCast(i)), try x.begin(gpa, s));
+        try t_.expectEqual(At{ .text = @intCast(i), .pass = 0 }, (try x.begin(gpa, s)).?);
     }
     defer for (ss[0..x.texts.len]) |*s| s.deinit(gpa);
     for (ss[0..x.texts.len]) |*s| try engine.addStream(s);

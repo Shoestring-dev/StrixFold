@@ -236,10 +236,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.lanes.fill_images = try fillImagesOf(getenv("TF_DS_FILL_IMAGES"));
     // TF_DS_FORCE, a test: requests with a prompt of this file are answered with its text (forced.zig)
     var nudged: [16]u8 = undefined;
-    const how = if (st.m.nudge_set) |x| std.mem.trimStart(u8, try x.plan(&nudged), " ") else "";
+    const how = if (st.m.prefill_kl) |*k| k.set.text else if (st.m.nudge_set) |x| std.mem.trimStart(u8, try x.plan(&nudged), " ") else "";
     if (nonEmpty(getenv("TF_DS_FORCE"))) |path|
         st.lanes.forced = try @import("forced.zig").Forced.open(gpa, io, path, nonEmpty(getenv("TF_DS_FORCE_OUT")) orelse return error.NoForceOut, nonEmpty(getenv("TF_DS_FORCE_REF")), st.m.vocab, st.m.eng.round_rows, how);
     errdefer if (st.lanes.forced) |x| x.close();
+    if (st.m.prefill_kl) |*k| {
+        const x = st.lanes.forced orelse return error.PrefillKlNeedsForcedTexts;
+        if (x.window != st.m.cfg.window or x.outs.len != k.set.n) return error.PrefillKlNeedsAnOutAPass;
+    } else if (st.lanes.forced) |x| if (x.window != 0 or x.outs.len != 1) return error.ForcedTextsNeedPrefillKl;
     // structured output: each token's bytes, for the draws that keep a reply inside its grammar (rank 0 draws)
     st.vocab = lanes.grammar.vocab.load(gpa, io, dir) catch |e| blk: {
         std.log.warn("structured output off: {s}/tokenizer.json is not a byte-level BPE vocabulary this engine reads ({s})", .{ dir, @errorName(e) });
