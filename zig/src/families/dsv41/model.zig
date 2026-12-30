@@ -975,8 +975,14 @@ pub const Model = struct {
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
             .round_index = m.round_index,
+            .rocm_root = rocmRootId(),
         });
         return id;
+    }
+
+    fn rocmRootId() []const u8 {
+        const w = launchId("TF_DS_ROCM_ROOT_HASH");
+        return if (std.mem.eql(u8, w, "-")) "" else w;
     }
 
     /// TF_DS_HC_INLINE into tri_hc.inline_mix, before identity puts it in the plan text: the one value the rounds run.
@@ -1021,7 +1027,8 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after coll_fold_hcpre2, only when on
+        rocm_root: []const u8 = "", // TF_DS_ROCM_ROOT_HASH: " rocm_root=<16 hex>" last, only when set
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1055,7 +1062,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1067,6 +1074,7 @@ pub const Model = struct {
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
+            if (p.rocm_root.len > 0) " rocm_root=" else "", p.rocm_root,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -2357,8 +2365,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
         .round_index = .check,
+        .rocm_root = "0123456789abcdef",
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check rocm_root=0123456789abcdef"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
@@ -2489,4 +2498,17 @@ test "the plan text names TF_DS_HIPBLASLT's solution and the vision files' hashe
     p.hipblaslt = 0;
     p.vision = Model.visionId(null);
     try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " vision=-"));
+}
+
+test "TF_DS_ROCM_ROOT_HASH enters planText only when set, keeping default stock identity unchanged" {
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false, .rocm_root = "0123456789abcdef" };
+    var a: [Model.plan_text_max]u8 = undefined;
+    var b: [Model.plan_text_max]u8 = undefined;
+    const on = try Model.planText(&a, p);
+    try std.testing.expect(std.mem.endsWith(u8, on, " rocm_root=0123456789abcdef"));
+    p.rocm_root = "";
+    const off = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
 }
