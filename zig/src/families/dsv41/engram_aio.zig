@@ -43,6 +43,7 @@ fn ioDestroy(ctx: aio_context_t) usize {
     return linux.syscall1(.io_destroy, ctx);
 }
 
+/// Can itself block, without a limit.
 fn ioSubmit(ctx: aio_context_t, n: usize, cbs: [*]*Iocb) isize {
     return @bitCast(linux.syscall3(.io_submit, ctx, n, @intFromPtr(cbs)));
 }
@@ -98,6 +99,18 @@ pub const Aio = struct {
         a.live.deinit(a.gpa);
         a.gpa.free(a.ring);
         a.gpa.destroy(a);
+    }
+
+    /// Whether every read in flight lands within limit_ns; if not, deinit would wait for them without end.
+    pub fn drain(a: *Aio, limit_ns: u64) bool {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        const t0 = std.Io.Timestamp.now(a.io, .awake);
+        while (a.inFlight()) : (a.reap()) if (t0.durationTo(std.Io.Timestamp.now(a.io, .awake)).nanoseconds > limit_ns) {
+            std.log.warn("dsv41: Engram reads did not end within {d} ms: they are left behind", .{limit_ns / std.time.ns_per_ms});
+            return false;
+        };
+        return true;
     }
 
     fn inFlight(a: *Aio) bool {
@@ -239,22 +252,24 @@ pub const Aio = struct {
 
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
-        while (true) {
-            a.mutex.lockUncancelable(a.io);
-            defer a.mutex.unlock(a.io);
-            const b = a.batches.getPtr(id) orelse return;
-            a.reap();
-            if (b.left == 0) {
-                const failed = b.failed;
-                if (a.batches.fetchRemove(id)) |kv| a.freeBatch(kv.value);
-                for (a.live.items, 0..) |l, k| if (l[0] == id) {
-                    _ = a.live.orderedRemove(k);
-                    break;
-                };
-                if (failed) return error.ReadFailed;
-                return;
-            }
-        }
+        while (!try a.done(id)) {}
+    }
+
+    /// wait's one look, for a caller with a limit of its own: true once batch `id`'s rows are all in (and forgotten).
+    pub inline fn done(a: *Aio, id: u64) !bool {
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        const b = a.batches.getPtr(id) orelse return true;
+        a.reap();
+        if (b.left != 0) return false;
+        const failed = b.failed;
+        if (a.batches.fetchRemove(id)) |kv| a.freeBatch(kv.value);
+        for (a.live.items, 0..) |l, k| if (l[0] == id) {
+            _ = a.live.orderedRemove(k);
+            break;
+        };
+        if (failed) return error.ReadFailed;
+        return true;
     }
 };
 
