@@ -5,23 +5,32 @@ const slab = dsv41.card.slab;
 const cardz = dsv41.card_cuda;
 const glue = cardz.glue;
 const sched = cardz.sched;
+const fg = dsv41.card_fill_cuda.fg;
 const C = @import("glue_h");
 const t = std.testing;
 
+test {
+    _ = @import("fill_card_test.zig");
+}
+
 const structs = .{
-    .{ glue.GLayer, "tf_ds_exl3_glayer" },                   .{ glue.GArgs, "tf_ds_exl3_gargs" },
-    .{ glue.PairArgs, "tf_ds_card_pair_args" },              .{ glue.RLayer, "tf_ds_exl3_rlayer" },
-    .{ glue.RArgs, "tf_ds_exl3_rargs" },                     .{ glue.HcArgs, "tf_ds_card_hc_args" },
-    .{ glue.EmbedArgs, "tf_ds_card_embed_args" },            .{ glue.EngramArgs, "tf_ds_card_engram_args" },
-    .{ glue.AttnArgs, "tf_ds_card_attn_args" },              .{ glue.QKvNormArgs, "tf_ds_card_q_kv_norm_args" },
-    .{ glue.KvStoreArgs, "tf_ds_card_kv_store_args" },       .{ glue.RopeQdArgs, "tf_ds_card_rope_qd_args" },
-    .{ glue.IndexArgs, "tf_ds_card_index_args" },            .{ glue.IndexSelectArgs, "tf_ds_card_index_select_args" },
-    .{ glue.GateLogitsArgs, "tf_ds_card_gate_logits_args" }, .{ glue.RoutePartsArgs, "tf_ds_card_route_parts_args" },
-    .{ glue.HeadFiniteArgs, "tf_ds_card_head_finite_args" }, .{ glue.SwigluArgs, "tf_ds_card_swiglu_args" },
-    .{ glue.HeadArgmaxArgs, "tf_ds_card_head_argmax_args" }, .{ glue.HeadTopkArgs, "tf_ds_card_head_topk_args" },
-    .{ glue.PollArgs, "tf_ds_card_poll_args" },              .{ glue.Part, "tf_ds_card_part" },
-    .{ glue.PublishArgs, "tf_ds_card_publish_args" },        .{ glue.Span, "tf_ds_card_span" },
-    .{ glue.SpansArgs, "tf_ds_card_spans_args" },            .{ glue.Grid, "tf_ds_card_grid" },
+    .{ fg.MixArgs, "tf_ds_card_fill_mix_args" },              .{ fg.FinishArgs, "tf_ds_card_fill_finish_args" },
+    .{ fg.EngramRotArgs, "tf_ds_card_fill_engram_rot_args" }, .{ fg.CompressArgs, "tf_ds_card_fill_compress_args" },
+    .{ fg.AttnArgs, "tf_ds_card_fill_attn_args" },            .{ fg.RingArgs, "tf_ds_card_fill_ring_args" },
+    .{ fg.WaitArgs, "tf_ds_card_fill_wait_args" },            .{ fg.State, "tf_ds_card_fill_state" },
+    .{ glue.GLayer, "tf_ds_exl3_glayer" },                    .{ glue.GArgs, "tf_ds_exl3_gargs" },
+    .{ glue.PairArgs, "tf_ds_card_pair_args" },               .{ glue.RLayer, "tf_ds_exl3_rlayer" },
+    .{ glue.RArgs, "tf_ds_exl3_rargs" },                      .{ glue.HcArgs, "tf_ds_card_hc_args" },
+    .{ glue.EmbedArgs, "tf_ds_card_embed_args" },             .{ glue.EngramArgs, "tf_ds_card_engram_args" },
+    .{ glue.AttnArgs, "tf_ds_card_attn_args" },               .{ glue.QKvNormArgs, "tf_ds_card_q_kv_norm_args" },
+    .{ glue.KvStoreArgs, "tf_ds_card_kv_store_args" },        .{ glue.RopeQdArgs, "tf_ds_card_rope_qd_args" },
+    .{ glue.IndexArgs, "tf_ds_card_index_args" },             .{ glue.IndexSelectArgs, "tf_ds_card_index_select_args" },
+    .{ glue.GateLogitsArgs, "tf_ds_card_gate_logits_args" },  .{ glue.RoutePartsArgs, "tf_ds_card_route_parts_args" },
+    .{ glue.HeadFiniteArgs, "tf_ds_card_head_finite_args" },  .{ glue.SwigluArgs, "tf_ds_card_swiglu_args" },
+    .{ glue.HeadArgmaxArgs, "tf_ds_card_head_argmax_args" },  .{ glue.HeadTopkArgs, "tf_ds_card_head_topk_args" },
+    .{ glue.PollArgs, "tf_ds_card_poll_args" },               .{ glue.Part, "tf_ds_card_part" },
+    .{ glue.PublishArgs, "tf_ds_card_publish_args" },         .{ glue.Span, "tf_ds_card_span" },
+    .{ glue.SpansArgs, "tf_ds_card_spans_args" },             .{ glue.Grid, "tf_ds_card_grid" },
 };
 
 test "every struct has the C compiler's size, fields and offsets" {
@@ -84,11 +93,11 @@ test "the constants are the headers'" {
     }
 }
 
-const Rand = struct {
+pub const Rand = struct {
     r: std.Random,
 
     /// An address or length: mostly aligned to 16, sometimes off by a little, sometimes 0.
-    fn wide(x: Rand) u64 {
+    pub fn wide(x: Rand) u64 {
         const v = x.r.int(u36) & ~@as(u64, 4095);
         return switch (x.r.uintLessThan(u8, 24)) {
             0 => 0,
@@ -106,7 +115,7 @@ const Rand = struct {
     }
 
     /// Fills every field of an args struct so that the C twin gets the same bytes.
-    fn fill(x: Rand, p: anytype) void {
+    pub fn fill(x: Rand, p: anytype) void {
         const S = @typeInfo(@TypeOf(p)).pointer.child;
         inline for (@typeInfo(S).@"struct".field_names) |n| {
             const f = &@field(p, n);
@@ -116,7 +125,7 @@ const Rand = struct {
                 i32 => f.* = x.small(),
                 u32 => f.* = if (x.r.uintLessThan(u8, 8) == 0) x.r.int(u32) else x.r.uintLessThan(u32, slab.bytes / 16 + 64) * 16,
                 f32 => f.* = x.r.float(f32),
-                [4]u64 => for (f) |*v| {
+                [2]u64, [4]u64 => for (f) |*v| {
                     v.* = x.wide();
                 },
                 [3]glue.Part => for (f) |*v| x.fill(v),
@@ -126,7 +135,7 @@ const Rand = struct {
     }
 };
 
-fn twin(comptime T: type, p: anytype) *const T {
+pub fn twin(comptime T: type, p: anytype) *const T {
     return @ptrCast(@alignCast(p));
 }
 
@@ -213,7 +222,7 @@ test "grids and scratch sizes" {
     for ([_]i32{ 1, 4096, 4097, slab.vocab }) |n| try t.expectEqual(@as(u32, @intCast(C.tf_ds_card_head_tiles(n))), glue.headTiles(n));
 }
 
-fn sameGrid(c: C.tf_ds_card_grid, z: glue.Grid) !void {
+pub fn sameGrid(c: C.tf_ds_card_grid, z: glue.Grid) !void {
     try t.expectEqualSlices(u8, std.mem.asBytes(&c), std.mem.asBytes(&z));
 }
 

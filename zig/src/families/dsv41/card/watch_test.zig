@@ -47,6 +47,7 @@ fn Gone(comptime in: enum { round, launch, start, copy, close, slow, halt, none 
             for (&c.s.streams, 1..) |*s, i| s.* = .{ .d = &c.d, .handle = @ptrFromInt(i * 16) };
             c.broken = false;
             c.thread = null;
+            c.job = null;
             c.turn = .init(0);
             c.busy = .init(0);
             c.ending = false;

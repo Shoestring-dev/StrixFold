@@ -245,6 +245,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_card.addImport("dsv41", withCard(b, engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
     ds_card.addImport("cuda", cuda);
     b.step("tf-dsv41-card-round", "Whole rounds through the card's scheduler, on made-up inputs: agreement, faults, memory, weights").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = ds_card }), .{}).step);
+    // the same for a prompt chunk (card/fill_card.zig)
+    const ds_fill = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/fill_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_fill.addImport("dsv41", ds_card.import_table.get("dsv41").?);
+    ds_fill.addImport("cuda", cuda);
+    b.step("tf-dsv41-card-fill", "Whole prompt chunks through the card's scheduler: cuts, faults, times").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-fill", .root_module = ds_fill }), .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 

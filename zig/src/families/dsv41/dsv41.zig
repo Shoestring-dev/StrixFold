@@ -51,6 +51,8 @@ pub const draft2d = @import("draft2d.zig");
 pub const card = @import("card/api.zig");
 /// The card itself over CUDA, in a build that has its kernels.
 pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
+/// Its side of prompt chunks (Options.open_fill_card), in the same builds.
+pub const card_fill_cuda = if (@import("card_build").on) @import("card/fill_card.zig") else struct {};
 pub const card_fill = @import("card/fill_api.zig");
 pub const card_state = @import("card/state.zig");
 pub const card_link = @import("card/link.zig");
@@ -116,6 +118,7 @@ test {
     refAll(draft2d);
     refAll(card);
     refAll(card_cuda);
+    refAll(card_fill_cuda);
     refAll(card_fill);
     refAll(card_state);
     _ = @import("card/state_test.zig");

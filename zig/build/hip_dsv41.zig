@@ -442,15 +442,18 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // rank 0's server (tensorfold-native with the HIP engine host) and rank 1 (tf-dsv41-lanes), tf-hip-kit, the kit
     const native = b.step("native-hip", "tensorfold-native (rank 0) and tf-dsv41-lanes (rank 1) for HIP, tf-hip-kit and the dsv41 kit into zig-out/native-hip");
     const eng = hipEngines(b, target, optimize, o, card);
-    // the card's rounds with the server's own module and kernels, for the node with the card (card/round_main.zig)
-    if (card) |c| b.step("tf-dsv41-card-kit", "tf-dsv41-card-round with the card's kernels built in, into zig-out/card-kit").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = b.createModule(.{
-        .root_source_file = b.path("zig/src/families/dsv41/card/round_main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .strip = true,
-        .imports = &.{ .{ .name = "dsv41", .module = eng.dsv41 }, .{ .name = "cuda", .module = c.cuda } },
-    }) }), .{ .dest_dir = .{ .override = .{ .custom = "card-kit" } } }).step);
+    // the card's rounds and prompt chunks with the server's own module and kernels, for the node with the card
+    if (card) |c| {
+        const kit = b.step("tf-dsv41-card-kit", "tf-dsv41-card-round and tf-dsv41-card-fill with the card's kernels built in, into zig-out/card-kit");
+        for ([_][2][]const u8{ .{ "tf-dsv41-card-round", "round_main" }, .{ "tf-dsv41-card-fill", "fill_main" } }) |x| kit.dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = x[0], .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("zig/src/families/dsv41/card/{s}.zig", .{x[1]})),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = true,
+            .imports = &.{ .{ .name = "dsv41", .module = eng.dsv41 }, .{ .name = "cuda", .module = c.cuda } },
+        }) }), .{ .dest_dir = .{ .override = .{ .custom = "card-kit" } } }).step);
+    }
     // the HTTP side keeps its safety checks; the engine below it runs at `optimize` (as zig/build/cuda.zig's server)
     const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
     const server = b.addExecutable(.{ .name = "tensorfold-native", .root_module = b.createModule(.{

@@ -30,7 +30,10 @@ const code_bytes = 256 << 20;
 
 const stream_names = [slab.max_groups][]const u8{ "the first group's stream", "the second group's stream" };
 /// The limit on a whole start, beside a call's: the weights come from a disk, and a driver may compile the kernels.
-const start_ns = api.card_start_s * std.time.ns_per_s;
+pub const start_ns = api.card_start_s * std.time.ns_per_s;
+
+/// Launches the card's thread makes in a round's place. The job takes the context itself and writes its own fault.
+pub const Job = struct { ptr: *anyopaque, run: *const fn (ptr: *anyopaque) anyerror!void };
 
 pub const Impl = struct {
     gpa: std.mem.Allocator,
@@ -59,6 +62,8 @@ pub const Impl = struct {
     thread: ?std.Thread = null,
     turn: std.atomic.Value(u32) = .init(0),
     busy: std.atomic.Value(u32) = .init(0),
+    /// What the thread runs instead of a round's launches; set by start.
+    job: ?Job = null,
     ending: bool = false,
     watch: Watch = .{},
 
@@ -68,16 +73,17 @@ pub const Impl = struct {
             while (c.turn.load(.acquire) == seen) futexWait(&c.turn, seen);
             seen +%= 1;
             if (c.ending) return;
-            c.launchAll() catch {
+            c.launch() catch {
                 c.broken = true;
-                c.give_up(.driver);
+                if (c.job == null) c.give_up(.driver); // (a job's failure is told by the job)
             };
             c.busy.store(0, .release);
             futexWake(&c.busy);
         }
     }
 
-    fn launchAll(c: *Impl) !void {
+    fn launch(c: *Impl) !void {
+        if (c.job) |j| return j.run(j.ptr);
         try c.enter();
         defer c.leave();
         c.s.queue(&c.last) catch |err| {
@@ -87,8 +93,16 @@ pub const Impl = struct {
         };
     }
 
-    /// Until the round is queued. The launches wait for nothing: about 2 ms.
-    fn queued(c: *Impl) void {
+    /// Wakes the thread for a round (null) or a job. Only after idle.
+    pub fn start(c: *Impl, job: ?Job) void {
+        c.job = job;
+        c.busy.store(1, .monotonic);
+        _ = c.turn.fetchAdd(1, .release);
+        futexWake(&c.turn);
+    }
+
+    /// Until the round or job is queued. The launches wait for nothing.
+    pub fn queued(c: *Impl) void {
         var turns: usize = 0;
         while (c.busy.load(.acquire) != 0) : (turns += 1) {
             if (turns > 2000) futexWait(&c.busy, 1) else std.atomic.spinLoopHint();
@@ -96,8 +110,8 @@ pub const Impl = struct {
     }
 
     /// queued() before new work: the call before it has waited for the launches already, unless it failed.
-    fn idle(c: *Impl, what: []const u8) void {
-        c.watch.arm(c.mem, what, "");
+    pub fn idle(c: *Impl, mem: api.Slab, what: []const u8) void {
+        c.watch.arm(mem, what, "");
         defer c.watch.disarm();
         c.queued();
     }
@@ -106,7 +120,7 @@ pub const Impl = struct {
         try c.ctx.makeCurrent();
     }
 
-    fn leave(c: *Impl) void {
+    pub fn leave(c: *Impl) void {
         _ = c.d.api.cuCtxSetCurrent(null);
     }
 
@@ -126,7 +140,7 @@ pub const Impl = struct {
 
     fn queueRound(ptr: *anyopaque, d: *const api.Desc) anyerror!void {
         const c = of(ptr);
-        c.idle("the launches before a decode round");
+        c.idle(c.mem, "the launches before a decode round");
         if (c.broken or c.mem.failed()) return error.CollectiveFailed; // (no launch after a fault, whoever's)
         if (!c.s.accepts(d, c.context, c.pool, c.streams)) {
             std.log.err("dsv41: card round {d}: {d} rows in {d} groups, bucket {d}, head {d}: not a round the card takes", .{ d.epoch, d.rows, d.groups, d.bucket, d.head });
@@ -136,9 +150,7 @@ pub const Impl = struct {
         }
         c.ran = true;
         c.last = d.*;
-        c.busy.store(1, .monotonic);
-        _ = c.turn.fetchAdd(1, .release);
-        futexWake(&c.turn);
+        c.start(null);
     }
 
     fn finish(ptr: *anyopaque) anyerror!void {
