@@ -11,6 +11,7 @@ pub const sched = @import("sched.zig");
 const checks = @import("card_check.zig");
 const Registered = @import("host_map.zig").Registered;
 const Sched = sched.Sched;
+const Watch = @import("watch.zig").Watch;
 const Io = std.Io;
 
 /// The kernels' code, a cubin or fatbin each (8-byte aligned).
@@ -21,10 +22,15 @@ pub const Setup = struct {
     images: *const Images, // open: the build's own
     /// false: the state and the epochs untouched by the start's rounds.
     selftest: bool = true,
+    start_ns: u64 = start_ns,
 };
 
 /// Card memory for the modules' code, the kernels' stacks and the driver's own pools, beyond the buffers.
 const code_bytes = 256 << 20;
+
+const stream_names = [slab.max_groups][]const u8{ "the first group's stream", "the second group's stream" };
+/// The limit on a whole start, beside a call's: the weights come from a disk, and a driver may compile the kernels.
+const start_ns = api.card_start_s * std.time.ns_per_s;
 
 pub const Impl = struct {
     gpa: std.mem.Allocator,
@@ -54,8 +60,9 @@ pub const Impl = struct {
     turn: std.atomic.Value(u32) = .init(0),
     busy: std.atomic.Value(u32) = .init(0),
     ending: bool = false,
+    watch: Watch = .{},
 
-    fn loop(c: *Impl) void {
+    pub fn loop(c: *Impl) void {
         var seen: u32 = 0;
         while (true) {
             while (c.turn.load(.acquire) == seen) futexWait(&c.turn, seen);
@@ -88,6 +95,13 @@ pub const Impl = struct {
         }
     }
 
+    /// queued() before new work: the call before it has waited for the launches already, unless it failed.
+    fn idle(c: *Impl, what: []const u8) void {
+        c.watch.arm(c.mem, what, "");
+        defer c.watch.disarm();
+        c.queued();
+    }
+
     pub fn enter(c: *Impl) !void {
         try c.ctx.makeCurrent();
     }
@@ -112,7 +126,7 @@ pub const Impl = struct {
 
     fn queueRound(ptr: *anyopaque, d: *const api.Desc) anyerror!void {
         const c = of(ptr);
-        c.queued();
+        c.idle("the launches before a decode round");
         if (c.broken or c.mem.failed()) return error.CollectiveFailed; // (no launch after a fault, whoever's)
         if (!c.s.accepts(d, c.context, c.pool, c.streams)) {
             std.log.err("dsv41: card round {d}: {d} rows in {d} groups, bucket {d}, head {d}: not a round the card takes", .{ d.epoch, d.rows, d.groups, d.bucket, d.head });
@@ -129,11 +143,17 @@ pub const Impl = struct {
 
     fn finish(ptr: *anyopaque) anyerror!void {
         const c = of(ptr);
+        c.watch.arm(c.mem, "a decode round", "its launches");
+        defer c.watch.disarm();
         c.queued();
+        c.watch.next("the context");
         // an error here is check's to report: the caller still has the link to finish
         c.enter() catch return c.dead();
         defer c.leave();
-        for (c.s.streams) |x| x.synchronize() catch c.dead();
+        for (c.s.streams, stream_names) |x, name| {
+            c.watch.next(name);
+            x.synchronize() catch c.dead();
+        }
     }
 
     fn dead(c: *Impl) void {
@@ -164,6 +184,8 @@ pub const Impl = struct {
     fn logits(ptr: *anyopaque, rows: usize) anyerror!void {
         const c = of(ptr);
         if (!c.ran or c.broken or rows != c.last.rows) return error.BadRound;
+        c.watch.arm(c.mem, "a round's logits", "");
+        defer c.watch.disarm();
         try c.enter();
         defer c.leave();
         for (0..c.last.groups) |k| {
@@ -185,8 +207,10 @@ pub const Impl = struct {
         try c.copy(try glue.spansPool(c.reg.ptr, buf, dir == .to_card, base, from, to, &c.s.st.planes));
     }
 
-    fn copy(c: *Impl, a: glue.SpansArgs) !void {
+    pub fn copy(c: *Impl, a: glue.SpansArgs) !void {
         if (c.broken) return error.CollectiveFailed;
+        c.watch.arm(c.mem, "a state's copy", "");
+        defer c.watch.disarm();
         try c.enter();
         defer c.leave();
         errdefer c.broken = true;
@@ -196,19 +220,28 @@ pub const Impl = struct {
 
     fn close(ptr: *anyopaque) void {
         const c = of(ptr);
+        c.watch.arm(c.mem, "the card's close", "the last launches");
         c.stop();
+        c.watch.next("the context");
         c.enter() catch {};
-        for (c.s.streams) |x| if (c.d.api.cuStreamSynchronize(x.handle) != 0) {
-            c.stray = true;
-        };
+        for (c.s.streams, stream_names) |x, name| {
+            c.watch.next(name);
+            if (c.d.api.cuStreamSynchronize(x.handle) != 0) c.stray = true;
+        }
+        c.watch.next("the streams' end");
         for (&c.s.stored) |*e| e.deinit();
         for (&c.s.streams) |*x| x.deinit();
+        c.watch.next("the card's memory");
         for ([_]*cuda.DeviceBuffer{ &c.status, &c.scratch, &c.store, &c.rope, &c.weights }) |b| b.free();
+        c.watch.next("the slab");
         c.dropHost();
+        c.watch.next("the kernels' code");
         for (&c.modules.values) |*m| m.unload();
+        c.watch.next("the context's end");
         c.ctx.deinit();
         c.leave();
         c.d.close();
+        c.watch.stop();
         c.gpa.destroy(c);
     }
 
@@ -282,6 +315,10 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     const c = try gpa.create(Impl);
     errdefer gpa.destroy(c);
     c.* = .{ .gpa = gpa, .d = undefined, .ctx = undefined, .mem = mem, .reg = undefined, .modules = undefined, .weights = undefined, .rope = undefined, .store = undefined, .scratch = undefined, .status = undefined, .pinned = undefined, .s = undefined, .streams = o.streams, .pool = o.pool, .context = o.context };
+    try c.watch.start(io, head.wait_ns);
+    errdefer c.watch.stop();
+    c.watch.armFor(setup.start_ns + c.watch.limit_ns, mem, "the card's start", ""); // (its checks' own calls count as part of it)
+    defer c.watch.disarm();
     c.d = cuda.Driver.openPath(o.lib) catch |err| return need("NVIDIA's driver: {s} does not open", .{o.lib}, err);
     errdefer c.d.close();
     const d = &c.d;

@@ -240,6 +240,7 @@ test "after anybody's fault no round is queued; host memory a lost stream may wr
     var c: dsv41.card_cuda.Impl = undefined;
     c.mem = mem;
     c.s = r.s;
+    c.watch = .{};
     c.busy = .init(0);
     c.turn = .init(0);
     c.context = keys;

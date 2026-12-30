@@ -153,9 +153,9 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     const eql = std.mem.eql;
-    const with_case = eql(u8, o.mode, "check") or eql(u8, o.mode, "fault");
+    const with_case = eql(u8, o.mode, "check") or eql(u8, o.mode, "fault") or eql(u8, o.mode, "stuck");
     if (o.weights.len == 0 or o.tables.len == 0 or !(with_case or eql(u8, o.mode, "memory") or eql(u8, o.mode, "weights"))) {
-        std.debug.print("usage: tf-dsv41-card-round check|memory|weights N|fault KIND --weights FILE --tables DIR [--kernels DIR] [--lib LIBCUDA] [--streams N] [--pool N] [--context N] [--wait-ms N]\n", .{});
+        std.debug.print("usage: tf-dsv41-card-round check|memory|stuck|weights N|fault KIND --weights FILE --tables DIR [--kernels DIR] [--lib LIBCUDA] [--streams N] [--pool N] [--context N] [--wait-ms N]\n", .{});
         return 2;
     }
     const case: Case = if (with_case) try .make(a) else undefined;
@@ -169,6 +169,13 @@ pub fn main(init: std.process.Init) !u8 {
         good = try readBack(&h, &o) and good;
     };
     if (eql(u8, o.mode, "fault")) good = try fault(&h, o.kind);
+    if (eql(u8, o.mode, "stuck")) { // (a kernel waits 600 s: the process must end with status 3 long before)
+        h.answer = false;
+        h.c.s.wait_ns = 600 * std.time.ns_per_s;
+        h.runOnly(&.{ .parts = &.{.{ .n = 5 }} }, null) catch {};
+        std.debug.print("FAIL stuck: the driver's wait came back\n", .{});
+        good = false;
+    }
     if (eql(u8, o.mode, "memory")) {
         try h.c.ctx.makeCurrent();
         const m = try h.c.ctx.memInfo();

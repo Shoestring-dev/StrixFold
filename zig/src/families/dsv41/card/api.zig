@@ -26,7 +26,7 @@ pub const Card = struct {
     pub const VTable = struct {
         /// Hands the round, copied, to the card's thread and returns. Call after slab.publish and the embedding rows.
         queueRound: *const fn (ptr: *anyopaque, d: *const Desc) anyerror!void,
-        /// Blocks until all is queued and both streams are idle. A kernel's wait has a limit, the driver's has none.
+        /// Blocks until all is queued and both streams are idle. A driver that never answers ends the process.
         finish: *const fn (ptr: *anyopaque) anyerror!void,
         /// After finish: the error for any fault, refused launch, kernel err word or non-finite logit; each is logged.
         check: *const fn (ptr: *anyopaque) coll.Error!void,
@@ -76,6 +76,8 @@ pub const CardOptions = struct {
     print1: ?u64 = null,
     engram: bool = true, // false: a test without the Engram layers' weights
 };
+/// A card's start ends within this and twice the slab's wait_ns; a rank that waits for it must wait longer.
+pub const card_start_s: u64 = 10 * 60;
 /// card.zig's `open`: registers `mem`, loads modules and weights, runs the start checks. A failure is one log line.
 pub const OpenCard = *const fn (gpa: std.mem.Allocator, io: std.Io, mem: Slab, o: *const CardOptions) anyerror!Card;
 

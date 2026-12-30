@@ -10,9 +10,14 @@ extern "c" fn alarm(seconds: c_uint) c_uint;
 /// Seconds the flush may take before SIGALRM's default action ends the process instead.
 pub const flush_backstop_s: c_uint = 2;
 
+/// From here the process ends within `flush_backstop_s`: before a last line, whose reader may be gone or slow.
+pub fn backstop() void {
+    _ = alarm(flush_backstop_s);
+}
+
 /// Ends the process now with C stdio flushed, skipping exit()'s atexit handlers and library fini (they can block).
 pub fn now() noreturn {
-    _ = alarm(flush_backstop_s); // a thread holding a stdio lock cannot keep the flush, and so the process, alive
+    backstop(); // a thread holding a stdio lock cannot keep the flush, and so the process, alive
     _ = fflush(null);
     std.c._exit(code);
 }
