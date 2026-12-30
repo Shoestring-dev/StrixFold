@@ -13,7 +13,7 @@ serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
   # only the config sets them, never the shell that starts the rank
-  unset CARD CARD_LIB CARD_WEIGHTS CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
+  unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -187,10 +187,19 @@ serve_load() {
 }
 
 # serve_card_load: CARD=1 (decode rounds on an NVIDIA card beside rank 0's iGPU) with its other keys' defaults, and the
-# settings that cannot run with it refused. CARD unset, empty or 0: nothing changes, whatever the other keys say.
+# settings that cannot run with it refused. CARD unset, empty or 0: nothing changes, whatever the other keys say,
+# but for CARD_PREFILL=1 (prompt chunks' first layers on the card too), which is refused without it.
 serve_card_load() {
   CARD=${CARD:-0}
   case $CARD in 0|1) ;; *) die "CARD must be 0 or 1, not $CARD";; esac
+  CARD_PREFILL=${CARD_PREFILL:-0}
+  case $CARD_PREFILL in 0|1) ;; *) die "CARD_PREFILL must be 0 or 1, not $CARD_PREFILL";; esac
+  if [ "$CARD_PREFILL" = 1 ]; then
+    [ "$CARD" = 1 ] || die "CARD_PREFILL=1 needs CARD=1"
+    [ "${PREFILL_INDEX_ROWS:-}" != check ] || die "CARD_PREFILL=1 cannot run PREFILL_INDEX_ROWS=check (it checks the iGPUs' prompt chunks): set another value, or CARD_PREFILL=0"
+    # a chunk's rows in the shared memory (card/fill_slab.zig max_rows)
+    case ${PREFILL_CHUNK_ROWS:-} in ""|2048) ;; *) die "CARD_PREFILL=1 takes PREFILL_CHUNK_ROWS=2048 (or empty), not $PREFILL_CHUNK_ROWS";; esac
+  fi
   [ "$CARD" = 1 ] || return 0
   local v
   [ "$WORLD" = 2 ] || die "CARD=1 runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
@@ -469,6 +478,7 @@ serve_env() {
   if [ "$CARD" = 1 ]; then
     SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
     SERVE_ENV+=(TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
+    [ "$CARD_PREFILL" = 0 ] || SERVE_ENV+=(TF_DS_CARD_PREFILL=1)
     if [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS"); fi
   fi
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
