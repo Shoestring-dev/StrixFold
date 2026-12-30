@@ -216,6 +216,10 @@ of the new pack gave byte-identical text for every deterministic reply, and the 
   placeholder, which a text-only request escapes. This matters only when a prompt contains those spellings literally.
 - `tools/strixfold/doctor.py` checks the downloads against the 1017 pack's file list. Before your 1214 inputs are
   made, it reports the 1214 files as missing; once the bundle's check has passed, its report is right.
+- Replies to a prompt of a few tokens ("Hi", "Hello") often come out garbled, mostly without thinking: `Hello! How can#
+  can I help you today?`. That is the model's own too: a later token gets routed to experts it keeps for the first one
+  ([sglang#58929](https://github.com/sgl-project/sglang/pull/58929)). `NON_BOS_GUARD=1` in `serve.conf` keeps them for
+  the first token only; it is off by default, since any reply can change with it.
 - A discussion on DeepSeek's 1214 repository reports a regression with several borderless single-colour pictures in
   one prompt. That is the model's own, not StrixFold's; my image checks used outlined shapes and a chart.
 
