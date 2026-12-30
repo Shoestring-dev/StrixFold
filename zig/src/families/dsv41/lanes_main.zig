@@ -44,6 +44,7 @@ const Job = struct {
 
 /// Rank 1's exit without libc exit(): the dlopened GPU runtime's fini list faults once the device is torn down.
 fn rank1Exit(code: u8) noreturn {
+    dsv41.pair_exit.hangUp();
     std.c._exit(code);
 }
 

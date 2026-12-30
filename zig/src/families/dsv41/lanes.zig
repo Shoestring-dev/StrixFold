@@ -2577,6 +2577,7 @@ const PeerWatch = struct {
             _ = std.c.nanosleep(&tick, null);
             if (stop.load(.acquire)) return;
             for (followers, 1..) |l, rank| if (l) |f| if (f.peerGone()) {
+                if (pair_exit.leaving.load(.acquire)) return; // (this rank's own hangUp)
                 std.log.err("dsv41: rank {d}'s end of the control link closed", .{rank});
                 ended(error.PeerDown);
                 return;
