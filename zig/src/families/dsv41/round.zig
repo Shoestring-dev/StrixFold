@@ -714,7 +714,7 @@ pub const Round = struct {
     }
 
     /// The main stream waits for the side work forked so far.
-    fn joinSide(rd: *Round, e: *const Engine) !void {
+    pub fn joinSide(rd: *Round, e: *const Engine) !void {
         if (!rd.side_out) return;
         try e.s.wait(rd.join.?);
         rd.side_out = false;

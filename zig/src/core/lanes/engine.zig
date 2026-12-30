@@ -230,7 +230,7 @@ pub const Engine = struct {
         var rows: u64 = 0;
         for (order) |i| {
             const s = live[i];
-            const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
+            const need: u64 = @min(s.forcedWidth(if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1), 1 + s.force.items.len);
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
             try chosen.append(a, i);
             rows += need;

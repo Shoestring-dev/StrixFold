@@ -46,7 +46,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         if (q.parents) |parents| e.gpa.free(parents);
     };
     if (s.force.items.len > 0) {
-        const width: usize = if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1;
+        const width = s.forcedWidth(if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1);
         const take = @min(width - 1, s.force.items.len);
         const forced = try a.dupe(u32, s.force.items[0..take]);
         s.force.replaceRangeAssumeCapacity(0, take, &.{});
