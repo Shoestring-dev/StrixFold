@@ -33,8 +33,10 @@ __device__ __forceinline__ void card_fault(uint8_t* slab, uint32_t why, uint32_t
 }
 
 // One thread a block: whether the flag reached the epoch before the limit and any fault; if not, the line says so.
-__device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t layer) {
-    const uint32_t* flag = reinterpret_cast<const uint32_t*>(slab + tf_ds_card_flag_at(off, group, layer));
+
+// index: the flag's place in its page (a round: the layer). often false: for all but one of a launch's many blocks.
+__device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t layer, uint32_t index, bool often) {
+    const uint32_t* flag = reinterpret_cast<const uint32_t*>(slab + tf_ds_card_flag_at(off, group, index));
     if (card_faulted(slab)) {
         if (!tf_ds_card_reached(CARD_RELAXED(flag), epoch)) card_fault(slab, TF_DS_CARD_WHY_STOPPED, epoch, at, group, layer);
         return false;
@@ -51,8 +53,13 @@ __device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_
             card_fault(slab, TF_DS_CARD_WHY_TIMEOUT, epoch, at, group, layer);
             return false;
         }
-        __builtin_amdgcn_s_sleep(1);
+        if (often) __builtin_amdgcn_s_sleep(1);
+        else __builtin_amdgcn_s_sleep(64);
     }
+}
+
+__device__ __forceinline__ bool card_wait(uint8_t* slab, uint32_t epoch, uint32_t off, uint32_t at, uint32_t group, uint32_t layer) {
+    return card_wait(slab, epoch, off, at, group, layer, layer, true);
 }
 
 // Every block, all threads, after its last use of the slab: the last block raises the flag, unless one gave up.

@@ -51,6 +51,7 @@ pub const draft2d = @import("draft2d.zig");
 pub const card = @import("card/api.zig");
 /// The card itself over CUDA, in a build that has its kernels.
 pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
+pub const card_fill = @import("card/fill_api.zig");
 pub const card_state = @import("card/state.zig");
 pub const card_link = @import("card/link.zig");
 pub const card_rounds = @import("card/forward.zig");
@@ -115,6 +116,7 @@ test {
     refAll(draft2d);
     refAll(card);
     refAll(card_cuda);
+    refAll(card_fill);
     refAll(card_state);
     _ = @import("card/state_test.zig");
     refAll(markov_tokens);

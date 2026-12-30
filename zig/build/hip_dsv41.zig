@@ -131,7 +131,8 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
-    if (std.mem.eql(u8, name, "card.hsaco")) for ([_][]const u8{ "zig/kernels/dsv41_card_slab.h", "zig/kernels/hip/dsv41/card_wait.h" }) |h| run.addFileInput(b.path(h));
+    if (std.mem.eql(u8, name, "card_fill.hsaco")) run.addFileInput(b.path("zig/kernels/dsv41_card_fill_slab.h"));
+    if (std.mem.startsWith(u8, name, "card")) for ([_][]const u8{ "zig/kernels/dsv41_card_slab.h", "zig/kernels/hip/dsv41/card_wait.h" }) |h| run.addFileInput(b.path(h));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
@@ -228,7 +229,7 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
 const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
 /// The same with the card's kernels, for a build with the card. Without it the kit has the form an older server reads.
-const card_sources = native_sources ++ [_][2][]const u8{.{ "card.hip", "card.hsaco" }};
+const card_sources = native_sources ++ [_][2][]const u8{ .{ "card.hip", "card.hsaco" }, .{ "card_fill.hip", "card_fill.hsaco" } };
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
@@ -313,7 +314,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         verify.addArgs(&.{ "--arch", o.arch });
         host_test.dependOn(&verify.step);
     }
-    // the loader over both kits: the card's object matters with the card on only, and a kit without it has the old form
+    // the loader over both kits: the card's objects matter with the card on only, and a kit without it has the old form
     const kit_card = b.addRunArtifact(b.addExecutable(.{ .name = "kit-card", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_hip/kit_card.zig"),
         .target = host,
@@ -340,7 +341,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
     const hip_gpu_host = gpuModule(b, host, .Debug, o);
     const hip_lanes_host = lanesModule(b, host, .Debug);
-    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig") })).step);
+    const family_tests = familyModule(b, host, .Debug, o, hip_gpu_host, hip_lanes_host, "zig/src/families/dsv41/hip_test.zig");
+    // card_fill.hip as host code, for card/fill_igpu_test.zig
+    const fill_kernels = b.createModule(.{ .target = host, .optimize = .ReleaseFast, .link_libc = true });
+    fill_kernels.addIncludePath(b.path("tools/dsv41-hip/card/cpu_shim"));
+    fill_kernels.addCSourceFile(.{ .file = b.path("tools/dsv41-hip/card/cpu_shim/kernels.cpp"), .flags = &.{ "-std=c++20", "-O2", "-U_FORTIFY_SOURCE", "-fno-exceptions", "-Wno-unknown-pragmas" } });
+    family_tests.addObject(b.addObject(.{ .name = "card_fill_cpu", .root_module = fill_kernels }));
+    host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family_tests })).step);
     // the layer gate's own tests (its fixture reads, checks and dump around the replay cut; no GPU work)
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"),

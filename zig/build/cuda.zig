@@ -337,9 +337,14 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     const slab = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/slab_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
     slab.addImport("card_slab_h", b.addTranslateC(.{ .root_source_file = b.path("zig/kernels/dsv41_card_slab.h"), .target = host, .optimize = .debug }).createModule());
     const slab_tests = b.addRunArtifact(b.addTest(.{ .root_module = slab }));
-    const card_step = b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)");
+    const card_step = b.step("test-dsv41-card", "The card's shared memory, rounds and prompt chunks: layout, C header, epoch and split rules (no GPU work)");
     card_step.dependOn(&slab_tests.step);
     step.dependOn(&slab_tests.step);
+    const fill = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/fill_slab_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    fill.addImport("card_fill_slab_h", b.addTranslateC(.{ .root_source_file = b.path("zig/kernels/dsv41_card_fill_slab.h"), .target = host, .optimize = .debug }).createModule());
+    const fill_tests = b.addRunArtifact(b.addTest(.{ .root_module = fill }));
+    card_step.dependOn(&fill_tests.step);
+    step.dependOn(&fill_tests.step);
     // Linux only, as the card is: futexes, sendmsg, TCP options
     if (host.result.os.tag == .linux) {
         // the card scheduler's argument structs and limits against the kernels' C headers

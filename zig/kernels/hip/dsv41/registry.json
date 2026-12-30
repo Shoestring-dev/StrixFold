@@ -28,7 +28,10 @@
     "card.take",
     "card.give",
     "card.give1",
-    "card.tail"
+    "card.tail",
+    "card.fill_take",
+    "card.fill_give",
+    "card.fill_back"
    ]
   }
  },
@@ -250,6 +253,16 @@
     {"id": "card.give", "symbol": "tf_ds_card_give", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
     {"id": "card.give1", "symbol": "tf_ds_card_give1", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
     {"id": "card.tail", "symbol": "tf_ds_card_tail", "block": [256, 1, 1], "numerics": "exact", "feature": "card"}
+   ]
+  },
+   {
+   "source": "card_fill.hip",
+   "owner": "the card's prompt chunks",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "card.fill_take", "symbol": "tf_ds_card_fill_take", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.fill_give", "symbol": "tf_ds_card_fill_give", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.fill_back", "symbol": "tf_ds_card_fill_back", "block": [256, 1, 1], "numerics": "exact", "feature": "card"}
    ]
   },
    {

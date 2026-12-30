@@ -1,4 +1,4 @@
-//! kit_card KIT PLAIN OUT ARCH: the card's object matters with the card on only; PLAIN, without it, has the old form.
+//! kit_card KIT PLAIN OUT ARCH: the card's objects matter with the card on only; PLAIN, without it, has the old form.
 const std = @import("std");
 const gpu = @import("gpu");
 const Dir = std.Io.Dir;
@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
         var cards: usize = 0;
         for (m.objects) |o| {
             var bytes = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ args[1], o.file }), a, .limited(1 << 30));
-            if (std.mem.eql(u8, o.origin, "card.hip")) {
+            if (std.mem.startsWith(u8, o.origin, "card")) {
                 cards += 1;
                 if (std.mem.eql(u8, state, "missing")) continue;
                 if (std.mem.eql(u8, state, "damaged")) bytes[bytes.len / 2] ^= 1;
@@ -65,21 +65,21 @@ pub fn main(init: std.process.Init) !u8 {
             }
             try Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, o.file }), .data = bytes });
         }
-        if (cards != 1) return error.NoCardObject;
+        if (cards != 2) return error.NoCardObject;
         const on: Want = if (std.mem.eql(u8, state, "whole")) .{ .modules = all } else if (std.mem.eql(u8, state, "missing")) .{ .err = error.FileNotFound } else .{ .err = error.HashMismatch };
-        for ([_]Want{ .{ .modules = all - 1 }, on }, [_]bool{ false, true }) |want, card| {
+        for ([_]Want{ .{ .modules = all - 2 }, on }, [_]bool{ false, true }) |want, card| {
             loads = 0;
             const got: anyerror!usize = if (gpu.Kit.open(init.gpa, io, &driver, dir, args[4], .{ .card = card })) |k| n: {
                 defer k.deinit();
                 for (k.entries) |e| if (!card and std.mem.startsWith(u8, e.k.id, "card.")) return error.CardEntry;
-                if ((k.find("card.take", &.{}) != null) != card) return error.CardKernel;
+                for ([_][]const u8{ "card.take", "card.fill_take" }) |id| if ((k.find(id, &.{}) != null) != card) return error.CardKernel;
                 break :n loads;
             } else |e| e;
             const same = switch (want) {
                 .modules => |n| (got catch 0) == n,
                 .err => |e| if (got) |_| false else |x| x == e,
             };
-            std.debug.print("{s}: card.hsaco {s}, card {s}: {any}\n", .{ if (same) "PASS" else "FAIL", state, if (card) "on" else "off", got });
+            std.debug.print("{s}: the card's objects {s}, card {s}: {any}\n", .{ if (same) "PASS" else "FAIL", state, if (card) "on" else "off", got });
             if (!same) bad += 1;
         }
     }
@@ -89,14 +89,14 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{s}: a loader from before the card {s} the kit {s} it\n", .{ if (got == want) "PASS" else "FAIL", if (got) "reads" else "refuses", if (want) "without" else "with" });
         if (got != want) bad += 1;
     }
-    for ([_]Want{ .{ .modules = all - 1 }, .{ .err = error.MissingKernel } }, [_]bool{ false, true }) |want, card| {
+    for ([_]Want{ .{ .modules = all - 2 }, .{ .err = error.MissingKernel } }, [_]bool{ false, true }) |want, card| {
         loads = 0;
         const got: anyerror!usize = if (gpu.Kit.open(init.gpa, io, &driver, args[2], args[4], .{ .card = card })) |k| n: {
             k.deinit();
             break :n loads;
         } else |e| e;
         const same = if (got) |n| want == .modules and n == want.modules else |e| want == .err and e == want.err;
-        std.debug.print("{s}: the kit without card.hsaco, card {s}: {any}\n", .{ if (same) "PASS" else "FAIL", if (card) "on" else "off", got });
+        std.debug.print("{s}: the kit without the card's objects, card {s}: {any}\n", .{ if (same) "PASS" else "FAIL", if (card) "on" else "off", got });
         if (!same) bad += 1;
     }
     return if (bad == 0) 0 else 1;
