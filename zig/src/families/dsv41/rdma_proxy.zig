@@ -502,6 +502,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     var tile_contract_buf: [448]u8 = undefined;
     const tile_contract = if (bulk_settings.producer_tiles == 1) contract else try std.fmt.bufPrint(&tile_contract_buf, "{s} bulk_producer_tiles={d}", .{ contract, bulk_settings.producer_tiles });
     const se = try tcp_coll.handshake(fan, id, tile_contract);
+    if (bulk_settings.mode != .legacy) try se.settings.refuseTwoThreads(@tagName(bulk_settings.mode));
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     const stage = try StageK.bind(kit, &.{});
