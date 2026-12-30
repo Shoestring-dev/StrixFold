@@ -23,8 +23,8 @@ pub const abi_version: u32 = abi_h.TF_DS_HIP_ABI_VERSION;
 
 pub const SpecItem = manifest.SpecItem;
 
-/// `vision` false: the objects that hold only the vision tower's kernels (vision.*) are not read, loaded or required.
-pub const Features = struct { drafts: bool = false, engram: bool = false, profile: bool = false, graphs: bool = false, vision: bool = true };
+/// `vision` or `card` false: objects that hold only kernels named vision.* or card.* are not read, loaded or required.
+pub const Features = struct { drafts: bool = false, engram: bool = false, profile: bool = false, graphs: bool = false, vision: bool = true, card: bool = false };
 
 pub const Entry = struct {
     k: manifest.Kernel,
@@ -73,7 +73,7 @@ pub const Kit = struct {
             return error.ArchMismatch;
         }
         const keep = try a.alloc(bool, k.m.objects.len);
-        for (k.m.objects, keep) |o, *x| x.* = features.vision or !visionOnly(k.m, o.file);
+        for (k.m.objects, keep) |o, *x| x.* = !allOff(k.m, o.file, features);
         k.modules = try a.alloc(Module, std.mem.count(bool, keep, &.{true}));
         const slot = try a.alloc(usize, k.m.objects.len); // an object's module
         var loaded: usize = 0;
@@ -81,11 +81,14 @@ pub const Kit = struct {
         const metas = try a.alloc(hsaco.CodeObject, k.m.objects.len);
         for (k.m.objects, 0..) |o, i| {
             if (!keep[i]) continue;
-            const bytes = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ dir, o.file }), gpa, .limited(1 << 30), .@"16", null);
+            const bytes = std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ dir, o.file }), gpa, .limited(1 << 30), .@"16", null) catch |e| {
+                std.log.err("kit {s}: {s} ({s}) cannot be read: {s}", .{ dir, o.file, o.origin, @errorName(e) });
+                return e;
+            };
             defer gpa.free(bytes);
             const sum = manifest.sha256Hex(bytes);
             if (!std.mem.eql(u8, &sum, o.sha256) or bytes.len != o.bytes) {
-                std.log.err("kit {s}: {s} does not match its manifest SHA-256/size", .{ dir, o.file });
+                std.log.err("kit {s}: {s} ({s}) does not match its manifest SHA-256/size", .{ dir, o.file, o.origin });
                 return error.HashMismatch;
             }
             try checkImage(bytes, arch);
@@ -141,12 +144,16 @@ pub const Kit = struct {
 
     fn requireAll(k: *Kit, dir: []const u8, f: Features) !void {
         var missing: usize = 0;
-        const lists = [_]struct { bool, []const []const u8 }{ .{ true, k.m.required.always }, .{ f.drafts, k.m.required.drafts }, .{ f.engram, k.m.required.engram }, .{ f.profile, k.m.required.profile }, .{ f.graphs, k.m.required.graphs } };
+        const lists = [_]struct { bool, []const []const u8 }{ .{ true, k.m.required.always }, .{ f.drafts, k.m.required.drafts }, .{ f.engram, k.m.required.engram }, .{ f.profile, k.m.required.profile }, .{ f.graphs, k.m.required.graphs }, .{ f.card, k.m.required.card } };
         for (lists) |l| if (l[0]) for (l[1]) |id| {
-            if (k.anyOf(id) or (!f.vision and isVision(id))) continue;
+            if (k.anyOf(id) or isOff(id, f)) continue;
             std.log.err("kit {s}: required kernel {s} is missing", .{ dir, id });
             missing += 1;
         };
+        if (f.card and k.m.required.card.len == 0) {
+            std.log.err("kit {s} is without the card's kernels: build it with -Dcard-nvcc or -Dcard-fatbins", .{dir});
+            missing += 1;
+        }
         if (missing > 0) return error.MissingKernel;
     }
 
@@ -178,30 +185,32 @@ pub const Kit = struct {
     }
 };
 
-fn isVision(id: []const u8) bool {
-    return std.mem.startsWith(u8, id, "vision.");
+fn isOff(id: []const u8, f: Features) bool {
+    return (!f.vision and std.mem.startsWith(u8, id, "vision.")) or (!f.card and std.mem.startsWith(u8, id, "card."));
 }
 
-/// Whether every kernel of `file` is the vision tower's (a text configuration then skips the object).
-fn visionOnly(m: manifest.Manifest, file: []const u8) bool {
+/// Whether every kernel of `file` is of a feature that is off (the object is then skipped).
+fn allOff(m: manifest.Manifest, file: []const u8, f: Features) bool {
     var any = false;
     for (m.kernels) |mk| if (std.mem.eql(u8, mk.object, file)) {
-        if (!isVision(mk.id)) return false;
+        if (!isOff(mk.id, f)) return false;
         any = true;
     };
     return any;
 }
 
-test "a text configuration skips only the objects that hold nothing but vision kernels" {
+test "only the objects that hold nothing but the kernels of a feature that is off are skipped" {
     const kern = struct {
         fn of(id: []const u8, object: []const u8) manifest.Kernel {
             return .{ .id = id, .symbol = id, .object = object, .args = &.{}, .kernarg_size = 0, .wave = 32, .max_flat_workgroup_size = 256, .lds_static = 0, .scratch = 0, .vgpr = 0, .sgpr = 0 };
         }
     };
-    const m: manifest.Manifest = .{ .schema = manifest.schema, .kit = "t", .abi_version = 1, .arch = "gfx1151", .wave = 32, .objects = &.{}, .kernels = &.{ kern.of("vision.linear", "v.hsaco"), kern.of("vision.span", "v.hsaco"), kern.of("vision.add", "mixed.hsaco"), kern.of("glue.x", "mixed.hsaco"), kern.of("glue.y", "g.hsaco") } };
-    try std.testing.expect(visionOnly(m, "v.hsaco"));
-    try std.testing.expect(!visionOnly(m, "mixed.hsaco") and !visionOnly(m, "g.hsaco") and !visionOnly(m, "none.hsaco"));
-    try std.testing.expect(isVision("vision.rope") and !isVision("glue.vision"));
+    const m: manifest.Manifest = .{ .schema = manifest.schema, .kit = "t", .abi_version = 1, .arch = "gfx1151", .wave = 32, .objects = &.{}, .kernels = &.{ kern.of("vision.linear", "v.hsaco"), kern.of("vision.span", "v.hsaco"), kern.of("vision.add", "mixed.hsaco"), kern.of("glue.x", "mixed.hsaco"), kern.of("glue.y", "g.hsaco"), kern.of("card.take", "c.hsaco"), kern.of("card.tail", "c.hsaco") } };
+    const text: Features = .{ .vision = false };
+    try std.testing.expect(allOff(m, "v.hsaco", text) and !allOff(m, "v.hsaco", .{}));
+    try std.testing.expect(allOff(m, "c.hsaco", .{}) and !allOff(m, "c.hsaco", .{ .card = true }));
+    try std.testing.expect(!allOff(m, "mixed.hsaco", text) and !allOff(m, "g.hsaco", text) and !allOff(m, "none.hsaco", text));
+    try std.testing.expect(isOff("vision.rope", text) and !isOff("glue.vision", text) and !isOff("glue.card", text));
 }
 
 fn strictFromEnv() bool {

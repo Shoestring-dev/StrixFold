@@ -293,6 +293,13 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
         m.addImport("log_time", logTime(b, host, .debug));
         step.dependOn(&b.addExecutable(.{ .name = name, .root_module = m }).step);
     }
+    // the card rounds' shared memory: slab.zig against the header the CUDA and HIP kernels include
+    const slab = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/slab_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    slab.addImport("card_slab_h", b.addTranslateC(.{ .root_source_file = b.path("zig/kernels/dsv41_card_slab.h"), .target = host, .optimize = .debug }).createModule());
+    const slab_tests = b.addRunArtifact(b.addTest(.{ .root_module = slab }));
+    const card_step = b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)");
+    card_step.dependOn(&slab_tests.step);
+    step.dependOn(&slab_tests.step);
     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
     cli.addImport("cuda", cuda);
     cli.addImport("core", mods.core);

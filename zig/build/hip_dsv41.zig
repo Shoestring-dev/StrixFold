@@ -79,7 +79,7 @@ pub fn hipccVersion(b: *std.Build, o: Options) std.Build.LazyPath {
 
 /// How a kit is made beyond its sources: `declared` requires only what the sources declare (a partial kit for tests),
 /// `registry` adds the registry's lists for the kit (the serve kit); `triton` imports w-tri's AOT Triton kit.
-pub const KitMode = struct { required: enum { registry, declared } = .registry, triton: ?[]const u8 = null };
+pub const KitMode = struct { required: enum { registry, declared } = .registry, triton: ?[]const u8 = null, card: bool = false };
 
 /// A kit directory (objects/ + manifest.json) for `kit` from (source name, code object name) pairs, by tf-hip-kit scan.
 /// The manifest names its inputs by content (each source, abi.h, the registry, each Triton object) and the hipcc that
@@ -93,6 +93,7 @@ pub fn buildKit(b: *std.Build, o: Options, tool: *std.Build.Step.Compile, kit: [
         run.addDirectoryArg(.{ .cwd_relative = dir });
         run.has_side_effects = true; // a directory outside the build: rescanned every time (its objects are hashed)
     }
+    if (!mode.card) run.addArgs(&.{ "--without", "card" });
     run.addArg("--registry");
     run.addFileArg(b.path("zig/kernels/hip/dsv41/registry.json"));
     run.addArg("--hipcc-version-file");
@@ -129,6 +130,7 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
+    if (std.mem.eql(u8, name, "card.hsaco")) for ([_][]const u8{ "zig/kernels/dsv41_card_slab.h", "zig/kernels/hip/dsv41/card_wait.h" }) |h| run.addFileInput(b.path(h));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
@@ -214,6 +216,8 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
 const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
+/// The same with the card's kernels, for a build with the card. Without it the kit has the form an older server reads.
+const card_sources = native_sources ++ [_][2][]const u8{.{ "card.hip", "card.hsaco" }};
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
@@ -290,11 +294,26 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     host_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
     // the serve kit's native half: every registered glue/aux kernel compiled, none spilling, the manifest re-checked
     const native_kit = buildKit(b, o, tool, "dsv41", &native_sources, .{ .required = .declared });
-    const verify = b.addRunArtifact(tool);
-    verify.addArg("verify");
-    verify.addDirectoryArg(native_kit);
-    verify.addArgs(&.{ "--arch", o.arch });
-    host_test.dependOn(&verify.step);
+    const card_kit = buildKit(b, o, tool, "dsv41", &card_sources, .{ .required = .declared, .card = true });
+    for ([_]std.Build.LazyPath{ native_kit, card_kit }) |kit| {
+        const verify = b.addRunArtifact(tool);
+        verify.addArg("verify");
+        verify.addDirectoryArg(kit);
+        verify.addArgs(&.{ "--arch", o.arch });
+        host_test.dependOn(&verify.step);
+    }
+    // the loader over both kits: the card's object matters with the card on only, and a kit without it has the old form
+    const kit_card = b.addRunArtifact(b.addExecutable(.{ .name = "kit-card", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/dsv41_hip/kit_card.zig"),
+        .target = host,
+        .link_libc = true,
+        .imports = &.{.{ .name = "gpu", .module = gpuModule(b, host, .Debug, o) }},
+    }) }));
+    kit_card.addDirectoryArg(card_kit);
+    kit_card.addDirectoryArg(native_kit);
+    _ = kit_card.addOutputDirectoryArg("kit-card");
+    kit_card.addArg(o.arch);
+    host_test.dependOn(&kit_card.step);
     const lint = b.addRunArtifact(tool);
     lint.addArg("lint");
     lint.addDirectoryArg(b.path("zig/kernels/hip"));
@@ -305,7 +324,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     isa_lint.addArgs(&.{ "isa-lint", "--registry" });
     isa_lint.addFileArg(b.path("zig/kernels/hip/dsv41/registry.json"));
     const isa_version = hipccVersion(b, o);
-    for (native_sources) |src| isa_lint.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), disassembly(b, o, codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], isa_version)));
+    for (card_sources) |src| isa_lint.addPrefixedFileArg(b.fmt("{s}=", .{src[0]}), disassembly(b, o, codeObject(b, o, b.fmt("zig/kernels/hip/dsv41/{s}", .{src[0]}), src[1], isa_version)));
     host_test.dependOn(&isa_lint.step);
     // the family on HIP: its serving path analyzed from native.open, its files' host tests, the CPU root's tests
     const hip_gpu_host = gpuModule(b, host, .Debug, o);

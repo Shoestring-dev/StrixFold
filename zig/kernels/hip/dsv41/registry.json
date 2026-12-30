@@ -23,6 +23,12 @@
    ],
    "graphs": [
     "coll.stage", "coll.collect"
+   ],
+   "card": [
+    "card.take",
+    "card.give",
+    "card.give1",
+    "card.tail"
    ]
   }
  },
@@ -235,6 +241,17 @@
     {"id": "exl3.pf_experts.down_atomic", "symbol": "tf_ds_exl3_pf_experts_down128_k12_atomic", "spec": {"k2": 12, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"}
     ]
    },
+   {
+   "source": "card.hip",
+   "owner": "the card's rounds",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "card.take", "symbol": "tf_ds_card_take", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.give", "symbol": "tf_ds_card_give", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.give1", "symbol": "tf_ds_card_give1", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.tail", "symbol": "tf_ds_card_tail", "block": [256, 1, 1], "numerics": "exact", "feature": "card"}
+   ]
+  },
    {
    "source": "coll.hip",
    "owner": "w-link",
