@@ -3,7 +3,7 @@ prose cases first, then long greedy requests until ~1,100 rounds, an early stop 
 mid-stream (the connection closed after 40 events: the server cancels it between rounds), a stop sequence, then the code
 / prose cases again. A stale counter would leave a round's Sinkhorn unrun or run early, so the replies would change:
 rank 0's done lines (rounds, sha) are compared afterwards."""
-import json, socket, sys, time, urllib.request
+import json, sys, time, urllib.request
 url, out = sys.argv[1], sys.argv[2]
 CASES = {
     "code": "Write a Python class implementing an LRU cache with get/put in O(1), with type hints and a short usage example.",

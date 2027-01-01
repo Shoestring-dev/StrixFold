@@ -17,7 +17,7 @@ Per round and rank:
 - gaps: between consecutive launches of the round below 20 us (graph / launch gaps), and from 20 us (the host:
   stretch boundaries where the GPU waits on the host); the GPU idle from the round's last kernel to the next round.
 """
-import argparse, bisect, collections, json, math, re, statistics, sys
+import argparse, bisect, collections, json, re, statistics
 
 BW = 230e9  # bytes/s, streaming read ceiling (k-dec bw.hip)
 GAP_HOST_US = 20.0
