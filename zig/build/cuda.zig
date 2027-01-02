@@ -33,6 +33,10 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
 };
 
+/// The DeepSeek-V4.1 card's kernels (zig/kernels/cuda/dsv41_card) and their flags: none of torch's defines.
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link" };
+const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
+
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
 const torch_flags = [_][]const u8{
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -42,6 +46,47 @@ const torch_flags = [_][]const u8{
     "--expt-relaxed-constexpr",
     "-std=c++20",
 };
+
+fn nvccVersion(b: *std.Build, nvcc: []const u8) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{ nvcc, "--version" });
+    run.has_side_effects = true;
+    return run.captureStdOut(.{});
+}
+
+/// The oldest nvcc release that takes -std=c++20.
+const card_nvcc_least = 12;
+
+/// Why this nvcc cannot build the card's kernels, or null.
+fn cardNvccWrong(b: *std.Build, nvcc: []const u8) ?[]const u8 {
+    var code: u8 = 0;
+    const text = b.runAllowFail(&.{ nvcc, "--version" }, &code, .ignore) catch |err| return b.fmt("-Dcard-nvcc={s} does not run ({t})", .{ nvcc, err });
+    const key = "release ";
+    const at = (std.mem.indexOf(u8, text, key) orelse return b.fmt("-Dcard-nvcc={s}: its --version names no release, so it is no nvcc", .{nvcc})) + key.len;
+    const release = text[at..std.mem.indexOfAnyPos(u8, text, at, ", \n") orelse text.len];
+    const major = std.fmt.parseInt(u32, release[0 .. std.mem.indexOfScalar(u8, release, '.') orelse release.len], 10) catch 0;
+    if (major >= card_nvcc_least) return null;
+    return b.fmt("-Dcard-nvcc={s} is release {s}: the card's kernels need nvcc {d}.0 or later (-std=c++20)", .{ nvcc, release, card_nvcc_least });
+}
+
+/// The card's fatbins alone: no engine embeds them, so nothing but this step builds them.
+fn cardFatbins(b: *std.Build) void {
+    const given = b.option([]const u8, "card-nvcc", "nvcc for the DeepSeek-V4.1 card's kernels (step dsv41-card-fatbins)");
+    const sms = b.option([]const u8, "card-sm", "SASS targets of the card's kernels, comma separated (default 86,89: RTX 3080, RTX 4090)") orelse "86,89";
+    const step = b.step("dsv41-card-fatbins", "The card's kernels into zig-out/card-fatbins (-Dcard-nvcc)");
+    const nvcc = given orelse {
+        step.dependOn(&b.addFail("dsv41-card-fatbins needs a CUDA compiler: -Dcard-nvcc=/path/to/nvcc").step);
+        return;
+    };
+    if (cardNvccWrong(b, nvcc)) |why| {
+        step.dependOn(&b.addFail(why).step);
+        return;
+    }
+    const version = nvccVersion(b, nvcc);
+    for (card_kernels) |name| {
+        const image = fatbinWith(b, nvcc, version, &card_flags, .{ .name = name, .src = b.fmt("dsv41_card/{s}", .{name}), .flags = &.{} }, sms);
+        step.dependOn(&b.addInstallFile(image, b.fmt("card-fatbins/{s}.fatbin", .{name})).step);
+    }
+}
 
 /// core/stagger.zig, the segment schedule the Metal and CUDA runners share, as its own module (no imports).
 fn stagger(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -85,11 +130,8 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files to embed");
     const sms = b.option([]const u8, "sm", "SASS targets, comma separated (121; later 120,89)") orelse "121";
     // the compiler's version text is an input of every fatbin, so a new nvcc rebuilds them all
-    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) blk: {
-        const run = b.addSystemCommand(&.{ nvcc.?, "--version" });
-        run.has_side_effects = true;
-        break :blk run.captureStdOut(.{});
-    } else null;
+    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) nvccVersion(b, nvcc.?) else null;
+    cardFatbins(b);
     var images: [kernels.len]?std.Build.LazyPath = @splat(null);
     const fatbin_step = b.step("fatbins", "Build and install the CUDA kernel fatbins alone");
     for (kernels, &images) |k, *image| {
@@ -292,9 +334,13 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
 
 /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
 fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kernel, sms: []const u8) std.Build.LazyPath {
+    return fatbinWith(b, nvcc, version, &torch_flags, k, sms);
+}
+
+fn fatbinWith(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, base: []const []const u8, k: Kernel, sms: []const u8) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ nvcc, "-fatbin" });
     run.addFileInput(version);
-    run.addArgs(&torch_flags);
+    run.addArgs(base);
     run.addArgs(k.flags);
     const a = if (k.arch_specific) "a" else "";
     var it = std.mem.tokenizeScalar(u8, sms, ',');
