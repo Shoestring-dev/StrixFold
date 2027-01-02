@@ -46,6 +46,7 @@ test {
     _ = @import("engram.zig");
     _ = @import("engram_io.zig");
     _ = @import("engram_aio.zig");
+    _ = @import("card/watch.zig");
     _ = @import("sampling.zig");
     _ = @import("text.zig");
     _ = @import("markov_tokens.zig");
@@ -63,6 +64,11 @@ test {
     _ = @import("edit.zig");
     _ = @import("draft.zig");
     _ = @import("round.zig");
+    _ = @import("card/api.zig");
+    _ = @import("card/igpu.zig");
+    _ = @import("card/state.zig");
+    _ = @import("card/state_test.zig");
+    _ = @import("card/link.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");
     _ = @import("lanes.zig");

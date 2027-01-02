@@ -95,8 +95,8 @@ fn scan(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ out, "objects" }));
     var objects: std.ArrayList(manifest.Object) = .empty;
     var kernels: std.ArrayList(manifest.Kernel) = .empty;
-    var req: [5]std.ArrayList([]const u8) = @splat(.empty);
-    const feature_names = [_][]const u8{ "always", "drafts", "engram", "profile", "graphs" };
+    var req: [6]std.ArrayList([]const u8) = @splat(.empty);
+    const feature_names = [_][]const u8{ "always", "drafts", "engram", "profile", "graphs", "card" };
     var bad: usize = 0;
     for (pairs.items) |pair| {
         const src = for (reg.sources) |s| {
@@ -172,7 +172,8 @@ fn scan(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
     }
     if (flag(args, "--triton")) |tdir| bad += try importTriton(a, io, tdir, arch, want_mach, out, &objects, &kernels, &inputs);
     if (!declared_only) if (reg.required.map.get(kit_name)) |r| {
-        const declared = [_][]const []const u8{ r.always, r.drafts, r.engram, r.profile, r.graphs };
+        const card = if (std.mem.eql(u8, flag(args, "--without") orelse "", "card")) &.{} else r.card;
+        const declared = [_][]const []const u8{ r.always, r.drafts, r.engram, r.profile, r.graphs, card };
         for (declared, &req) |ids, *list| for (ids) |id| {
             for (list.items) |have| {
                 if (std.mem.eql(u8, have, id)) break;
@@ -190,7 +191,7 @@ fn scan(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !u8 {
         .toolchain = .{ .hipcc = try versionLine(a, io, flag(args, "--hipcc-version-file")), .flags = flags.items },
         .objects = objects.items,
         .kernels = kernels.items,
-        .required = .{ .always = req[0].items, .drafts = req[1].items, .engram = req[2].items, .profile = req[3].items, .graphs = req[4].items },
+        .required = .{ .always = req[0].items, .drafts = req[1].items, .engram = req[2].items, .profile = req[3].items, .graphs = req[4].items, .card = req[5].items },
     };
     const text = try std.json.Stringify.valueAlloc(a, m, .{ .whitespace = .indent_1 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, "manifest.json" }), .data = text });
@@ -348,7 +349,7 @@ fn verify(a: std.mem.Allocator, io: std.Io, dir: []const u8, arch: ?[]const u8, 
             std.debug.print(" bound {d} lds {d}+{d} scratch {d} vgpr {d} sgpr {d}\n", .{ k.max_flat_workgroup_size, k.lds_static, k.lds_dynamic_max, k.scratch, k.vgpr, k.sgpr });
         }
     }
-    const ids = [_][]const []const u8{ m.required.always, m.required.drafts, m.required.engram, m.required.profile, m.required.graphs };
+    const ids = [_][]const []const u8{ m.required.always, m.required.drafts, m.required.engram, m.required.profile, m.required.graphs, m.required.card };
     for (ids) |list| for (list) |id| {
         for (m.kernels) |k| {
             if (std.mem.eql(u8, k.id, id)) break;

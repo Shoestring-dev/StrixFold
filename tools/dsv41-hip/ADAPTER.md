@@ -457,7 +457,7 @@ tower on rank 0. Everything above about `text` still holds: a text rank opens, l
 |---|---|---|
 | `native-hip` | `zig-out/native-hip/bin/tensorfold-native` (rank 0 server), `tf-dsv41-lanes` (rank 1 / lane gate), `tf-hip-kit`; `zig-out/native-hip/share/tensorfold/hip/gfx1151/dsv41/` (kit) | Zig 0.17.0, hipcc; no CUDA, NCCL, nvcc, cuBLAS |
 | `dsv41-hip-kit` | the kit alone | hipcc (+ optional `-Dhip-triton-kit`) |
-| `dsv41-cpu` | `zig-out/bin/tf-dsv41-check`, `tf-dsv41-rank-cache`, `tf-dsv41-engram-check`, `tf-hip-kit` | Zig only; no GPU module in their graph |
+| `dsv41-cpu` | `zig-out/bin/tf-dsv41-check`, `tf-dsv41-rank-cache`, `tf-dsv41-card-cache`, `tf-dsv41-engram-check`, `tf-hip-kit` | Zig only; no GPU module in their graph |
 | `test-dsv41-hip-host` | host unit tests: facade conformance (both backends declare the interface), mock `libamdhip64` (ashhart's hip_mock.c pattern) for error mapping and staging, msgpack/hsaco parser against `llvm-readelf` output of committed fixtures, manifest/kit verification, Kernel param tables vs fixture metadata | Zig only |
 | `dsv41-hip-gpu-test` | `tf-dsv41-hip-abi-test` (echo kernels, copies/fills/events, staging reuse, graph capture/replay/update, mapped-memory round trip) | GPU, run under `flock /var/tmp/halo-gpu.lock` |
 | `dsv41-hip-no-cuda` | check step: the native-hip modules never import `zig/src/cuda` or `fabric`; `strings` of the installed binaries finds no `libcuda`, `libnccl`, `libcublas`, `libnvrtc`, `nvcc` | after `native-hip` |
@@ -506,9 +506,10 @@ build state.
 `zig/src/families/dsv41/cpu.zig` re-exports config, checkpoint, rank_cache, plan, engram, engram_io and engram_aio, which
 import only `std`, `builtin` and `core` (whose module root pulls safetensors/checkpoint/direct_io/draft_depth/
 copy_index/tokenizer/ids_json: no GPU code). `check_main.zig`, `rank_cache_main.zig` and `engram_check_main.zig` only
-reference those declarations, so they build on this root with no `gpu`, `cuda` or `fabric` module. The token map and
-RoPE/Engram-constant generators that replace `node_inputs.sh`'s Python/container fallbacks belong to w-src and join this
-step when they exist.
+reference those declarations, so they build on this root with no `gpu`, `cuda` or `fabric` module. So does
+`card/cache_main.zig` (`tf-dsv41-card-cache`), which joins both ranks' caches into the weight file for an NVIDIA card.
+The token map and RoPE/Engram-constant generators that replace `node_inputs.sh`'s Python/container fallbacks belong to
+w-src and join this step when they exist.
 
 ## 10. Kernels reachable in the text configuration, by owner
 
@@ -664,8 +665,8 @@ Where the code differs from sections 3-9, and what the GPU runs taught:
   arena; values and prototypes checked by `hipblas_abi_check.c`; hipBLAS's OP_N/OP_T are 111/112, not cuBLAS's 0/1).
 - `zig/build/cuda.zig` changed in two places only: the dsv41 module and `tf-dsv41-lanes` import the CUDA facade as
   `gpu` (D15's "untouched" applies to the CUDA runtime and kernels).
-- `zig build dsv41-cpu` builds tf-dsv41-check, tf-dsv41-rank-cache and tf-dsv41-engram-check from `cpu.zig` with no
-  GPU module, into `zig-out/dsv41-cpu/bin`.
+- `zig build dsv41-cpu` builds tf-dsv41-check, tf-dsv41-rank-cache, tf-dsv41-card-cache and tf-dsv41-engram-check
+  from `cpu.zig` with no GPU module, into `zig-out/dsv41-cpu/bin`.
 
 ### Step 6 (glue kernels, hipBLAS) notes
 
