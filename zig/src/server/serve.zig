@@ -82,6 +82,15 @@ fn env(s: Setup, name: []const u8) ?[]const u8 {
     return m.get(name);
 }
 
+/// A 0/1 switch of the environment (unset or empty: off); null, said, for anything else.
+fn flag(s: Setup, name: []const u8) ?bool {
+    const v = std.mem.trim(u8, env(s, name) orelse return false, " ");
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    std.debug.print("tensorfold: {s}={s}: 0 or 1\n", .{ name, v });
+    return null;
+}
+
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -109,13 +118,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         log_time.print("tensorfold: TENSORFOLD_SSE_KEEPALIVE={s}: whole seconds (0: off)\n", .{t});
         return 1;
     } else 0;
-    const schema_prompt = if (env(s, "TF_DSV41_SCHEMA_PROMPT")) |t| blk: {
-        const v = std.mem.trim(u8, t, " ");
-        if (v.len == 0 or std.mem.eql(u8, v, "0")) break :blk false;
-        if (std.mem.eql(u8, v, "1")) break :blk true;
-        std.debug.print("tensorfold: TF_DSV41_SCHEMA_PROMPT={s}: 0 or 1\n", .{t});
-        return 1;
-    } else false;
+    const schema_prompt = flag(s, "TF_DSV41_SCHEMA_PROMPT") orelse return 1;
+    const stream_calls = flag(s, "TF_DSV41_STREAM_CALLS") orelse return 1;
     const config: server_mod.Config = .{
         .served_name = s.served,
         .model_ids = ids.items,
@@ -129,6 +133,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .keep_warm_s = args.keep_warm,
         .sse_keepalive_ms = std.math.mul(u32, keepalive_s, 1000) catch std.math.maxInt(u32),
         .dsv41_schema_prompt = schema_prompt,
+        .dsv41_stream_calls = stream_calls,
         .default_sampling = s.sampling,
         .use_drafts = !args.no_drafts,
         .seed_salt = salt,

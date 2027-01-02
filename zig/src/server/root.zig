@@ -63,4 +63,5 @@ test {
     _ = @import("dsv41_kept_thinking_test.zig");
     _ = @import("leave.zig");
     _ = @import("serve.zig");
+    _ = @import("reply_dsv41_stream_test.zig");
 }
