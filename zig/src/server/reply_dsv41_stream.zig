@@ -4,12 +4,10 @@ const json = @import("json.zig");
 const ids = @import("ids.zig");
 const reply = @import("reply_dsv41.zig");
 const reply_text = @import("reply_text.zig");
+const repair = @import("reply_dsv41_repair.zig");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
-const string_flag = "\" string=\"true\">";
-const json_flag = "\" string=\"false\">";
-const key_open = " name=\"";
 /// How a value may end; the bare tag is an error, found only while none of it has been passed.
 const value_ends = [_][]const u8{ "<" ++ reply.param_end, "<\n" ++ reply.param_end, reply.param_end };
 
@@ -23,8 +21,10 @@ pub const Streamer = struct {
     seen: usize = 0, // text already searched for the stage's tags: never searched twice
     index: i64 = -1, // the open call's; -1 until a call's name went out
     whole: usize = 0, // calls sent to their last byte
-    string: bool = false, // the open value is a string, else JSON as written
+    kind: repair.Kind = .json, // the open value's
     keys: std.ArrayList([]const u8) = .empty, // the open call's
+    name: []const u8 = "", // the open call's, kept for a repair
+    tools: ?[]const Value = null, // reply_dsv41.parseWith's
 
     pub fn init(a: Allocator, thinking: bool) Streamer {
         return .{ .a = a, .stage = if (thinking) .thinking else .content };
@@ -60,41 +60,42 @@ pub const Streamer = struct {
                 const name = reply.toolName(t.before) orelse return s.fail();
                 s.index += 1;
                 s.keys.clearRetainingCapacity();
+                if (s.tools != null) s.name = try s.a.dupe(u8, name);
                 try out.append(s.a, try s.head(name));
                 if (t.which == 0) s.stage = .param else try s.endCall(out);
             },
             .param => {
                 const rest = text[s.at..];
-                const n = @min(rest.len, key_open.len);
-                if (!std.mem.eql(u8, rest[0..n], key_open[0..n])) return s.fail();
-                if (n < key_open.len) return;
+                const n = @min(rest.len, reply.key_open.len);
+                if (!std.mem.eql(u8, rest[0..n], reply.key_open[0..n])) return s.fail();
+                if (n < reply.key_open.len) return;
                 s.at += n;
                 s.stage = .key;
             },
             .key => {
-                const t = s.next(text, &.{ string_flag, json_flag, reply.param_end }) orelse return;
-                if (t.which == 2) return s.fail();
+                const t = s.nextKey(text) orelse return;
+                s.kind = t.kind orelse return s.fail();
                 for (s.keys.items) |k| if (std.mem.eql(u8, k, t.before)) return s.fail(); // a duplicate parameter
                 const key = try json.stringify(s.a, .{ .string = t.before }, .{ .ascii = false });
-                try s.send(out, &.{ if (s.keys.items.len == 0) "{" else ", ", key, if (t.which == 0) ": \"" else ": " });
+                try s.send(out, &.{ if (s.keys.items.len == 0) "{" else ", ", key, if (s.kind == .string) ": \"" else ": " });
                 try s.keys.append(s.a, try s.a.dupe(u8, t.before));
-                s.string = t.which == 0;
                 s.stage = .value;
             },
             .value => {
                 const from = s.at;
                 const t = s.next(text, &.{reply.param_end}) orelse {
+                    if (s.kind == .unsaid) return; // text or JSON: known once it is whole
                     var held: usize = 0; // an end that could still begin the closer
                     for (value_ends) |tag| held = @max(held, reply_text.partialTag(text[from..], tag));
                     try s.value(out, text[from .. text.len - held]);
                     s.at = text.len - held;
                     return;
                 };
-                const v = t.before;
-                const cut: usize = if (std.mem.endsWith(u8, v, "<")) 1 else if (std.mem.endsWith(u8, v, "<\n")) 2 else 0;
-                try s.value(out, v[0 .. v.len - cut]);
-                if (cut == 0) return s.fail();
-                if (s.string) try s.send(out, &.{"\""});
+                const v = reply.valueOf(t.before);
+                if (s.kind != .unsaid) try s.value(out, v orelse t.before);
+                const whole = v orelse return s.fail();
+                if (s.kind == .unsaid) try s.send(out, &.{try repair.argument(s.a, s.tools.?, s.name, s.keys.getLast(), whole)});
+                if (s.kind == .string) try s.send(out, &.{"\""});
                 s.stage = .gap;
             },
             .gap => {
@@ -128,6 +129,26 @@ pub const Streamer = struct {
         return .{ .before = text[s.at..p], .which = which };
     }
 
+    const Key = struct { before: []const u8, kind: ?repair.Kind };
+
+    /// The open parameter's name and how its value is written (null: unreadable); null while more text is needed.
+    fn nextKey(s: *Streamer, text: []const u8) ?Key {
+        if (s.tools != null) {
+            const tag = text[s.at .. std.mem.indexOfPos(u8, text, s.at, reply.param_end) orelse text.len];
+            if (std.mem.indexOfScalar(u8, tag, '"')) |q| switch (repair.flag(tag[q..], tag[0..q])) {
+                .ok => |f| {
+                    s.at += q + f.len;
+                    s.seen = 0;
+                    return .{ .before = tag[0..q], .kind = f.kind };
+                },
+                .wait => if (s.at + tag.len == text.len) return null,
+                .no => {},
+            };
+        }
+        const t = s.next(text, &.{ reply.string_flag, reply.json_flag, reply.param_end }) orelse return null;
+        return .{ .before = t.before, .kind = ([_]?repair.Kind{ .string, .json, null })[t.which] };
+    }
+
     /// The encoder cannot read this block: nothing more goes out.
     fn fail(s: *Streamer) void {
         s.stage = .broken;
@@ -141,7 +162,7 @@ pub const Streamer = struct {
 
     fn value(s: *Streamer, out: *std.ArrayList(Value), written: []const u8) Allocator.Error!void {
         if (written.len == 0) return;
-        if (!s.string) return s.send(out, &.{written});
+        if (s.kind != .string) return s.send(out, &.{written});
         const quoted = try json.stringify(s.a, .{ .string = written }, .{ .ascii = false });
         return s.send(out, &.{quoted[1 .. quoted.len - 1]});
     }

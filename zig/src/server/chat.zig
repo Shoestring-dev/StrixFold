@@ -303,7 +303,10 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
         if (sink != null and input.tools.len > 0 and srv.dialect != .deepseek_v41) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
-        if (sink != null and input.tools.len > 0 and srv.config.dsv41_stream_calls and srv.dialect == .deepseek_v41 and input.calls and !input.one_call) gen.live = .init(a, gen.thinking);
+        if (sink != null and input.tools.len > 0 and srv.config.dsv41_stream_calls and srv.dialect == .deepseek_v41 and input.calls and !input.one_call) {
+            gen.live = .init(a, gen.thinking);
+            gen.live.?.tools = gen.repairTools();
+        }
         gen.loop(gone) catch |e| break :blk e;
         break :blk gen.finish(cx, prepared.prompt_len, received, submitted, thinking, effort, prepared.sampled, prepared.drafts);
     };
@@ -485,6 +488,11 @@ const Generation = struct {
         try g.emit(sink, if (key) |k| try deltaOf(g.a, k, piece) else .{ .string = piece });
     }
 
+    /// The tools whose badly written parameter tags are read too, null when they are not (Config.dsv41_repair_calls).
+    fn repairTools(g: *const Generation) ?[]const Value {
+        return if (g.srv.config.dsv41_repair_calls) g.tools else null;
+    }
+
     /// What `text`, the reply so far, adds to the calls sent as they are written; nothing when they wait for its end.
     fn callDeltas(g: *Generation, text: []const u8) Allocator.Error![]const Value {
         var out: std.ArrayList(Value) = .empty;
@@ -597,11 +605,13 @@ const Generation = struct {
         var reasoning: ?[]const u8 = null;
         var calls: ?[]Value = null;
         var live = false; // a call went out as it was written
+        var mended: usize = 0; // parameters whose tag was repaired
         if (v41) {
-            var p: reply_dsv41.Parsed = if (g.read_calls) try reply_dsv41.parse(a, text, g.thinking) else blk: {
+            var p: reply_dsv41.Parsed = if (g.read_calls) try reply_dsv41.parseWith(a, text, g.thinking, g.repairTools()) else blk: {
                 const t = reply_dsv41.prose(text, g.thinking, true);
                 break :blk .{ .reasoning = t.reasoning, .content = t.content, .calls = &.{} };
             };
+            mended = p.mended;
             const deltas = try g.callDeltas(text);
             live = g.live != null and g.live.?.streamed();
             // a block cut off, or one the encoder cannot read: the client has its calls, so it is not text as well
@@ -704,7 +714,9 @@ const Generation = struct {
             log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
         var cycle_text: [32]u8 = undefined;
         const cycle = if (s.loop_period) |period| std.fmt.bufPrint(&cycle_text, " loop=period:{d}", .{period}) catch "" else "";
-        log.line("done {s} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d}", .{ g.reply_id, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted });
+        var mended_text: [32]u8 = undefined;
+        const repaired = if (mended > 0) std.fmt.bufPrint(&mended_text, " repaired={d}", .{mended}) catch "" else "";
+        log.line("done {s} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s}{s} rounds={d} accepted={d}/{d}", .{ g.reply_id, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, repaired, s.rounds, s.accepted, s.drafted });
         return reply;
     }
 };

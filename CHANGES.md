@@ -44,6 +44,7 @@ This covers `main` up to 21 December 2026. Rows without a name are ours. "Off" m
 | The thinking loop guard, from `serve.conf` and for longer cycles | `LOOP_GUARD` | [#16](https://github.com/Shoestring-dev/StrixFold/pull/16), [#17](https://github.com/Shoestring-dev/StrixFold/pull/17) dturini12 |
 | A `response_format` schema shown in the prompt | `SCHEMA_PROMPT`, off | [#67](https://github.com/Shoestring-dev/StrixFold/pull/67) dturini12 |
 | Tool calls sent as they are written | `STREAM_CALLS`, off | |
+| Tool calls with a badly written parameter tag still read as calls | `REPAIR_CALLS`, off | |
 | Prompt cache and disk counters on `/metrics` | | [#87](https://github.com/Shoestring-dev/StrixFold/pull/87) jabata |
 | A UTC time on each log line | `LOG_TIME`, off | [#76](https://github.com/Shoestring-dev/StrixFold/pull/76) dturini12 |
 | **Set-up** | | |
@@ -139,6 +140,7 @@ names the source commit and its author in the message. Thanks to everyone below.
 | ashhart 4ded1802d (part) | Jay Leaton | `SCHEMA_PROMPT`: a request's `response_format` schema shown in its prompt as DeepSeek's encoder writes it, "## Response Format" (off by default) |
 | ashhart fec7a61cd (part) | ashhart | `ROUND_INDEX_ROWS`: the ranks split an index selection by rows and gather the ids; written anew here for decode rounds on HIP (off by default) |
 | ashhart bff83f21c (part) | yudian0504 (the experts, sgl-project/sglang#58929), ashhart | `NON_BOS_GUARD`: 22 experts of DeepSeek-V4.1-Flash-1214 are picked for a prompt's first token only, against garbled replies to very short prompts; written anew here for HIP (off by default) |
+| ashhart PRs #13277 (open), #12571 | lxman, volfco | `REPAIR_CALLS`: a V4.1 parameter whose `string="..."` is repeated, echoes its name or is missing is read (off by default); rewritten for this reader, the value's type from the tool's schema |
 
 Our own changes made while porting: each half of a split prompt chunk passes its own positions to the replay cut
 (needed once the cut uploads positions); and tests for the memo's exactness on DeepSeek-shaped tokenizers.

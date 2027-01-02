@@ -54,6 +54,8 @@ pub const Config = struct {
     dsv41_schema_prompt: bool = false,
     /// TF_DSV41_STREAM_CALLS=1: a streamed V4.1 reply sends its tool calls as they are written; off: at its end.
     dsv41_stream_calls: bool = false,
+    /// TF_DSV41_REPAIR_CALLS=1: a V4.1 call whose parameter tag was written wrong is read too; off: it is text.
+    dsv41_repair_calls: bool = false,
     dashboard: bool = false,
     /// Sampling when a request names none (generation_config.json and the serve flags), or null for greedy.
     default_sampling: ?Value = null,
