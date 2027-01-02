@@ -13,6 +13,7 @@ const std = @import("std");
 const json = @import("json.zig");
 const ids = @import("ids.zig");
 const reply_text = @import("reply_text.zig");
+const repair = @import("reply_dsv41_repair.zig");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -26,7 +27,8 @@ pub const param_start = "<\u{ff5c}DSML\u{ff5c} parameter";
 pub const param_end = "/\u{ff5c}DSML\u{ff5c} parameter";
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
-pub const Parsed = struct { reasoning: []const u8, content: []const u8, calls: []const Call };
+/// `mended`: parameters read only because of a repair.
+pub const Parsed = struct { reasoning: []const u8, content: []const u8, calls: []const Call, mended: usize = 0 };
 
 /// _read_until_stop: the text from `at` to the earliest of `stops` (its index), and where reading goes on.
 const Read = struct { content: []const u8, next: usize, stop: ?usize };
@@ -44,31 +46,37 @@ fn readUntil(text: []const u8, at: usize, stops: []const []const u8) Read {
 
 /// The reply's reasoning, content and calls (`thinking`: the prompt opened the think block).
 pub fn parse(a: Allocator, text: []const u8, thinking: bool) Allocator.Error!Parsed {
+    return parseWith(a, text, thinking, null);
+}
+
+/// `tools` (the offered ones): also read parameter tags written wrong (reply_dsv41_repair); null: refuse them.
+pub fn parseWith(a: Allocator, text: []const u8, thinking: bool, tools: ?[]const Value) Allocator.Error!Parsed {
     var at: usize = 0;
     var reasoning: []const u8 = "";
     if (thinking) {
         const r = readUntil(text, 0, &.{ think_end, calls_start });
         reasoning = r.content;
         if (r.stop == null) return .{ .reasoning = reasoning, .content = "", .calls = &.{} }; // still thinking
-        if (r.stop.? == 1) return block(a, text, reasoning, "", r.next, r.next - calls_start.len);
+        if (r.stop.? == 1) return block(a, text, reasoning, "", r.next, r.next - calls_start.len, tools);
         at = r.next;
     }
     const c = readUntil(text, at, &.{calls_start});
     if (c.stop == null) return .{ .reasoning = reasoning, .content = c.content, .calls = &.{} };
-    return block(a, text, reasoning, c.content, c.next, at);
+    return block(a, text, reasoning, c.content, c.next, at, tools);
 }
 
 /// The calls block from `at` (past calls_start); a block the encoder cannot read leaves text[raw..] as the content.
-fn block(a: Allocator, text: []const u8, reasoning: []const u8, content: []const u8, at: usize, raw: usize) Allocator.Error!Parsed {
-    const calls = parseCalls(a, text, at) catch |e| switch (e) {
+fn block(a: Allocator, text: []const u8, reasoning: []const u8, content: []const u8, at: usize, raw: usize, tools: ?[]const Value) Allocator.Error!Parsed {
+    var mended: usize = 0;
+    const calls = parseCalls(a, text, at, tools, &mended) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Format => return .{ .reasoning = reasoning, .content = text[raw..], .calls = &.{} },
     };
-    return .{ .reasoning = reasoning, .content = content, .calls = calls };
+    return .{ .reasoning = reasoning, .content = content, .calls = calls, .mended = mended };
 }
 
 /// parse_tool_calls from `at`, then nothing but the end (the caller's tool_ends_text check).
-fn parseCalls(a: Allocator, text: []const u8, start: usize) (Allocator.Error || error{Format})![]const Call {
+fn parseCalls(a: Allocator, text: []const u8, start: usize, tools: ?[]const Value, mended: *usize) (Allocator.Error || error{Format})![]const Call {
     var calls: std.ArrayList(Call) = .empty;
     var at = start;
     while (at < text.len) {
@@ -87,7 +95,9 @@ fn parseCalls(a: Allocator, text: []const u8, start: usize) (Allocator.Error || 
         while (stop != null and stop.? == 0) {
             const pc = readUntil(text, at, &.{param_end});
             at = pc.next;
-            const p = param(pc.content) orelse return error.Format;
+            const fixed = if (tools) |t| try repair.param(a, t, name, pc.content) else null;
+            const p = fixed orelse param(pc.content) orelse return error.Format;
+            mended.* += @intFromBool(p.mended);
             for (keys.items) |k| if (std.mem.eql(u8, k, p.name)) return error.Format; // a duplicate parameter
             try keys.append(a, p.name);
             if (keys.items.len > 1) try args.appendSlice(a, ", ");
@@ -124,17 +134,27 @@ pub fn toolName(s: []const u8) ?[]const u8 {
     return null;
 }
 
+pub const Param = struct { name: []const u8, string: bool, value: []const u8, mended: bool = false };
+pub const key_open = " name=\"";
+pub const string_flag = "\" string=\"true\">";
+pub const json_flag = "\" string=\"false\">";
+
 /// ^ name="(.*?)" string="(true|false)">(.*?)<$ (DOTALL; $ also before a final newline).
-fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const u8 } {
-    if (!std.mem.startsWith(u8, s, " name=\"")) return null;
-    const r = s[7..];
-    const t = std.mem.indexOf(u8, r, "\" string=\"true\">");
-    const f = std.mem.indexOf(u8, r, "\" string=\"false\">");
+fn param(s: []const u8) ?Param {
+    if (!std.mem.startsWith(u8, s, key_open)) return null;
+    const r = s[key_open.len..];
+    const t = std.mem.indexOf(u8, r, string_flag);
+    const f = std.mem.indexOf(u8, r, json_flag);
     const is_true = t != null and (f == null or t.? < f.?);
     const at = (if (is_true) t else f) orelse return null;
-    const rest = r[at + (if (is_true) "\" string=\"true\">".len else "\" string=\"false\">".len) ..];
-    const value = if (std.mem.endsWith(u8, rest, "<")) rest[0 .. rest.len - 1] else if (std.mem.endsWith(u8, rest, "<\n")) rest[0 .. rest.len - 2] else return null;
+    const value = valueOf(r[at + (if (is_true) string_flag.len else json_flag.len) ..]) orelse return null;
     return .{ .name = r[0..at], .string = is_true, .value = value };
+}
+
+/// A value without the "<" of its closer; null when that is missing.
+pub fn valueOf(s: []const u8) ?[]const u8 {
+    if (std.mem.endsWith(u8, s, "<")) return s[0 .. s.len - 1];
+    return if (std.mem.endsWith(u8, s, "<\n")) s[0 .. s.len - 2] else null;
 }
 
 pub const Prose = struct { reasoning: []const u8, content: []const u8 };

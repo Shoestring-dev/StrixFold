@@ -193,6 +193,12 @@ A streamed DeepSeek-V4.1 reply sends its tool calls once it has ended. With `STR
 to the same text. What a client has received can't be taken back, so a call the length cuts off arrives as an
 unfinished one with `finish_reason` `length`, where without the setting the block is content.
 
+DeepSeek-V4.1 now and then writes a parameter's `string="true"` twice, puts the parameter's name there
+(`string="command"`) or leaves it out. Its official encoder refuses the whole block, so the client gets the calls as
+text. With `REPAIR_CALLS=1` in `serve.conf` (`TF_DSV41_REPAIR_CALLS=1`) they are read as calls, whole and streamed. A value
+whose tag no longer says whether it is a string or JSON gets the type in the tool's schema; without one it is JSON when
+it reads as JSON, else text. The log's `done` line counts the repaired parameters (`repaired=1`).
+
 With `parallel_tool_calls: false`, the server buffers tool deltas until it can return the first valid
 completed call. Prose and reasoning can still stream. Usage counts the entire decoded reply, including
 additional calls omitted from the response. Otherwise both servers stream each Qwen XML call as it is written: a

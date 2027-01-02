@@ -120,6 +120,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     } else 0;
     const schema_prompt = flag(s, "TF_DSV41_SCHEMA_PROMPT") orelse return 1;
     const stream_calls = flag(s, "TF_DSV41_STREAM_CALLS") orelse return 1;
+    const repair_calls = flag(s, "TF_DSV41_REPAIR_CALLS") orelse return 1;
     const config: server_mod.Config = .{
         .served_name = s.served,
         .model_ids = ids.items,
@@ -134,6 +135,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .sse_keepalive_ms = std.math.mul(u32, keepalive_s, 1000) catch std.math.maxInt(u32),
         .dsv41_schema_prompt = schema_prompt,
         .dsv41_stream_calls = stream_calls,
+        .dsv41_repair_calls = repair_calls,
         .default_sampling = s.sampling,
         .use_drafts = !args.no_drafts,
         .seed_salt = salt,

@@ -26,7 +26,7 @@ fn param(comptime key: []const u8, comptime string: []const u8, comptime value: 
 
 const write = invoke("write", param("path", "true", "a/b.zig") ++ param("text", "true", "if (a < b) {\n\t\"\u{e9}\u{1f600}\\\" </x>\n}<") ++ param("mode", "false", "[1e22, null, {\"k\": \"<\"}]"));
 /// Blocks the encoder reads, with values that look like markup, quotes to escape and empty ones.
-const whole = [_][]const u8{
+pub const whole = [_][]const u8{
     open ++ write ++ close,
     open ++ invoke("ping", "") ++ write ++ invoke("ns1::look", param("q", "true", "")) ++ close,
     "Checking.\n\n<b>" ++ open ++ invoke("f", param("a", "true", "</" ++ D ++ " invoke></" ++ D ++ " calls>\n\n<" ++ D ++ " calls>") ++ param("b", "false", "true")) ++ close,
@@ -42,7 +42,7 @@ const refused = [_][]const u8{
 };
 
 /// Each call sent, as "\nname:arguments", from the deltas of `text` in pieces of `step` characters.
-fn sent(a: Allocator, s: *Streamer, text: []const u8, step: usize) ![]const u8 {
+pub fn sent(a: Allocator, s: *Streamer, text: []const u8, step: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var deltas: std.ArrayList(Value) = .empty;
     var at: usize = 0;
@@ -69,7 +69,7 @@ fn sent(a: Allocator, s: *Streamer, text: []const u8, step: usize) ![]const u8 {
     return out.items;
 }
 
-fn parsed(a: Allocator, calls: []const reply.Call) ![]const u8 {
+pub fn parsed(a: Allocator, calls: []const reply.Call) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (calls) |c| try out.appendSlice(a, try std.fmt.allocPrint(a, "\n{s}:{s}", .{ c.name, c.arguments }));
     return out.items;
@@ -123,14 +123,22 @@ test "a refused block sends nothing past the fault, the same in pieces of any si
     }
 }
 
-const Ask = struct { on: bool = true, stream: bool = true, choice: []const u8 = "auto", parallel: bool = true, length: bool = false };
+const Ask = struct {
+    on: bool = true,
+    stream: bool = true,
+    choice: []const u8 = "auto",
+    parallel: bool = true,
+    length: bool = false,
+    repair: bool = false,
+    tools: []const u8 = "[{\"type\":\"function\",\"function\":{\"name\":\"write\"}}]",
+};
 
-fn ask(a: Allocator, answer: []const u8, o: Ask) !none_test.Seen {
+pub fn ask(a: Allocator, answer: []const u8, o: Ask) !none_test.Seen {
     var rig = try Rig.init(a, assets.chat_template);
     var e: none_test.Engine = .{ .answer = answer, .reason = if (o.length) .length else .stop };
-    var srv = try server.Server.init(std.testing.allocator, std.testing.io, e.engine(), rig.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .use_drafts = false, .enable_thinking = false, .dsv41_stream_calls = o.on }, null);
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, e.engine(), rig.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .use_drafts = false, .enable_thinking = false, .dsv41_stream_calls = o.on, .dsv41_repair_calls = o.repair }, null);
     defer srv.deinit();
-    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"write\"}}}}],\"tool_choice\":\"{s}\",\"stream\":{},\"parallel_tool_calls\":{}}}", .{ o.choice, o.stream, o.parallel });
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],\"tools\":{s},\"tool_choice\":\"{s}\",\"stream\":{},\"parallel_tool_calls\":{}}}", .{ o.tools, o.choice, o.stream, o.parallel });
     var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
     var seen: none_test.Seen = .{ .a = a };
     openai.run(srv, a, seen.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
