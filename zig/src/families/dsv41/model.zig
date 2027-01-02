@@ -31,6 +31,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const nudge_mod = @import("nudge.zig");
 const tri_index = @import("tri_index.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
@@ -281,6 +282,8 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
+    nudge_set: ?nudge_mod.Settings = null, // TF_DS_NUDGE, a test: decode rounds changed by a rounding error (nudge.zig)
+    nudge: ?nudge_mod.Nudge = null,
     caches: prompt.Caches,
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
@@ -508,6 +511,15 @@ pub const Model = struct {
         m.window_l = null;
         m.window_g = null;
         m.window_k = 0;
+        m.nudge = null;
+        m.nudge_set = try nudge_mod.Settings.fromEnv();
+        if (m.nudge_set != null) {
+            if (gpu.backend != .hip or o.world != 2) {
+                std.log.err("dsv41: TF_DS_NUDGE needs a TP2 HIP build", .{});
+                return error.BadSetting;
+            }
+            m.head_argmax = .off; // (a probed round gathers the whole head)
+        }
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -856,6 +868,7 @@ pub const Model = struct {
             m.cand_buf = null;
         };
         m.cand_fell_back = false;
+        if (m.nudge_set) |x| m.nudge = .{ .h = try a.alloc(u16, round.max_rows * c.hc * c.hidden), .layers = if (x.every) c.layers else 1, .seed = x.seed, .same = x.same };
         logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
@@ -944,6 +957,7 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
+        var nudge_buf: [16]u8 = undefined;
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -975,6 +989,7 @@ pub const Model = struct {
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
             .round_index = m.round_index,
+            .nudge = if (m.nudge_set) |x| try x.plan(&nudge_buf) else "",
         });
         return id;
     }
@@ -1021,7 +1036,8 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check", only when on
+        nudge: []const u8 = "", // TF_DS_NUDGE, a test: " nudge=1|2/<seed>|same" last, only when on
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1055,7 +1071,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1067,6 +1083,7 @@ pub const Model = struct {
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
+            p.nudge,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1949,7 +1966,7 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (m.nudge) |*x| try x.forward(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
@@ -2357,8 +2374,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
         .round_index = .check,
+        .nudge = " nudge=2/65535",
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check nudge=2/65535"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
