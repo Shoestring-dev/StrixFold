@@ -13,10 +13,11 @@ const D = "\u{ff5c}DSML\u{ff5c}";
 const block = "\n\n<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"ping\">\n\n</" ++ D ++ " invoke>\n</" ++ D ++ " calls>";
 
 /// Answers every request with `answer`, a character an event (Rig's bytes decode no half character).
-const Engine = struct {
+pub const Engine = struct {
     answer: []const u8,
+    reason: @FieldType(@FieldType(api.Event, "finished"), "reason") = .stop,
 
-    fn engine(e: *@This()) api.Engine {
+    pub fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
     }
 
@@ -35,7 +36,7 @@ const Engine = struct {
             sink.event(sink.ctx, id, &.{ .tokens = ids[0..n] });
             at += n;
         }
-        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
+        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = e.reason } });
     }
 
     fn cancel(_: *anyopaque, _: api.Id) void {}
@@ -50,14 +51,16 @@ const Engine = struct {
 };
 
 /// What the client got, whole or put together from the stream's deltas.
-const Seen = struct {
+pub const Seen = struct {
     a: std.mem.Allocator,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     calls: usize = 0,
+    arguments: std.ArrayList(u8) = .empty, // every call's, each after a line "name:"
+    pieces: usize = 0, // the deltas they came in
     finish: []const u8 = "",
 
-    fn out(c: *Seen) openai.Out {
+    pub fn out(c: *Seen) openai.Out {
         return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply } };
     }
 
@@ -73,8 +76,14 @@ const Seen = struct {
         const m = choice.get(part) orelse return;
         if (m.get("content")) |t| if (t == .string) try c.content.appendSlice(c.a, t.string);
         if (m.get("reasoning_content")) |t| if (t == .string) try c.reasoning.appendSlice(c.a, t.string);
-        if (m.get("tool_calls")) |t| for (t.array) |call| if (call.get("id") != null) {
-            c.calls += 1; // (a streamed call's arguments follow in deltas without its id)
+        if (m.get("tool_calls")) |t| for (t.array) |call| {
+            const f = call.get("function").?;
+            if (call.get("id") != null) { // (a streamed call's arguments follow in deltas without its id)
+                c.calls += 1;
+                try c.arguments.appendSlice(c.a, try std.fmt.allocPrint(c.a, "\n{s}:", .{f.get("name").?.string}));
+            }
+            try c.arguments.appendSlice(c.a, f.get("arguments").?.string);
+            c.pieces += 1;
         };
     }
 

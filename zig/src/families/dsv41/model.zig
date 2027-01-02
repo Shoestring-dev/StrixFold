@@ -31,6 +31,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const non_bos_guard = @import("non_bos_guard.zig");
 const tri_index = @import("tri_index.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
@@ -274,6 +275,7 @@ pub const Model = struct {
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
     dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch (HIP TP2)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
+    non_bos_guard: bool = false, // TF_DS_NON_BOS_GUARD: 22 experts of 1214's trunk kept for position 0
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
     // rank 0 (dumpWindow); the head's columns and their gather for 16 rows, and the prompts dumped so far
@@ -511,6 +513,11 @@ pub const Model = struct {
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
+        m.non_bos_guard = try non_bos_guard.parse(if (std.c.getenv("TF_DS_NON_BOS_GUARD")) |v| std.mem.span(v) else null);
+        if (m.non_bos_guard and !non_bos_guard.fits(c.layers, c.experts)) {
+            std.log.err("dsv41: TF_DS_NON_BOS_GUARD is for DeepSeek-V4.1-Flash-1214 (40 layers of 384 experts)", .{});
+            return error.BadSetting;
+        }
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
         // 32 MiB: a split prompt half's Engram rows (n x the projection's K bf16, 6 MiB at 1,024 rows) go up in one
@@ -684,6 +691,7 @@ pub const Model = struct {
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         m.arena.communication = &m.coll; // error-unwind also drains staged DMA before freeing its GPU source/destination
         errdefer m.arena.deinit();
+        if (m.non_bos_guard) try m.loadGuardBias(); // before any round is built with a layer's bias
         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
         // round over NCCL world 4)
         errdefer if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*x| x.close(gpa);
@@ -975,8 +983,15 @@ pub const Model = struct {
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
             .round_index = m.round_index,
+            .non_bos_guard = m.non_bos_guard,
+            .rocm_root = rocmRootId(),
         });
         return id;
+    }
+
+    fn rocmRootId() []const u8 {
+        const w = launchId("TF_DS_ROCM_ROOT_HASH");
+        return if (std.mem.eql(u8, w, "-")) "" else w;
     }
 
     /// TF_DS_HC_INLINE into tri_hc.inline_mix, before identity puts it in the plan text: the one value the rounds run.
@@ -1021,7 +1036,9 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after it, only when on
+        non_bos_guard: bool = false, // TF_DS_NON_BOS_GUARD: " non_bos_guard=1" last, only when on (other replies)
+        rocm_root: []const u8 = "", // TF_DS_ROCM_ROOT_HASH: " rocm_root=<16 hex>" last, only when set
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1055,7 +1072,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1067,6 +1084,8 @@ pub const Model = struct {
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
+            if (p.non_bos_guard) " non_bos_guard=1" else "",
+            if (p.rocm_root.len > 0) " rocm_root=" else "", p.rocm_root,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1273,11 +1292,27 @@ pub const Model = struct {
             const t = f.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias_vl", .{i})) orelse return error.MissingVisionBias;
             if (!t.is(.f32, &.{m.cfg.experts})) return error.BadVisionBias;
             const dst = try m.arena.take(t.bytes.len);
-            const tmp = try m.gpa.dupe(u8, t.bytes); // (a copy out of the file mapping first: see vit.zig)
+            const tmp = try m.gpa.alloc(f32, m.cfg.experts); // (a copy out of the file mapping first: see vit.zig)
             defer m.gpa.free(tmp);
-            try gpu.copyH2D(m.ctx.d, dst, tmp);
+            @memcpy(std.mem.sliceAsBytes(tmp), t.bytes);
+            if (m.non_bos_guard) non_bos_guard.mask(i, tmp[0..non_bos_guard.experts]); // an image is never at position 0
+            try gpu.copyH2D(m.ctx.d, dst, std.mem.sliceAsBytes(tmp));
             lay.gate_b_vl = dst;
         }
+    }
+
+    /// TF_DS_NON_BOS_GUARD: the affected layers' second routing bias, the guard's experts masked in it.
+    fn loadGuardBias(m: *Model) !void {
+        for (m.w.layers, 0..) |*lay, i| {
+            if (!non_bos_guard.affects(i)) continue;
+            var bias: [non_bos_guard.experts]f32 = undefined;
+            try gpu.copyD2H(m.ctx.d, std.mem.asBytes(&bias), lay.gate_b);
+            non_bos_guard.mask(i, &bias);
+            const dst = try m.arena.take(@sizeOf(@TypeOf(bias)));
+            try gpu.copyH2D(m.ctx.d, dst, std.mem.asBytes(&bias));
+            lay.gate_b_later = dst;
+        }
+        std.log.info("dsv41: TF_DS_NON_BOS_GUARD: {d} experts kept for position 0", .{non_bos_guard.spine.len});
     }
 
     /// A request's image rows at most (HIP: what its open reserved, Options.image_rows; CUDA grows its buffer instead).
@@ -2278,6 +2313,9 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     p.head_argmax = .on;
     p.round_index = .check;
     try std.testing.expectEqualStrings(stock ++ " round_index_rows=check", try Model.planText(&buf, p));
+    // TF_DS_NON_BOS_GUARD: nothing when off (above), last when on
+    p.non_bos_guard = true;
+    try std.testing.expectEqualStrings(stock ++ " round_index_rows=check non_bos_guard=1", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2357,8 +2395,10 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
         .round_index = .check,
+        .non_bos_guard = true,
+        .rocm_root = "0123456789abcdef",
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check non_bos_guard=1 rocm_root=0123456789abcdef"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {
@@ -2489,4 +2529,17 @@ test "the plan text names TF_DS_HIPBLASLT's solution and the vision files' hashe
     p.hipblaslt = 0;
     p.vision = Model.visionId(null);
     try std.testing.expect(std.mem.endsWith(u8, try Model.planText(&buf, p), " vision=-"));
+}
+
+test "TF_DS_ROCM_ROOT_HASH enters planText only when set, keeping default stock identity unchanged" {
+    var gb: [128]u8 = undefined;
+    const gather = try Model.gatherOrder(&gb, 256, true, false);
+    var p: Model.PlanParts = .{ .drafts = true, .engram = true, .graphs = false, .pool = 8192, .streams = 1, .round_rows = 16, .replay_floor = false, .aux = "hip", .gather = gather, .engram_rows = true, .deploy = "70cfb8c", .bundle = "c178a012", .conf = "abcd", .strict = true, .disk = false, .rocm_root = "0123456789abcdef" };
+    var a: [Model.plan_text_max]u8 = undefined;
+    var b: [Model.plan_text_max]u8 = undefined;
+    const on = try Model.planText(&a, p);
+    try std.testing.expect(std.mem.endsWith(u8, on, " rocm_root=0123456789abcdef"));
+    p.rocm_root = "";
+    const off = try Model.planText(&b, p);
+    try std.testing.expect(std.mem.indexOf(u8, off, "rocm_root=") == null);
 }

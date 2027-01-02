@@ -19,11 +19,11 @@ const Allocator = std.mem.Allocator;
 pub const think_end = "</think>";
 /// encoding.py's tool_calls_start_token: "\n\n<" + dsml_token + tool_calls_block_name
 pub const calls_start = "\n\n<\u{ff5c}DSML\u{ff5c} calls";
-const calls_end = "</\u{ff5c}DSML\u{ff5c} calls>";
-const invoke_start = "<\u{ff5c}DSML\u{ff5c} invoke";
-const invoke_end = "</\u{ff5c}DSML\u{ff5c} invoke";
-const param_start = "<\u{ff5c}DSML\u{ff5c} parameter";
-const param_end = "/\u{ff5c}DSML\u{ff5c} parameter";
+pub const calls_end = "</\u{ff5c}DSML\u{ff5c} calls>";
+pub const invoke_start = "<\u{ff5c}DSML\u{ff5c} invoke";
+pub const invoke_end = "</\u{ff5c}DSML\u{ff5c} invoke";
+pub const param_start = "<\u{ff5c}DSML\u{ff5c} parameter";
+pub const param_end = "/\u{ff5c}DSML\u{ff5c} parameter";
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 pub const Parsed = struct { reasoning: []const u8, content: []const u8, calls: []const Call };
@@ -113,7 +113,7 @@ fn pySpace(c: u8) bool {
 }
 
 /// ^\s*name="(.*?)">\n$ (DOTALL; $ also before a final newline).
-fn toolName(s: []const u8) ?[]const u8 {
+pub fn toolName(s: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < s.len and pySpace(s[i])) i += 1;
     const r = s[i..];

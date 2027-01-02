@@ -92,10 +92,16 @@ pub const Layer = struct {
     gate_w: u64 = 0, // [E, d] f16
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
+    gate_b_later: u64 = 0, // [E] f32: TF_DS_NON_BOS_GUARD's bias of every position but 0 (0: gate_b at all of them)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
+
+    /// The text routing bias of the positions after a stream's first.
+    pub fn laterBias(l: *const Layer) u64 {
+        return if (l.gate_b_later != 0) l.gate_b_later else l.gate_b;
+    }
 };
 
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };

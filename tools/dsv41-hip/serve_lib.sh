@@ -12,12 +12,25 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
+  ROCM_PATH=  # cleared before sourcing so an omitted key never inherits ambient ROCM_PATH
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
   local v
   # in this order: a path may name one expanded before it ($BUNDLE)
   for v in DEPLOY_DIR BUNDLE MODEL_DIR RANK_CACHE DS_KIT ENGRAM_DIR TOKEN_MAP RUN_ROOT; do eval "$v=\"${!v}\""; done
+  ROCM_PATH_HASH=
+  if [ -n "$ROCM_PATH" ]; then
+    local home_p=$(cd -- "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+    ROCM_PATH=${ROCM_PATH//\$HOME/$HOME}
+    ROCM_PATH=${ROCM_PATH//\$\{HOME\}/$HOME}
+    case "$ROCM_PATH" in /*) ;; *) die "ROCM_PATH must be an absolute path (or \$HOME/...): $ROCM_PATH";; esac
+    ROCM_PATH=$(cd -- "$ROCM_PATH" 2>/dev/null && pwd -P) || die "ROCM_PATH does not exist: $ROCM_PATH"
+    [ -d "$ROCM_PATH/lib" ] || die "ROCM_PATH has no lib/: $ROCM_PATH"
+    local rocm_norm=$ROCM_PATH
+    case "$rocm_norm" in "$home_p"|"$home_p"/*) rocm_norm="\$HOME${rocm_norm#"$home_p"}";; esac
+    ROCM_PATH_HASH=$(printf '%s' "$rocm_norm" | sha256sum | cut -c1-16)
+  fi
   PROMPT_DISK_GIB=${PROMPT_DISK_GIB:-0}
   [ -n "${PROMPT_DISK_DIR:-}" ] && eval "PROMPT_DISK_DIR=\"$PROMPT_DISK_DIR\""
   # the image settings serve.conf describes and TEST_FAULT (TF_DS_TEST_FAULT, recovery tests); empty when not set
@@ -87,7 +100,7 @@ serve_load() {
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   REPLY_STATES=${REPLY_STATES:-0}
   MARKOV_RACE_PARTS=${MARKOV_RACE_PARTS:-0}
-  SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
+  SCHEMA_PROMPT=${SCHEMA_PROMPT:-0} STREAM_CALLS=${STREAM_CALLS:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} LOG_TIME=${LOG_TIME:-0} HIPBLASLT=${HIPBLASLT:-0} ATTN_SIDE=${ATTN_SIDE:-1}
   [[ $DRAFT_TEMPERATURE =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v t="$DRAFT_TEMPERATURE" 'BEGIN { exit !(t <= 100) }' \
     || die "DRAFT_TEMPERATURE must be a number from 0 (off) to 100, not $DRAFT_TEMPERATURE"
@@ -125,7 +138,7 @@ serve_load() {
   [ "$FILL_IMAGES" = 0 ] || [ "$FILL_SLICE_MS" != 0 ] || die "FILL_IMAGES=1 needs FILL_SLICE_MS above 0: an image prompt reads in those slices"
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
-  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT STREAM_CALLS LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   # the states inside replies go where the prompt states go
@@ -144,6 +157,8 @@ serve_load() {
   case "$COLL_FOLD_HCPRE2" in ""|0|1) ;; *) die "COLL_FOLD_HCPRE2 must be empty, 0 or 1, not $COLL_FOLD_HCPRE2";; esac
   ROUND_INDEX_ROWS=${ROUND_INDEX_ROWS:-}
   case "$ROUND_INDEX_ROWS" in ""|0|1|check) ;; *) die "ROUND_INDEX_ROWS must be empty, 0, 1, or check, not $ROUND_INDEX_ROWS";; esac
+  NON_BOS_GUARD=${NON_BOS_GUARD:-}
+  case "$NON_BOS_GUARD" in ""|0|1) ;; *) die "NON_BOS_GUARD must be empty, 0 or 1, not $NON_BOS_GUARD";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
   case "$PREFILL_INDEX_ROWS" in ""|0|1|check) ;; *) die "PREFILL_INDEX_ROWS must be empty, 0, 1, or check";; esac
   PREFILL_MOE_ATOMIC=${PREFILL_MOE_ATOMIC:-}
@@ -181,6 +196,57 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+  # large gathers on two host threads, one a cable (unset, empty or 1: one thread, nothing exported)
+  COLL_PROMPT_THREADS=${COLL_PROMPT_THREADS:-1} COLL_PROMPT_CPU=${COLL_PROMPT_CPU:-23}
+  case $COLL_PROMPT_THREADS in 1|2) ;; *) die "COLL_PROMPT_THREADS must be 1 or 2 (empty: 1), not $COLL_PROMPT_THREADS";; esac
+  [ "$COLL_PROMPT_THREADS" = 1 ] || serve_prompt_cpu
+}
+
+# serve_prompt_cpu (COLL_PROMPT_THREADS=2): the settings it needs, and COLL_PROMPT_CPU as a core nothing else here uses.
+serve_prompt_cpu() {
+  local v engine others=()
+  [ -n "$TP_STRIPE" ] || die "COLL_PROMPT_THREADS=2 needs the second cable (TP_STRIPE)"
+  case ${COLL_BULK:-} in ""|legacy) ;; *) die "COLL_PROMPT_THREADS=2 does nothing with COLL_BULK=$COLL_BULK, which moves the large gathers over RDMA: leave one of them empty";; esac
+  v=$(serve_core "$COLL_PROMPT_CPU") || die "COLL_PROMPT_CPU must be a core number, not $COLL_PROMPT_CPU"
+  COLL_PROMPT_CPU=$v
+  if [ -n "${ENGINE_CPUS:-}" ]; then
+    engine=$(serve_cpus "$ENGINE_CPUS") || die "COLL_PROMPT_THREADS=2 has to know the engine's cores: ENGINE_CPUS $ENGINE_CPUS is not a taskset list"
+    [[ " $engine " != *" $COLL_PROMPT_CPU "* ]] ||
+      die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is one of the engine's cores (ENGINE_CPUS $ENGINE_CPUS): that thread spins and needs a core of its own"
+  fi
+  # (the proxy threads run only with these kinds, the second only with a split threshold; its default is the engine's)
+  case $COLL_KIND in proxy|rdma) others=(COLL_PROXY_CPU);; esac
+  [ "$COLL_KIND" != proxy ] || [[ ${COLL_PROXY_STRIPE_KIB:-0} =~ ^0+$ ]] || others+=(COLL_PROXY_CPU2)
+  local COLL_PROXY_CPU2=${COLL_PROXY_CPU2:-7}
+  for v in "${others[@]}"; do
+    [ "$(serve_core "${!v:-}")" != "$COLL_PROMPT_CPU" ] || die "COLL_PROMPT_CPU $COLL_PROMPT_CPU is $v's core"
+  done
+}
+
+# serve_core N: the core number without leading zeros (00007: 7); fails on anything else.
+serve_core() { [[ $1 =~ ^0*([0-9]{1,4})$ ]] && echo "$((10#${BASH_REMATCH[1]}))"; }
+
+# serve_cpus LIST: the cores of a taskset list (0-5,8-21, 0-31:2), one space between; fails on anything else.
+serve_cpus() {
+  local part out=() IFS=,
+  [[ $1 =~ ^0*[0-9]{1,4}(-0*[0-9]{1,4}(:0*[0-9]{1,4})?)?(,0*[0-9]{1,4}(-0*[0-9]{1,4}(:0*[0-9]{1,4})?)?)*$ ]] || return 1
+  for part in $1; do
+    [[ $part =~ ^([0-9]+)(-([0-9]+)(:([0-9]+))?)?$ ]]
+    local lo=$((10#${BASH_REMATCH[1]})) hi=$((10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}})) by=$((10#${BASH_REMATCH[5]:-1}))
+    [ "$lo" -le "$hi" ] && [ "$by" -ge 1 ] || return 1
+    for ((; lo <= hi; lo += by)); do out+=("$lo"); done
+  done
+  IFS=' '; echo "${out[*]}"
+}
+
+# serve_prompt_cpu_check (COLL_PROMPT_THREADS=2): this box has COLL_PROMPT_CPU, and it is online.
+serve_prompt_cpu_check() {
+  local list from=${SERVE_CPU_ONLINE:-/sys/devices/system/cpu/online}
+  list=$(cat "$from" 2>/dev/null) && list=$(serve_cpus "$list") || {
+    echo "serve_lib: rank $RANK: NOT checked that core COLL_PROMPT_CPU $COLL_PROMPT_CPU exists: no list of cores in $from" >&2
+    return 0
+  }
+  [[ " $list " == *" $COLL_PROMPT_CPU "* ]] || die "rank $RANK: COLL_PROMPT_CPU $COLL_PROMPT_CPU is not a core of $(hostname) that is online"
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -259,6 +325,7 @@ if need_report == "1":
         sys.exit(f"verify report {report}: status {r.get('status')}, rank {r.get('rank')}, manifest "
                  f"{r.get('manifest_sha256', 'not recorded')}; wanted pass for rank {rank} and manifest {sha}")
 PY
+  [ "$COLL_PROMPT_THREADS" = 1 ] || serve_prompt_cpu_check
   [ "$TRANSPORT" = rdma ] && serve_rdma_check
   return 0
 }
@@ -298,6 +365,10 @@ serve_env() {
     TF_DS_MODALITIES="$MODALITIES" TF_DS_GRAPHS="$GRAPHS" TF_DS_ARENA_GIB="$ARENA_GIB"
     TF_COLL_STRIPE_MIB="$COLL_STRIPE_MIB" TF_COLL_RTO_MIN_US="$COLL_RTO_MIN_US" TF_COLL_PROGRESS_MS="$COLL_PROGRESS_MS"
     TF_COLL_STAGING="$COLL_STAGING" TF_COLL_KIND="$COLL_KIND" ${AUX:+"TF_DS_AUX=$AUX"} TF_DS_REPLAY_FLOOR="$REPLAY_FLOOR")
+  # ROCM_PATH selects an alternate ROCm runtime root on both ranks; hash enters the rank handshake
+  if [ -n "${ROCM_PATH:-}" ]; then
+    SERVE_ENV+=(LD_LIBRARY_PATH="$ROCM_PATH/lib" TF_DS_ROCM_ROOT_HASH="$ROCM_PATH_HASH")
+  fi
   # TF_DS_AUX only when AUX is set: unset is hip (tri_aux.Which.fromEnv), and an empty value is BadSetting at load
   # the proxy settings serve both slot collectives (tcp_proxy and rdma_proxy); the stripe thread is tcp_proxy's only
   case $COLL_KIND in proxy|rdma) SERVE_ENV+=(TF_COLL_PROXY_CPU="$COLL_PROXY_CPU" TF_COLL_SLOT_KIB="$COLL_SLOT_KIB");; esac
@@ -335,6 +406,7 @@ serve_env() {
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
   [ -n "${COLL_GPU_WARN_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WARN_S="$COLL_GPU_WARN_S")
+  if [ "$COLL_PROMPT_THREADS" = 2 ]; then SERVE_ENV+=(TF_COLL_PROMPT_THREADS=2 TF_COLL_PROMPT_CPU="$COLL_PROMPT_CPU"); fi
   # rank 0's Pillow child runs python3 -I, which ignores PYTHONPATH: a Pillow the box lacks comes by TF_PIL_PATH
   [ -n "${PIL_PATH:-}" ] && [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_PIL_PATH="$PIL_PATH")
   # COLL_TIME (1 or sync; empty: off): TF_DS_COLL_TIME, rank 0's collective time by kind on its lanes lines
@@ -369,6 +441,7 @@ serve_env() {
   if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
   [ -n "${COLL_FOLD_HCPRE2:-}" ] && SERVE_ENV+=(TF_DS_COLL_FOLD_HCPRE2="$COLL_FOLD_HCPRE2")
   [ -n "${ROUND_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_INDEX_ROWS="$ROUND_INDEX_ROWS")
+  [ -n "${NON_BOS_GUARD:-}" ] && SERVE_ENV+=(TF_DS_NON_BOS_GUARD="$NON_BOS_GUARD")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
   # the prefetch's and the attention side stream's forked branches overlap the graph's main branch only with HIP's
@@ -436,7 +509,7 @@ serve_env() {
       TF_DS_KIT="$DS_KIT" TF_DS_ENGRAM="$ENGRAM_DIR" TF_DS_TOKEN_MAP="$TOKEN_MAP" TF_DS_STREAMS="$STREAMS"
       TF_DS_ROUND_ROWS="$ROUND_ROWS" TENSORFOLD_HIP_KERNELS="$KIT" TF_DS_HC_SIDE="$HC_SIDE" TF_DS_ENGRAM_AIO="$ENGRAM_AIO"
       TF_TOP_K_MAX="$TOP_K_MAX" TF_SEED_RANDOM="$SEED_RANDOM" TF_DS_L2_PREFETCH="$L2_PREFETCH" TF_DS_POOL="$POOL" TF_DS_ATTN_SIDE="$ATTN_SIDE"
-      TF_DSV41_SCHEMA_PROMPT="$SCHEMA_PROMPT")
+      TF_DSV41_SCHEMA_PROMPT="$SCHEMA_PROMPT" TF_DSV41_STREAM_CALLS="$STREAM_CALLS")
     if [ -n "${SSE_KEEPALIVE:-}" ] && [ "$SSE_KEEPALIVE" != 0 ]; then
       SERVE_ENV+=(TENSORFOLD_SSE_KEEPALIVE="$SSE_KEEPALIVE")
     fi

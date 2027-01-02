@@ -109,6 +109,7 @@ test {
     refAll(draft);
     refAll(scheduler_costs);
     refAll(sampling);
+    refAll(@import("non_bos_guard.zig"));
     refAll(model);
     refAll(lanes);
     refAll(stop_marker);

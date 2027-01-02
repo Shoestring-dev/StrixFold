@@ -174,6 +174,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     if (body.field("parallel_tool_calls")) |p| {
         if (p != .bool) return cx.refuse("parallel_tool_calls must be a boolean");
         policy.single = !p.bool;
+        input.one_call = policy.single;
     }
     const options = body.get("stream_options");
     return .{
@@ -524,12 +525,12 @@ const Run = struct {
             return;
         };
         if (r.v41()) {
-            // the calls once the reply has ended (the reasoning and content streamed as they came)
-            if (r.attachCalls(&reply) catch return) |calls| {
+            // the calls once the reply has ended (the reasoning and content streamed as they came), unless they did too
+            if (r.attachCalls(&reply) catch return) |calls| if (!reply.tool_calls_streamed) {
                 r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
                 const deltas = tool_parse.deltas(a, calls) catch return;
                 for (deltas) |d| r.emit(r.chunk(d, null) catch return) catch return;
-            }
+            };
         } else if (tools) {
             const calls = r.attachCalls(&reply) catch return;
             const tail = r.plan.policy.flush();
