@@ -1,0 +1,506 @@
+//! The decode round with the card, in round.forward's place in Model.verify, and what a rank opens for it (Join).
+const std = @import("std");
+const gpu = @import("gpu");
+const api = @import("api.zig");
+const cache = @import("cache.zig");
+const glue = @import("glue.zig");
+const igpu = @import("igpu.zig");
+const state = @import("state.zig");
+const prompt = @import("../prompt.zig");
+const round = @import("../round.zig");
+const engram = @import("../engram.zig");
+const engram_aio = @import("../engram_aio.zig");
+const model = @import("../model.zig");
+const pair = @import("../link.zig");
+const slab = api.slab;
+const Side = api.Side;
+const In = api.rounds.In;
+const Model = model.Model;
+
+// ORDER, on both ranks alike: first what may refuse the round, then the conversations' state, then publish.
+
+// ERRORS after publish: the host's fault, a wait until nothing of the round runs, one log line, error.CollectiveFailed.
+
+// OFF: with TF_DS_CARD unset, empty or 0 Model.card is null and nothing of this file runs but the read of that setting.
+
+comptime {
+    api.same(@This(), api.rounds);
+}
+
+// ---- the round (api.rounds) ----
+
+pub fn forward(s: *Side, in: *const In) anyerror!void {
+    const card = s.card orelse return error.NoCard;
+    const d = try prepare(s, in);
+    for (0..d.rows) |i| {
+        const to = std.mem.bytesAsSlice(u16, s.mem.span(.{ .off = slab.emb_off + i * slab.x_row, .len = slab.x_row }));
+        @memcpy(to, s.embed[@as(usize, @intCast(d.id[i])) * slab.hidden ..][0..slab.hidden]);
+    }
+    publish(s, in, &d);
+    queueAll(s, in, card, &d) catch |err| return giveUp(s, in.e.s, .{ .why = .driver }, err);
+}
+
+fn queueAll(s: *Side, in: *const In, card: api.Card, d: *const slab.Desc) !void {
+    try s.link.begin(d);
+    try card.queueRound(d);
+    try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
+}
+
+/// Rank 1 reads both ranks' columns of the round's Engram rows, and the link takes them to the card.
+pub fn follow(s: *Side, in: *const In) anyerror!void {
+    const eh = in.eh orelse return error.NoEngramTables;
+    const d = try prepare(s, in);
+    publish(s, in, &d);
+    var at: slab.Fault = .{ .why = .driver };
+    followAll(s, in, eh, &d, &at) catch |err| return giveUp(s, in.e.s, at, err);
+}
+
+fn followAll(s: *Side, in: *const In, eh: *prompt.EngramHost, d: *const slab.Desc, at: *slab.Fault) !void {
+    try s.link.begin(d);
+    at.at = .engram;
+    const reads = try startReads(eh, in.e.c, in.rows);
+    at.at = .none;
+    try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
+    // nothing above waits for these rows: the link's senders do, by their flags, and then the card's Engram layers
+    at.at = .engram;
+    for (in.e.c.engram_layers.slice(), 0..) |li, j| {
+        at.layer = @intCast(li);
+        try land(s, eh, &reads, li, j, d);
+    }
+}
+
+pub fn settle(s: *Side) anyerror!void {
+    var first: ?anyerror = null;
+    if (s.card) |c| c.finish() catch |err| {
+        first = err;
+        s.mem.fail(.host, .{ .why = why(err) }); // (what still waits for the card stops now)
+    };
+    s.link.finish() catch |err| {
+        first = first orelse err;
+    };
+    if (first == null and !s.mem.failed()) {
+        const c = s.card orelse return;
+        c.check() catch |err| return lost(s, err);
+        if (!s.mem.failed()) return;
+    }
+    return lost(s, first orelse error.CollectiveFailed);
+}
+
+pub fn fullLogits(s: *Side, in: *const In) anyerror!void {
+    const c = s.card orelse return;
+    const rows = in.rows.ids.len;
+    c.logits(rows) catch |err| return lost(s, err);
+    try gpu.uploadPinned(in.e.d, in.e.s, in.rd.logits, s.mem.span(.{ .off = slab.logits_off, .len = rows * slab.logits_row }));
+}
+
+/// Everything that may refuse the round, before anything of it exists; then the streams HIP still owns go to the card.
+fn prepare(s: *Side, in: *const In) !slab.Desc {
+    if (s.mem.failed()) return error.CollectiveFailed;
+    const rows = in.rows;
+    const wins = rows.windows orelse return error.BadRound;
+    var at: usize = 0;
+    for (wins) |w| {
+        if (w.row != at or w.n == 0 or w.n > rows.ids.len - at) return error.BadRound;
+        const start = std.math.cast(usize, rows.pos[at]) orelse return error.BadRound;
+        if (w.seq.len < start + w.n) return error.ShortSequence;
+        at += w.n;
+    }
+    if (at != rows.ids.len) return error.BadRound;
+    for (rows.ids) |id| if (id < 0 or id >= slab.vocab) return error.BadRound;
+    const d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps);
+    try state.beforeRound(s, in.e, in.cs, in.rings, &d);
+    return d;
+}
+
+fn publish(s: *Side, in: *const In, d: *const slab.Desc) void {
+    in.rd.r = d.rows;
+    in.rd.want = @intCast(d.want);
+    in.rd.head = in.head;
+    s.epoch = d.epoch;
+    s.mem.publish(d.*);
+}
+
+/// An Engram layer's first row in the host's buffers: the two layers' reads are in flight together.
+fn firstRow(j: usize) usize {
+    return j * slab.max_rows;
+}
+
+/// Both Engram layers' reads submitted, both ranks' columns (round.engramAhead's, whose halves the ranks read).
+fn startReads(eh: *prompt.EngramHost, c: *const @import("../config.zig").Config, rows: round.Rows) ![slab.engram_layers]u64 {
+    const aio = eh.aio orelse return error.NoEngramQueue;
+    const cols = eh.hi - eh.lo;
+    const per = eh.hasher.layers * cols;
+    for (rows.windows.?) |w| eh.hasher.hashes(w.seq, @intCast(rows.pos[w.row]), w.n, eh.hashes[w.row * per ..][0 .. w.n * per]);
+    const n = rows.ids.len * cols;
+    var ids: [slab.engram_layers]u64 = undefined;
+    for (c.engram_layers.slice(), &ids, 0..) |li, *id, j| {
+        const t = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+        const f0 = firstRow(j) * cols;
+        for (0..rows.ids.len) |r| @memcpy(eh.flat[f0 + r * cols ..][0..cols], eh.hashes[(r * eh.hasher.layers + j) * cols ..][0..cols]);
+        id.* = try aio.start(t, eh.flat[f0..][0..n], eh.w[f0 * t.row_w ..][0 .. n * t.row_w], eh.s[f0 * t.row_s ..][0 .. n * t.row_s]);
+    }
+    return ids;
+}
+
+/// Layer li's rows in, decoded to bf16 straight into the slab, their flag raised.
+fn land(s: *Side, eh: *prompt.EngramHost, reads: *const [slab.engram_layers]u64, li: u16, j: usize, d: *const slab.Desc) !void {
+    const t = eh.tables.layers.get(li).?;
+    const until = nowNs() + s.mem.at(slab.Head, slab.head_off).wait_ns;
+    while (!try eh.aio.?.done(reads[j])) {
+        if (s.mem.failed()) return error.CollectiveFailed; // (another writer gave up: its line says why)
+        if (nowNs() > until) return error.Timeout;
+    }
+    const cols = eh.hi - eh.lo;
+    const f0 = firstRow(j) * cols;
+    const out = std.mem.bytesAsSlice(u16, s.mem.span(.{ .off = slab.engram_off + j * slab.engram_step, .len = d.rows * slab.engram_row }));
+    for (0..d.rows * cols) |i| engram.decodeRow(eh.w[(f0 + i) * t.row_w ..][0..t.row_w], eh.s[(f0 + i) * t.row_s ..][0..t.row_s], @alignCast(out[i * t.row_w ..][0..t.row_w]));
+    s.mem.raise(slab.flagAt(.engram, 0, j), d.epoch);
+}
+
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+// ---- a failed round ----
+
+pub fn why(err: anyerror) slab.Why {
+    return switch (err) {
+        error.Timeout => .timeout,
+        error.PeerLost => .peer,
+        error.Mismatch => .mismatch,
+        error.CollectiveFailed => .stopped, // (whoever raised it has its own line)
+        error.ReadFailed, error.RowOutOfRange => .data,
+        else => .driver,
+    };
+}
+
+/// A published round that cannot go on: the host's fault ends every wait, then nothing of the round runs any more.
+fn giveUp(s: *Side, stream: gpu.Stream, at: slab.Fault, err: anyerror) error{CollectiveFailed} {
+    var f = at;
+    f.why = why(err);
+    s.mem.fail(.host, f);
+    if (s.card) |c| c.finish() catch {};
+    s.link.finish() catch {};
+    gpu.synchronizeFor(stream, 2 * s.mem.at(slab.Head, slab.head_off).wait_ns) catch {
+        s.hung = true;
+    };
+    return lost(s, err);
+}
+
+/// The one line of a failed round: every writer that gave up, what it waited for, the group and the layer.
+fn lost(s: *Side, err: anyerror) error{CollectiveFailed} {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (std.enums.values(slab.By)) |b| if (s.mem.fault(b)) |f|
+        w.print("; the {s} gave up ({s}) at {s}, group {d}, layer {d}", .{ @tagName(b), std.enums.tagName(slab.Why, f.why) orelse "?", std.enums.tagName(slab.At, f.at) orelse "?", f.group, f.layer }) catch {};
+    std.log.warn("dsv41: rank {d}: card round {d} failed: {s}{s}", .{ s.rank, s.epoch, @errorName(err), w.buffered() });
+    s.mem.fail(.host, .{ .why = why(err) }); // (no later round starts, whoever failed)
+    s.link.abort(); // (the link's threads may be asleep by now: the other rank hears of it all the same)
+    return error.CollectiveFailed;
+}
+
+// ---- the settings ----
+
+/// The environment serve_lib.sh gives both ranks with CARD=1 (lib and weights: rank 0 alone).
+pub const Settings = struct {
+    port: u16,
+    /// The link threads' cores, the second cable's last: on the pair these were the fastest.
+    send_cpu: u16,
+    recv_cpu: u16,
+    send_cpu2: u16,
+    recv_cpu2: u16,
+    lib: ?[:0]const u8,
+    weights: ?[]const u8,
+    /// TF_DS_CARD_PREFILL=1: prompt chunks' layers 0 to 19 on the card too (fill_api.zig).
+    prefill: bool = false,
+
+    /// The handshake's plan text: ranks that differ refuse each other. All but the port keeps states on disk apart.
+    pub fn plan(x: ?Settings, buf: *[40]u8) []const u8 {
+        const s = x orelse return "";
+        return std.fmt.bufPrint(buf, " card=1 card_port={d}{s}", .{ s.port, if (s.prefill) " card_prefill=1" else "" }) catch unreachable;
+    }
+};
+
+fn env(name: [:0]const u8) ?[:0]const u8 {
+    const v = std.mem.span(std.c.getenv(name) orelse return null);
+    return if (v.len == 0) null else v;
+}
+
+fn flag(name: [:0]const u8) !bool {
+    const v = env(name) orelse return false;
+    if (std.mem.eql(u8, v, "0")) return false;
+    return if (std.mem.eql(u8, v, "1")) true else refused("{s} takes 0 or 1, not {s}", .{ name, v });
+}
+
+fn number(name: [:0]const u8) !?u16 {
+    const v = env(name) orelse return null;
+    return std.fmt.parseInt(u16, v, 10) catch refused("{s} is not a number this takes: {s}", .{ name, v });
+}
+
+pub fn refused(comptime fmt: []const u8, args: anytype) error{BadSetting} {
+    std.log.warn("dsv41: CARD=1: " ++ fmt, args);
+    return error.BadSetting;
+}
+
+/// TF_DS_CARD: null when unset, empty or 0, and then only TF_DS_CARD_PREFILL is read, which needs it.
+pub fn settings(control_port: u16) !?Settings {
+    const prefill = try flag("TF_DS_CARD_PREFILL");
+    if (!try flag("TF_DS_CARD")) return if (prefill) refused("TF_DS_CARD_PREFILL=1 needs TF_DS_CARD=1", .{}) else null;
+    return .{
+        .port = try number("TF_DS_CARD_PORT") orelse control_port +| 32,
+        .send_cpu = try number("TF_DS_CARD_SEND_CPU") orelse 2,
+        .recv_cpu = try number("TF_DS_CARD_RECV_CPU") orelse 3,
+        .send_cpu2 = try number("TF_DS_CARD_SEND_CPU2") orelse 4,
+        .recv_cpu2 = try number("TF_DS_CARD_RECV_CPU2") orelse 5,
+        .lib = env("TF_DS_CARD_LIB"),
+        .weights = env("TF_DS_CARD_WEIGHTS"),
+        .prefill = prefill,
+    };
+}
+
+/// What cannot run with the card, one message each, before the weights load (m: its settings read, nothing opened).
+pub fn conflicts(m: *const Model, o: *const model.Options) error{BadSetting}!void {
+    const x = m.card_set orelse return;
+    if (gpu.backend != .hip or o.world != 2) return refused("only a TP2 pair of HIP builds runs it", .{});
+    if (o.round_rows > slab.max_rows) return refused("a round has at most {d} rows, not TF_DS_ROUND_ROWS={d}", .{ slab.max_rows, o.round_rows });
+    if (o.streams > api.max_streams) return refused("at most {d} streams, not {d}", .{ api.max_streams, o.streams });
+    if (!prompt.replay_floor) return refused("it needs TF_DS_REPLAY_FLOOR=1", .{});
+    if (env("TF_DS_EDIT") != null) return refused("the card's weight file has no edits: TF_DS_EDIT must be empty", .{});
+    const reads_hip = [_]struct { bool, []const u8 }{
+        .{ m.head_argmax == .check, "TF_DS_HEAD_ARGMAX=check" },
+        .{ m.tile_select == .check, "TF_DS_INDEX_TILE_SELECT=check" },
+        .{ m.round_index == .check, "TF_DS_ROUND_INDEX_ROWS=check" },
+        .{ m.dense_fuse == .check, "TF_DS_DENSE_FUSE=check" },
+        .{ m.window_dir != null, "TF_DS_WINDOW_LOGITS" },
+        .{ o.phase_timer, "a profile by phase" },
+    };
+    for (reads_hip) |c| if (c[0]) return refused("{s} reads the iGPUs' own rounds, and there are none", .{c[1]});
+    if (x.prefill) try @import("fill_conflicts.zig").check(m, o);
+    if (o.open_link == null) return refused("this build has no card link", .{});
+    if (o.engram_dir == null) return refused("both ranks need the Engram tables (TF_DS_ENGRAM, --engram)", .{});
+    if (m.context_cap > glue.index_n_max) return refused("a context of at most {d} positions, not {d}", .{ glue.index_n_max, m.context_cap });
+    if (o.pool < 2 or o.pool % 2 != 0) return refused("the pool (TF_DS_POOL, --pool; the context without it) must be even, not {d}", .{o.pool});
+    if (x.port == 0 or x.port > 65535 - 3) return refused("TF_DS_CARD_PORT (without it the control port + 32) needs room for four ports, and {d} has none", .{x.port});
+    if (o.rank != 0) return;
+    if (o.open_card == null) return refused("this build has no card kernels (its zig build needs -Dcard-nvcc=.. too)", .{});
+    if (x.lib == null or x.weights == null) return refused("TF_DS_CARD_LIB and TF_DS_CARD_WEIGHTS must name libcuda and the card's weight file", .{});
+}
+
+/// The checkpoint's Engram layers are the slab's, in its order: rank 1 fills the slots in the config's.
+pub fn engramOrder(ids: anytype) error{BadSetting}!void {
+    for (ids, 0..) |l, j| if (j >= slab.engram_layers or l != slab.engram_at[j]) return refused("the Engram layers must be {any}, not {any}", .{ slab.engram_at, ids });
+    if (ids.len != slab.engram_layers) return refused("it needs {d} Engram layers, not {d}", .{ slab.engram_layers, ids.len });
+}
+
+// ---- a rank's part, from Model.open to Model.close ----
+
+pub const Join = struct {
+    side: Side,
+    pinned: gpu.HostBuffer, // the slab, registered with HIP
+    eh: prompt.EngramHost = undefined, // rank 0: both ranks' columns
+    aio: ?*engram_aio.Aio = null, // and their queue
+    map: []align(std.heap.page_size_min) const u8 = &.{}, // rank 0: the cache file's pages that hold the embedding
+    /// A round is queued and settle has not run.
+    live: bool = false,
+    published: bool = false, // the round of the verify in hand, or the last one
+
+    /// The last step of Model.open, on both ranks at once: rank 1 waits for rank 0's word that the card is open.
+    pub fn open(m: *Model, o: *const model.Options, x: *const Settings) !*Join {
+        if (gpu.backend != .hip) return error.NoCard;
+        for (m.w.layers) |l| if (l.shared) |sh| if (sh.w2.dense != 0) return refused("layer {d} has a dense shared expert, which the card has no kernel for", .{l.idx});
+        const c = &m.cfg;
+        const gpa = m.gpa;
+        const limits = try @import("../tcp_coll.zig").settingsFromEnv(o.port);
+        const j = try gpa.create(Join);
+        errdefer gpa.destroy(j);
+        var mem = try api.Slab.map();
+        errdefer mem.unmap();
+        mem.init(o.rank, limits.gpu_wait_ns);
+        j.* = .{ .side = undefined, .pinned = gpu.HostBuffer.register(m.ctx.d, mem.mem) catch |err| {
+            std.log.warn("dsv41: CARD=1: HIP does not register {d} MiB of host memory ({s}): is the memlock limit unlimited?", .{ slab.bytes >> 20, @errorName(err) });
+            return err;
+        } };
+        errdefer j.pinned.free();
+        j.side = .{ .gpa = gpa, .rank = o.rank, .mem = mem, .hip = try j.pinned.device(), .kernels = try igpu.load(m.kit), .link = undefined, .card = null };
+
+        const control = m.fan.links[0] orelse return error.NoControlLink;
+        var why_not: cache.Why = .{};
+        const print = cache.fingerprint(gpa, m.io, m.cache_file, &m.ix, @intCast(o.rank), .of(c.*), &why_not) catch |err| {
+            std.log.warn("dsv41: CARD=1: rank {d}'s cache cannot be compared with the card's file ({s}): {s}", .{ o.rank, @errorName(err), why_not.text() });
+            return err;
+        };
+        const own: Source = .{ .key = try cache.sourceKey(m.cache_name, @intCast(o.rank)), .print = std.mem.toBytes(print) };
+        if (o.rank != 0) try control.send(std.mem.asBytes(&own));
+        errdefer j.closeRank0();
+        if (o.rank == 0) {
+            var theirs: Source = undefined;
+            try peerFrame(control, std.mem.asBytes(&theirs), "rank 1's cache key", openWaitS(limits.gpu_wait_ns));
+            try j.mapEmbedding(m);
+            j.side.card = try o.open_card.?(gpa, m.io, mem, &.{
+                .lib = x.lib.?,
+                .weights = x.weights.?,
+                .key = try std.mem.concat(m.host.allocator(), u8, &.{ &own.key, &theirs.key }),
+                .streams = m.streams,
+                .pool = m.pool_cap,
+                .context = m.context_cap,
+                .tables = m.kit_dir,
+                .print = print,
+                .print1 = std.mem.bytesToValue(u64, &theirs.print),
+            });
+        } else {
+            const eh = &(m.eh orelse return error.NoEngramTables);
+            j.eh = try prompt.EngramHost.init(m.host.allocator(), c, eh.hasher, eh.tables, eh.pool, 0, 1, slab.engram_layers * slab.max_rows);
+            for (c.engram_layers.slice()) |li| {
+                const t = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+                if ((j.eh.hi - j.eh.lo) * t.row_w != slab.engram_k) return error.EngramShape;
+            }
+            // two layers of 2 x 24 reads a row
+            j.aio = try engram_aio.Aio.init(gpa, m.io, 2048);
+            j.eh.aio = j.aio;
+        }
+        errdefer if (j.side.card) |k| k.close();
+        // after the card: its start checks run rounds of their own in the slab
+        var word = card_open;
+        if (o.rank == 0) try control.send(&word) else {
+            try peerFrame(control, &word, "rank 0's card", openWaitS(limits.gpu_wait_ns));
+            if (!std.mem.eql(u8, &word, &card_open)) return error.Mismatch;
+        }
+        const identity = try std.fmt.allocPrint(m.host.allocator(), "kit_sha256={s} {s}", .{ m.kit.manifest_sha256, m.plan_text });
+        j.side.link = try o.open_link.?(gpa, m.io, mem, &.{ .rank = o.rank, .ip = o.master, .ip2 = limits.stripe, .port = x.port, .identity = identity, .progress_ns = limits.opt.progress_ns, .send_cpu = x.send_cpu, .recv_cpu = x.recv_cpu, .send_cpu2 = x.send_cpu2, .recv_cpu2 = x.recv_cpu2 });
+        errdefer j.side.link.close();
+        std.log.info("dsv41: CARD=1: rank {d}'s decode rounds run with the card, link on port {d}, waits end after {d} s", .{ o.rank, x.port, limits.gpu_wait_ns / std.time.ns_per_s });
+        return j;
+    }
+
+    /// Model.close, its stream idle.
+    pub fn close(j: *Join) void {
+        const gpa = j.side.gpa;
+        if (j.live) settle(&j.side) catch {}; // (stop raised the fault)
+        j.side.link.close();
+        if (j.side.card) |k| k.close();
+        j.closeRank0();
+        j.pinned.free();
+        j.side.mem.unmap();
+        gpa.destroy(j);
+    }
+
+    /// After a failure (Model.contextFailed), which has waited its limit: whether the stream still does not end.
+    pub fn stuck(j: *Join, stream: gpu.Stream) bool {
+        if (!j.side.mem.failed()) return false;
+        if (!j.side.hung) gpu.synchronizeFor(stream, std.time.ns_per_s) catch {
+            j.side.hung = true;
+        };
+        return j.side.hung;
+    }
+
+    fn closeRank0(j: *Join) void {
+        if (j.aio) |a| a.deinit();
+        if (j.map.len > 0) std.posix.munmap(j.map);
+    }
+
+    /// The token embedding in rank 0's cache file, read ahead (the kernel may drop its pages again).
+    fn mapEmbedding(j: *Join, m: *const Model) !void {
+        const e = m.ix.get("embed.weight|None") orelse return error.NoEmbedding;
+        if (e.dtype != .bf16 or e.dim(0) != slab.vocab or e.dim(1) != slab.hidden or e.bytes != slab.vocab * slab.x_row) return error.BadEmbedding;
+        const from = std.mem.alignBackward(u64, e.offset, std.heap.page_size_min);
+        const skip: usize = @intCast(e.offset - from);
+        j.map = try std.posix.mmap(null, skip + e.bytes, .{ .READ = true }, .{ .TYPE = .PRIVATE, .POPULATE = true }, m.cache_file.handle, from);
+        j.side.embed = @alignCast(std.mem.bytesAsSlice(u16, j.map[skip..]));
+    }
+
+    fn inputs(j: *Join, m: *Model, rows: round.Rows) In {
+        return .{ .e = &m.eng, .rd = &m.rd, .ch = &m.ch, .cs = &m.caches, .rings = m.rings, .rows = rows, .head = m.rd.head, .context_cap = m.context_cap, .eh = if (j.side.rank == 1) &j.eh else null, .taps = m.dr != null };
+    }
+
+    /// In round.forward's place: the round queued.
+    pub fn queue(j: *Join, m: *Model, rows: round.Rows) !void {
+        j.published = false;
+        const in = j.inputs(m, rows);
+        (if (j.side.rank == 0) forward(&j.side, &in) else follow(&j.side, &in)) catch |err| {
+            // closing the queue waits for its reads: a rank whose reads never end leaves without it
+            if (j.aio) |a| j.side.hung = j.side.hung or !a.drain(j.waitNs());
+            return err;
+        };
+        j.live = true;
+        j.published = true;
+    }
+
+    fn waitNs(j: *const Join) u64 {
+        return j.side.mem.at(slab.Head, slab.head_off).wait_ns;
+    }
+
+    /// Once the engine's stream has passed the round, before any result is read.
+    pub fn finish(j: *Join) !void {
+        j.live = false;
+        try settle(&j.side);
+    }
+
+    /// verify's error. From publish on it ends the pair, whatever it was: the other rank does not know of it.
+    pub fn verifyFailed(j: *Join, m: *Model, err: anyerror) anyerror {
+        if (!j.published or err == error.CollectiveFailed and j.side.mem.failed() and !j.live) return err;
+        if (!j.live) return lost(&j.side, err);
+        j.live = false;
+        return giveUp(&j.side, m.stream, .{ .why = .driver }, err);
+    }
+
+    /// Model.close's first step, before it waits for the stream.
+    pub fn stop(j: *Join) void {
+        if (j.live) j.side.mem.fail(.host, .{ .why = .closed });
+    }
+
+    /// In Model.fullHeadGather's place, on rank 0. A safeguard: the card's own check ends a round with a NaN first.
+    pub fn logits(j: *Join, m: *Model, rows: round.Rows) !void {
+        if (j.side.card == null) return;
+        const in = j.inputs(m, rows);
+        try fullLogits(&j.side, &in);
+        gpu.synchronizeFor(m.stream, j.waitNs()) catch |err| {
+            j.side.hung = true;
+            return err;
+        };
+        @memcpy(std.mem.sliceAsBytes(m.logits[0 .. rows.ids.len * slab.vocab]), j.side.mem.span(.{ .off = slab.logits_off, .len = rows.ids.len * slab.logits_row }));
+    }
+};
+
+/// Rank 1's first frame: its cache, for the card's file, which was made from both ranks'.
+const Source = extern struct { key: [20]u8, print: [8]u8 };
+
+/// Rank 0's frame to rank 1 once the card is open.
+const card_open = "card open".*;
+
+/// How long a rank waits for the other as they open: a card's start, and as long again for weights that load slower.
+pub fn openWaitS(wait_ns: u64) u32 {
+    return @intCast(2 * api.card_start_s + 2 * (wait_ns / std.time.ns_per_s + 1));
+}
+
+/// The peer's next frame on the control link, while the ranks open: exactly out.len bytes, all within limit_s.
+pub fn peerFrame(l: pair.Link, out: []u8, what: []const u8, limit_s: u32) !void {
+    const until = nowNs() + @as(u64, limit_s) * std.time.ns_per_s;
+    var len: [4]u8 = undefined;
+    for ([_][]u8{ &len, out }, 0..) |part, k| {
+        if (k == 1 and std.mem.readInt(u32, &len, .little) != out.len) return error.Mismatch;
+        var got: usize = 0;
+        while (got < part.len) {
+            const n = std.c.recv(l.fd, part.ptr + got, part.len - got, std.c.MSG.DONTWAIT);
+            if (n > 0) {
+                got += @intCast(n);
+                continue;
+            }
+            if (n == 0 or switch (std.c.errno(n)) {
+                .AGAIN, .INTR => false,
+                else => true,
+            }) {
+                std.log.warn("dsv41: CARD=1: the other rank ended while this one waited for {s}: its log says why", .{what});
+                return error.PeerDown;
+            }
+            const now = nowNs();
+            if (now >= until) {
+                std.log.warn("dsv41: CARD=1: waited {d} s for {s}", .{ limit_s, what });
+                return error.Timeout;
+            }
+            var p = [1]std.c.pollfd{.{ .fd = l.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            _ = std.c.poll(&p, 1, @intCast((until - now) / std.time.ns_per_ms + 1));
+        }
+    }
+}

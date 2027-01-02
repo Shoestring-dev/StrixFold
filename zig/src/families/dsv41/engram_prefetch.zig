@@ -1,9 +1,33 @@
 //! Continuous 3-slot Engram prefetch ring: reads L1 then L14 across chunks ahead of GPU execution; joined on fill_seq.
 const std = @import("std");
+const builtin = @import("builtin");
+const pair_exit = @import("pair_exit.zig");
 const Config = @import("config.zig").Config;
 const coll = @import("coll.zig");
 
 pub const ring_slots: usize = 3;
+/// joinReader's limit, for at most a chunk's rows (400 MB in blocks of 4 KiB). Ring.waitLayer has none.
+pub var read_limit_ns: u64 = 120 * std.time.ns_per_s;
+
+extern "c" fn pthread_tryjoin_np(thread: std.c.pthread_t, value: ?*?*anyopaque) c_int; // (clockjoin needs glibc 2.31, releases link 2.28)
+
+/// th.join, or error.Timeout with the thread left as it is (a read cannot be called back).
+pub fn joinWithin(th: std.Thread, limit_ns: u64) error{Timeout}!void {
+    if (builtin.os.tag != .linux) return th.join(); // (glibc's call; the engine runs on Linux alone)
+    const until = coll.Timer.nowNs() + limit_ns;
+    while (pthread_tryjoin_np(th.getHandle(), null) != 0) {
+        if (coll.Timer.nowNs() >= until) return error.Timeout;
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100 * std.time.ns_per_us }, null);
+    }
+}
+
+/// Joins a thread that reads a drive. One that does not end ends the process: what it reads and writes is never freed.
+pub fn joinReader(th: std.Thread) void {
+    joinWithin(th, read_limit_ns) catch {
+        std.log.err("dsv41: an Engram read did not end within {d} ms: it cannot be cancelled, the rank ends", .{read_limit_ns / std.time.ns_per_ms});
+        pair_exit.now();
+    };
+}
 
 pub const ReadFn = *const fn (ctx: *anyopaque, c: *const Config, seq: []const i32, start: usize, n: usize, layer_idx: usize, out: []u16) anyerror!void;
 
@@ -78,11 +102,8 @@ pub const Ring = struct {
     /// Stop the background reader thread (if running) and clear all slot assignments.
     pub fn stop(r: *Ring) void {
         if (r.thread) |th| {
-            r.mutex.lockUncancelable(r.io);
-            r.stop_req = true;
-            r.cond.broadcast(r.io);
-            r.mutex.unlock(r.io);
-            th.join();
+            r.askStop();
+            joinReader(th);
             r.thread = null;
         }
         r.stop_req = false;
@@ -95,6 +116,14 @@ pub const Ring = struct {
             sl.ready = .{ false, false };
             sl.consumed = .{ false, false };
         }
+    }
+
+    /// The reader thread ends after the read in hand.
+    pub fn askStop(r: *Ring) void {
+        r.mutex.lockUncancelable(r.io);
+        r.stop_req = true;
+        r.cond.broadcast(r.io);
+        r.mutex.unlock(r.io);
     }
 
     /// True if the active prefetch stream covers chunk [start, start + n) on the same sequence slice.

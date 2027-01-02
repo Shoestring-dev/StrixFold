@@ -88,6 +88,12 @@ cached Markov rows (`markov_tokens.zig`) is a frequency ranking generated from E
 target sampler follows the keyed draws of TensorFold's `tensorfold.engine.exact_sampling`. The Zig 0.17.0 toolchain
 (MIT) is used at build time only.
 
+The kernels for one card (`zig/kernels/cuda/dsv41_card/`) hold code adapted from
+[ExLlamaV3](https://github.com/turboderp-org/exllamav3), MIT License, Copyright © 2025 Turboderp (text below):
+`route_gate.cuh`'s `gemv_rows` is its `routing_gemv_rows_kernel` (`exllamav3_ext/routing.cu`), with rows read as bf16 and
+products added pairwise. The main loop of `dense.cuh` has the shape of its `exl3_gemv_fp32.cu`, and `mix.cu` folds
+launches as its `hc_fuse.cuh` does. The arithmetic of `dense.cuh` is that of TensorFold's EXL3 module above.
+
 Its image path (`picture.zig`, `vit.zig`, `vision.zig`, `cublaslt.zig`, `fmha.zig`) follows the same reference's image
 processor, vision tower and aligner (MIT, as above). Pictures decode and resample as Pillow's `convert("RGB")` and 8-bit
 BICUBIC `resize` compute them (Pillow, MIT-CMU License, Copyright © 1997-2011 Secret Labs AB, Copyright © 1995-2011

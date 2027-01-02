@@ -45,8 +45,18 @@ pub const prompt2d = @import("prompt2d.zig");
 pub const ring2d = @import("ring2d.zig");
 pub const text = @import("text.zig");
 pub const round = @import("round.zig");
+pub const card_cache = @import("card/cache.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
+pub const card = @import("card/api.zig");
+/// The card itself over CUDA, in a build that has its kernels.
+pub const card_cuda = if (@import("card_build").on) @import("card/card.zig") else struct {};
+/// Its side of prompt chunks (Options.open_fill_card), in the same builds.
+pub const card_fill_cuda = if (@import("card_build").on) @import("card/fill_card.zig") else struct {};
+pub const card_fill = @import("card/fill_api.zig");
+pub const card_state = @import("card/state.zig");
+pub const card_link = @import("card/link.zig");
+pub const card_rounds = @import("card/forward.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const draft = @import("draft.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
@@ -103,8 +113,17 @@ test {
     refAll(ring2d);
     refAll(text);
     refAll(round);
+    refAll(card_cache);
     refAll(round2d);
     refAll(draft2d);
+    refAll(card);
+    refAll(card_cuda);
+    refAll(card_fill_cuda);
+    refAll(card_fill);
+    refAll(card_state);
+    _ = @import("card/state_test.zig");
+    refAll(@import("card/fill_state.zig"));
+    _ = @import("card/fill_state_test.zig");
     refAll(markov_tokens);
     refAll(draft);
     refAll(scheduler_costs);

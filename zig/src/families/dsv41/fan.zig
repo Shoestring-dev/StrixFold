@@ -5,6 +5,7 @@
 const std = @import("std");
 const plan = @import("plan.zig");
 const Link = @import("link.zig").Link;
+const pair_exit = @import("pair_exit.zig");
 
 /// The split of node `g` of `world` nodes: TP over 1 or 2, the 2D split over 4.
 pub fn split(g: u32, world: u32) !plan.Split {
@@ -33,12 +34,16 @@ pub const Fan = struct {
         } else {
             f.links[0] = try Link.connect(io, ip, port + @as(u16, @intCast(rank - 1)), link_wait_s);
         }
+        for (f.links) |l| if (l) |x| pair_exit.addLink(x.fd);
         return f;
     }
 
     pub fn close(f: *Fan) void {
         for (&f.links) |*l| {
-            if (l.*) |*x| x.close();
+            if (l.*) |*x| {
+                pair_exit.dropLink(x.fd);
+                x.close();
+            }
             l.* = null;
         }
     }

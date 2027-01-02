@@ -12,6 +12,8 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 serve_load() {
   RANK=$1
   [ -f "$SERVE_CONF" ] || die "no config $SERVE_CONF"
+  # only the config sets them, never the shell that starts the rank
+  unset CARD CARD_PREFILL CARD_LIB CARD_WEIGHTS CARD_PORT CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2 CARD_ENGINE_CPUS
   # shellcheck source=serve.conf
   source "$SERVE_CONF"
   DEPLOY_DIR_RAW=$DEPLOY_DIR  # unexpanded: another box's own $HOME (first_light.sh names rank 0's tools with it)
@@ -181,6 +183,88 @@ serve_load() {
       [ -z "${!k:-}" ] || [[ ${!k} =~ ^[0-9]+$ ]] || die "$k must be a whole number, not ${!k}"
     done
   fi
+  serve_card_load
+}
+
+# serve_card_load: CARD=1 (decode rounds on an NVIDIA card beside rank 0's iGPU) with its other keys' defaults, and the
+# settings that cannot run with it refused. CARD unset, empty or 0: nothing changes, whatever the other keys say,
+# but for CARD_PREFILL=1 (prompt chunks' first layers on the card too), which is refused without it.
+serve_card_load() {
+  CARD=${CARD:-0}
+  case $CARD in 0|1) ;; *) die "CARD must be 0 or 1, not $CARD";; esac
+  CARD_PREFILL=${CARD_PREFILL:-0}
+  case $CARD_PREFILL in 0|1) ;; *) die "CARD_PREFILL must be 0 or 1, not $CARD_PREFILL";; esac
+  if [ "$CARD_PREFILL" = 1 ]; then
+    [ "$CARD" = 1 ] || die "CARD_PREFILL=1 needs CARD=1"
+    [ "${PREFILL_INDEX_ROWS:-}" != check ] || die "CARD_PREFILL=1 cannot run PREFILL_INDEX_ROWS=check (it checks the iGPUs' prompt chunks): set another value, or CARD_PREFILL=0"
+    # a chunk's rows in the shared memory (card/fill_slab.zig max_rows)
+    case ${PREFILL_CHUNK_ROWS:-} in ""|2048) ;; *) die "CARD_PREFILL=1 takes PREFILL_CHUNK_ROWS=2048 (or empty), not $PREFILL_CHUNK_ROWS";; esac
+  fi
+  [ "$CARD" = 1 ] || return 0
+  local v
+  [ "$WORLD" = 2 ] || die "CARD=1 runs on the TP2 pair (WORLD=2), not WORLD=$WORLD"
+  # the shared memory's sizes (card/slab.zig max_rows, card/api.zig max_streams)
+  [ "$ROUND_ROWS" -le 16 ] || die "CARD=1 takes at most 16 ROUND_ROWS, not $ROUND_ROWS"
+  [ "$STREAMS" -le 16 ] || die "CARD=1 takes at most 16 STREAMS, not $STREAMS"
+  # neither the card's weight file nor its kernels have the edit
+  [ -z "$EDIT" ] || die "CARD=1 cannot serve EDIT's weights: empty EDIT, or CARD=0"
+  [ "$REPLAY_FLOOR" = 1 ] || die "CARD=1 needs REPLAY_FLOOR=1, not $REPLAY_FLOOR"
+  # what compares or writes the buffers of a round on the iGPUs has none to read
+  for v in HEAD_ARGMAX INDEX_TILE_SELECT ROUND_INDEX_ROWS DENSE_FUSE; do
+    [ "${!v:-}" != check ] || die "CARD=1 cannot run $v=check (it checks the iGPUs' rounds): set $v to another value, or CARD=0"
+  done
+  [ -z "${WINDOW_LOGITS:-}" ] || die "CARD=1 cannot run WINDOW_LOGITS (it reads the iGPUs' rounds): empty it, or CARD=0"
+  # the index kernels' most keys (card/glue.zig index_n_max), and pool rows that move in pairs
+  [ "$CONTEXT" -le 2097152 ] || die "CARD=1 takes a CONTEXT of at most 2097152, not $CONTEXT"
+  [ $((10#$POOL % 2)) = 0 ] || die "CARD=1 needs an even POOL (CONTEXT when POOL is unset), not $POOL"
+  # NVIDIA's library (a name the box's loader finds, or a path) and the joined weight file, on rank 0's box
+  CARD_LIB=${CARD_LIB:-libcuda.so.1} CARD_WEIGHTS=${CARD_WEIGHTS:-'$BUNDLE/card/card2.bin'}
+  for v in CARD_LIB CARD_WEIGHTS; do eval "$v=\"${!v}\""; done
+  [[ $CARD_LIB = /* || $CARD_LIB != */* ]] || die "CARD_LIB must be a library's name or an absolute path, not $CARD_LIB"
+  [[ $CARD_WEIGHTS = /* ]] || die "CARD_WEIGHTS must be an absolute path, not $CARD_WEIGHTS"
+  # the ranks' second connection, on both: four ports from CARD_PORT (two a cable; the transport's own are TP_PORT + 16 and
+  # on; the second cable is TP_STRIPE's), its four spinning threads with a core each, and the engine off them
+  CARD_PORT=${CARD_PORT:-$((TP_PORT + 32))} CARD_SEND_CPU=${CARD_SEND_CPU:-2} CARD_RECV_CPU=${CARD_RECV_CPU:-3}
+  CARD_SEND_CPU2=${CARD_SEND_CPU2:-4} CARD_RECV_CPU2=${CARD_RECV_CPU2:-5}
+  local cpus=(CARD_SEND_CPU CARD_RECV_CPU CARD_SEND_CPU2 CARD_RECV_CPU2) last seen=" "
+  [[ $CARD_PORT =~ ^[1-9][0-9]{3,4}$ ]] && last=$((CARD_PORT + 3)) && [ "$last" -le 65535 ] || die "CARD_PORT must be a port from 1000 to 65532, not $CARD_PORT"
+  local data=${TP_DATA_PORT:-$((TP_PORT + 16))}
+  { [ "$last" -lt "$TP_PORT" ] || [ "$CARD_PORT" -gt "$TP_PORT" ]; } && { [ "$last" -lt "$data" ] || [ "$CARD_PORT" -ge $((data + 16)) ]; } ||
+    die "CARD_PORT $CARD_PORT to $last is among the transport's ports (TP_PORT $TP_PORT, data $data to $((data + 15)))"
+  [ "$SERVE_PORT" -lt "$CARD_PORT" ] || [ "$SERVE_PORT" -gt "$last" ] || die "CARD_PORT $CARD_PORT to $last holds SERVE_PORT $SERVE_PORT"
+  ENGINE_CPUS=${CARD_ENGINE_CPUS:-0,1,8-17,24-31}
+  [[ $ENGINE_CPUS =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "CARD_ENGINE_CPUS must be a taskset list, not $ENGINE_CPUS"
+  for v in ${ENGINE_CPUS//,/ }; do [ "${v%-*}" -le "${v#*-}" ] || die "CARD_ENGINE_CPUS must be a taskset list, and $v runs backwards"; done
+  for v in "${cpus[@]}"; do
+    [[ ${!v} =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "$v must be a core number, not ${!v}"
+    [ "${!v}" != "$COLL_PROXY_CPU" ] && [ "${!v}" != "${COLL_PROXY_CPU2:-7}" ] || die "$v ${!v} is a proxy thread's core (COLL_PROXY_CPU, COLL_PROXY_CPU2)"
+    [ -z "${COLL_BULK:-}" ] || [ "${COLL_BULK_PROGRESS:-}" != worker ] || [ "${!v}" != "${COLL_BULK_CPU:-7}" ] || die "$v ${!v} is the bulk worker's core (COLL_BULK_CPU)"
+    ! serve_cpu_in "${!v}" "$ENGINE_CPUS" || die "$v ${!v} is one of CARD_ENGINE_CPUS ($ENGINE_CPUS): the link's threads spin and need cores of their own"
+    [[ $seen != *" ${!v} "* ]] || die "$v ${!v} is another link thread's core: ${cpus[*]} must differ"
+    seen+="${!v} "
+  done
+}
+
+# serve_cpu_in CPU LIST: whether CPU is in a taskset list (0-5,8-21).
+serve_cpu_in() {
+  local part
+  for part in ${2//,/ }; do [ "$1" -ge "${part%-*}" ] && [ "$1" -le "${part#*-}" ] && return 0; done
+  return 1
+}
+
+# serve_card_check (CARD=1): rank 0's build has the card's half, and the driver, its device files and the weight file are
+# there (the engine checks the file's bytes). Rank 1 has no card.
+serve_card_check() {
+  [ "$RANK" = 0 ] || return 0
+  local f
+  grep -aqw cuInit "$BIN/tensorfold-native" || die "rank 0: CARD=1 needs a server built with the card's kernels (the usual build and -Dcard-nvcc=...): $BIN/tensorfold-native is not"
+  # (loaded as the rank will load it, with no LD_LIBRARY_PATH)
+  env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$CARD_LIB" 2>/dev/null ||
+    die "rank 0: CARD=1 needs the NVIDIA driver's library, which does not load here: CARD_LIB $CARD_LIB"
+  [ -f "$CARD_WEIGHTS" ] && [ -r "$CARD_WEIGHTS" ] || die "rank 0: CARD=1 needs the card's weight file (tf-dsv41-card-cache makes it), not readable here: CARD_WEIGHTS $CARD_WEIGHTS"
+  for f in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
+    [ -c "$f" ] && [ -r "$f" ] && [ -w "$f" ] || die "rank 0: CARD=1 needs $f, not usable here: is the card on and its driver loaded?"
+  done
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).
@@ -260,6 +344,7 @@ if need_report == "1":
                  f"{r.get('manifest_sha256', 'not recorded')}; wanted pass for rank {rank} and manifest {sha}")
 PY
   [ "$TRANSPORT" = rdma ] && serve_rdma_check
+  [ "$CARD" = 0 ] || serve_card_check
   return 0
 }
 
@@ -389,6 +474,13 @@ serve_env() {
   [ -n "${LOAD_RING:-}" ] && SERVE_ENV+=(TF_DS_LOAD_RING="$LOAD_RING")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
+  # the decode rounds on rank 0's card, both ranks alike (the handshake's plan says card=1); nothing at all when off
+  if [ "$CARD" = 1 ]; then
+    SERVE_ENV+=(TF_DS_CARD=1 TF_DS_CARD_PORT="$CARD_PORT" TF_DS_CARD_SEND_CPU="$CARD_SEND_CPU" TF_DS_CARD_RECV_CPU="$CARD_RECV_CPU")
+    SERVE_ENV+=(TF_DS_CARD_SEND_CPU2="$CARD_SEND_CPU2" TF_DS_CARD_RECV_CPU2="$CARD_RECV_CPU2")
+    [ "$CARD_PREFILL" = 0 ] || SERVE_ENV+=(TF_DS_CARD_PREFILL=1)
+    if [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_DS_CARD_LIB="$CARD_LIB" TF_DS_CARD_WEIGHTS="$CARD_WEIGHTS"); fi
+  fi
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)

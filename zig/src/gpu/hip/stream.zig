@@ -26,8 +26,8 @@ pub const Stream = struct {
         try self.d.check(self.d.api.hipStreamSynchronize(self.handle), "hipStreamSynchronize");
     }
 
-    /// Waits at most `ns` for the queued work: Timeout leaves the work running (the caller aborts its request and its
-    /// peer); a kernel that never finishes cannot be cancelled from here.
+    /// Waits at most `ns` for queued work, if the driver's query returns: Timeout leaves the work running (the caller
+    /// aborts its request and its peer); a kernel that never finishes cannot be cancelled from here.
     pub fn synchronizeFor(self: Stream, ns: u64) Error!void {
         const start = nowNs();
         var spin: u32 = 0;
