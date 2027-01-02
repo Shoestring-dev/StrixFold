@@ -14,6 +14,7 @@ const prompt = @import("prompt.zig");
 const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
+const prefill_kl = @import("prefill_kl.zig");
 const draft = @import("draft.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
@@ -31,6 +32,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const nudge_mod = @import("nudge.zig");
 const tri_index = @import("tri_index.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
@@ -281,6 +283,9 @@ pub const Model = struct {
     window_l: ?gpu.DeviceBuffer = null,
     window_g: ?gpu.DeviceBuffer = null,
     window_k: usize = 0,
+    nudge_set: ?nudge_mod.Settings = null, // TF_DS_NUDGE, a test: decode rounds changed by a rounding error (nudge.zig)
+    nudge: ?nudge_mod.Nudge = null,
+    prefill_kl: ?prefill_kl.Run = null, // TF_DS_PREFILL_KL, a test (both ranks alike)
     caches: prompt.Caches,
     blas: blas.Blas,
     rings: []u64, // each layer's window rings, max_streams slots
@@ -508,8 +513,19 @@ pub const Model = struct {
         m.window_l = null;
         m.window_g = null;
         m.window_k = 0;
+        m.nudge = null;
+        m.nudge_set = try nudge_mod.Settings.fromEnv();
+        if (m.nudge_set != null) {
+            if (gpu.backend != .hip or o.world != 2) {
+                std.log.err("dsv41: TF_DS_NUDGE needs a TP2 HIP build", .{});
+                return error.BadSetting;
+            }
+            m.head_argmax = .off; // (a probed round gathers the whole head)
+        }
+        m.prefill_kl = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
+        if (try prefill_kl.settings(m.cfg.layers / 2, o.disk)) |set| m.prefill_kl = .{ .set = set };
         const c = &m.cfg;
         m.stream = try gpu.Stream.init(d, true);
         errdefer m.stream.deinit();
@@ -856,6 +872,7 @@ pub const Model = struct {
             m.cand_buf = null;
         };
         m.cand_fell_back = false;
+        if (m.nudge_set) |x| m.nudge = .{ .h = try a.alloc(u16, round.max_rows * c.hc * c.hidden), .layers = if (x.every) c.layers else 1, .seed = x.seed, .same = x.same };
         logPhase(io, t_all, "model open (ready)", m.w.bytes);
         return m;
     }
@@ -871,6 +888,7 @@ pub const Model = struct {
         if (m.cand_buf) |*b| b.free();
         if (m.img_buf) |*b| b.free();
         if (m.snap_spare) |*b| b.free();
+        if (m.prefill_kl) |*x| x.close();
         if (m.window_l) |*b| b.free();
         if (m.window_g) |*b| b.free();
         m.spans.deinit(m.gpa);
@@ -944,6 +962,7 @@ pub const Model = struct {
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [128]u8 = undefined;
+        var nudge_buf: [16]u8 = undefined;
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -975,6 +994,8 @@ pub const Model = struct {
             .head_argmax = m.head_argmax,
             .draft_head = m.draft_head,
             .round_index = m.round_index,
+            .nudge = if (m.nudge_set) |x| try x.plan(&nudge_buf) else "",
+            .prefill_kl = if (m.prefill_kl) |*x| x.set.text else "",
         });
         return id;
     }
@@ -1021,10 +1042,12 @@ pub const Model = struct {
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (it gathers twice; 1 changes no gather)
         coll_fold_hcpre2: bool = true, // TF_DS_COLL_FOLD_HCPRE2: " coll_fold_hcpre2=0" only when off
-        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" last, only when on
+        round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check", only when on
+        nudge: []const u8 = "", // TF_DS_NUDGE, a test: " nudge=1|2/<seed>|same", only when on
+        prefill_kl: []const u8 = "", // TF_DS_PREFILL_KL, a test: " prefill_kl=<its list>" last, only when set
     };
 
-    pub const plan_text_max = 768; // the longest planText, every optional setting in it
+    pub const plan_text_max = 768 + " prefill_kl=".len + prefill_kl.most_text; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {
@@ -1055,7 +1078,7 @@ pub const Model = struct {
             p.replay_floor, p.aux,    p.gather, p.engram_rows, p.deploy, p.bundle,  p.conf,       kv_format,
             p.strict,
         });
-        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        const b = try std.fmt.bufPrint(buf[a.len..], "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
             if (p.hc_inline) " hc_inline=1" else "",
             img,
@@ -1067,6 +1090,8 @@ pub const Model = struct {
             if (p.draft_head == .check) " draft_head_rows=check" else "",
             if (!p.coll_fold_hcpre2) " coll_fold_hcpre2=0" else "",
             ri,
+            p.nudge,
+            if (p.prefill_kl.len > 0) " prefill_kl=" else "", p.prefill_kl,
         });
         return buf[0 .. a.len + b.len];
     }
@@ -1329,6 +1354,7 @@ pub const Model = struct {
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > m.prefill_chunk or seq.len != start + n) return error.BadChunk;
         try m.coll.configureProducerPoll(n);
+        if (m.prefill_kl) |*x| x.begin(start, n, m.ch.spans.len > 0);
         if (m.split_min > 0) {
             const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
             if (s >= m.split_min or n > m.ch.cap) {
@@ -1414,6 +1440,10 @@ pub const Model = struct {
             }
         }
         for (0..c.layers) |li| {
+            if (m.prefill_kl) |*x| if (x.changes(li)) {
+                try m.stream.synchronize();
+                try x.apply(e, ch, li);
+            };
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
@@ -1681,6 +1711,11 @@ pub const Model = struct {
         var pipe_phase0_done: usize = std.math.maxInt(usize); // Engram layer whose phase-0 gathers were queued early
         var pipe_phase1_done: usize = std.math.maxInt(usize); // Engram layer whose phase-1 gathers were queued early
         for (0..cut) |li| {
+            if (m.prefill_kl) |*x| if (x.changes(li)) {
+                try Zip.flushAll(e, &pend, &pend_e, &pend_unpack);
+                try m.stream.synchronize();
+                for (hs) |ch| try x.apply(e, ch, li);
+            };
             const lay = e.w.layers[li];
             // Overlap phase-0 and phase-1 Engram gathers in side tickets alongside hidden gathers.
             const pipe_rows_at_0 = engram_pipe and li == 0 and pre_read and cut > 1 and e.w.layers[1].engram_wkv != null;
@@ -1885,7 +1920,7 @@ pub const Model = struct {
     /// DIR/<k>-<start>-<n>.bin: u32 n, u32 vocab, u64 start, i32 ids[n + 1] (the rows' tokens and the one after them,
     /// -1 past the prompt), f32 logits[n][vocab] in vocabulary order. For comparing two settings teacher-forced.
     fn dumpWindow(m: *Model, ch: *prompt.Chunk, seq: []const i32) !void {
-        const dir = m.window_dir orelse return;
+        if (m.window_dir == null and m.prefill_kl == null) return; // (the KL check's rows go to its sink, no file)
         const e = &m.eng;
         const hn = e.w.head.n;
         const world = e.world;
@@ -1910,6 +1945,8 @@ pub const Model = struct {
                 @memcpy(logits[(r0 + r) * vocab + k * hn ..][0..hn], blk[(k * rows + r) * hn ..][0..hn]);
             };
         }
+        if (m.rank == 0) if (m.prefill_kl) |*x| if (x.sink) |k| try k.take(k.ctx, ch.start, n, logits);
+        const dir = m.window_dir orelse return;
         m.window_k += 1;
         if (m.rank != 0) return;
         std.mem.writeInt(u32, bytes[0..4], @intCast(n), .little);
@@ -1949,7 +1986,7 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (m.nudge) |*x| try x.forward(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
@@ -2357,8 +2394,10 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .coll_fold_hcpre2 = false,
         .round_index = .check,
+        .nudge = " nudge=2/65535",
+        .prefill_kl = &@as([prefill_kl.most_text]u8, @splat('-')),
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 hipblaslt=2147483647 vision=0123456789abcdef-0123456789abcdef head_argmax=check draft_head_rows=check coll_fold_hcpre2=0 round_index_rows=check nudge=2/65535 prefill_kl=" ++ @as([prefill_kl.most_text]u8, @splat('-'))));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

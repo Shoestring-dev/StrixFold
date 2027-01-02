@@ -26,6 +26,8 @@ const pair_exit = @import("pair_exit.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
+const forced_mod = @import("forced.zig");
+const prefill_kl = @import("prefill_kl.zig");
 const Span = @import("prompt.zig").Span;
 const gpu = @import("gpu");
 /// The vision tower's type (vision.zig: CUDA's vit.zig, HIP's vit_hip.zig); an empty type in a build without one.
@@ -629,6 +631,7 @@ const Lane = struct {
     grammar_rows: u64 = 0, // rows drawn under it, and the host time those draws took (ns)
     grammar_ns: u64 = 0,
     tel: Telemetry = .{},
+    forced: ?forced_mod.At = null, // TF_DS_FORCE: the text it goes through
     seq: u64 = 0, // round_sha's key: the request's number (Lanes.next_seq when its prompt logits were read)
     round: u64 = 0, // and its verify windows so far
 };
@@ -864,6 +867,7 @@ pub const Lanes = struct {
     image_rows_cap: ?usize = null, // test override for m.imageRowsCap() when gpu.backend != .hip
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
+    forced: ?*forced_mod.Forced = null, // TF_DS_FORCE, a test: requests answered with given texts (forced.zig)
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
@@ -1135,8 +1139,13 @@ pub const Lanes = struct {
         var tel: Telemetry = .{};
         if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.split };
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
+        if (self.forced) |x| self.streams.getPtr(s).?.forced = x.begin(gpa, s) catch |err| {
+            _ = self.streams.remove(s);
+            return err;
+        };
         self.used[slot] = true;
         errdefer {
+            if (self.streams.getPtr(s).?.forced) |at| self.forced.?.giveBack(at);
             _ = self.streams.remove(s);
             self.used[slot] = false;
         }
@@ -1217,6 +1226,7 @@ pub const Lanes = struct {
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
+        if (self.streams.getPtr(s).?.forced) |at| try self.forced.?.resumed(at, start);
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
     }
 
@@ -1268,6 +1278,9 @@ pub const Lanes = struct {
             if (f.start > 0 and s.isCancelled()) return error.Cancelled;
             const cf = try self.chunkBegin();
             const n = cf.n;
+            if (m.prefill_kl) |*x| {
+                x.sink = if (self.streams.getPtr(s).?.forced) |at| self.forced.?.sink(at) else null;
+            }
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
@@ -1327,13 +1340,21 @@ pub const Lanes = struct {
                 if (n > self.m.ch.cap and f.replay -| f.start < n -| ch2.cap) n = @min(n, model.chunk_rows);
             }
         }
-        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
+        const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n), .pass = self.klPass(f.s) };
+        if (cf.pass) |p| self.m.prefill_kl.?.pass = p;
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
             try self.flush();
         }
         f.paused = false;
         return cf;
+    }
+
+    /// TF_DS_PREFILL_KL: which of the check's passes this prompt belongs to; null (nothing in the frame) without it.
+    fn klPass(self: *Lanes, s: *lanes.Stream) ?u8 {
+        if (self.m.prefill_kl == null) return null;
+        const l = self.streams.getPtr(s) orelse return prefill_kl.no_pass;
+        return if (l.forced) |at| at.pass else prefill_kl.no_pass;
     }
 
     /// The pass ended here (its first token drawn) or was dropped: the read-ahead joined, its ids and disk pass gone.
@@ -1415,7 +1436,7 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > windowRowsCap(w.held)) return error.WindowTooWide;
+            if (rows > if (l.forced != null) forced_mod.most_rows else windowRowsCap(w.held)) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1429,9 +1450,11 @@ pub const Lanes = struct {
         var greedy = true;
         var want: usize = 1;
         var full = trace_rounds >= 2 or round_sha; // the diagnostics read the full logits whatever the round
+        var forcing = false; // a forced text's rows: every logit to the host, after the round
         for (windows) |w| {
             const l = self.streams.getPtr(w.stream) orelse continue;
             if (l.grammar != null) full = true; // a grammar row reads its row
+            if (l.forced != null) forcing = true;
             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
                 greedy = false;
                 if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
@@ -1440,6 +1463,10 @@ pub const Lanes = struct {
                     want = @max(want, sm.top_k + sampling.margin);
                 }
             };
+        }
+        if (forcing) {
+            full = true;
+            greedy = false;
         }
         // TF_DS_HEAD_ARGMAX: greedy -> half argmaxes, sampled -> half top candidates; rank 1 follows the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
@@ -1460,7 +1487,7 @@ pub const Lanes = struct {
         const t1 = m.now();
         var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
         if (head == .candidates) rows.want = @intCast(want);
-        const read: Model.VerifyRead = switch (head) {
+        const read: Model.VerifyRead = if (forcing) .none else switch (head) {
             .argmax => .argmax,
             .candidates => if (m.head_argmax == .check) .logits else .candidates,
             else => if (greedy) .argmax else .logits,
@@ -1505,6 +1532,9 @@ pub const Lanes = struct {
                 try self.drawWindow(c, w, ids[k][0..w.rows()], tokens, logits, row0, o.sampled);
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
+            } else if (l.forced) |text| {
+                const at: forced_mod.Round = .{ .round = self.forced.?.rounds, .rows = R, .streams = windows.len, .ms = @as(f64, @floatFromInt(t2 - t1)) / 1e6 };
+                for (0..w.rows()) |r| o.sampled[r] = try self.forced.?.row(text, @intCast(w.stream.cache_len - w.stream.prompt_len), r, w.rows(), ids[k][r], row0 + r, at, logits[(row0 + r) * V ..][0..V]);
             } else for (0..w.rows()) |r| {
                 if (use_cand) {
                     o.sampled[r] = if (check_cand)
@@ -1535,6 +1565,7 @@ pub const Lanes = struct {
             }
             l.round += 1;
         }
+        if (forcing) self.forced.?.rounds += 1;
     }
 
     /// A constrained window's draws: row r among the tokens the grammar allows after the reply and the window's rows
@@ -2065,6 +2096,8 @@ pub const Lanes = struct {
         self.used[kv.value.slot] = false;
         s.telemetry_len = kv.value.tel.write(if (self.m.graphs) |*g| g else null, &s.telemetry_buf);
         noteColl(self.m, self.step, 0, "reply end");
+        // the check's next pass must read every prompt itself, never from this one's kept states
+        if (kv.value.forced) |at| if (self.forced.?.ended(at)) self.staleOver(0, std.math.maxInt(usize), null);
         if (kv.value.grammar) |c| {
             const l = kv.value;
             std.log.info("structured reply: {d} rows drawn under its grammar, {d:.1} us a row on the host ({d} token checks, {d} full masks)", .{ l.grammar_rows, @as(f64, @floatFromInt(l.grammar_ns)) / 1e3 / @as(f64, @floatFromInt(@max(l.grammar_rows, 1))), c.checks, c.masks });
@@ -2080,20 +2113,22 @@ const ChunkFrame = struct {
     n: usize,
     replay: usize,
     pre_read: bool,
+    pass: ?u8 = null, // TF_DS_PREFILL_KL (the handshake compares it) alone sends one more byte
 
     fn write(f: ChunkFrame, w: *Wire, gpa: std.mem.Allocator) !void {
         try w.int(gpa, u64, f.start);
         try w.int(gpa, u32, @intCast(f.n));
         try w.int(gpa, u64, f.replay);
         try w.int(gpa, u8, @intFromBool(f.pre_read));
+        if (f.pass) |p| try w.int(gpa, u8, p);
     }
 
-    fn read(r: *Reader) !ChunkFrame {
+    fn read(r: *Reader, has_pass: bool) !ChunkFrame {
         return .{ .start = @intCast(try r.int(u64)), .n = try r.int(u32), .replay = @intCast(try r.int(u64)), .pre_read = switch (try r.int(u8)) {
             0 => false,
             1 => true,
             else => return error.BadFrame,
-        } };
+        }, .pass = if (has_pass) try r.int(u8) else null };
     }
 };
 
@@ -2530,13 +2565,14 @@ test "a GPU failure that left the device faulted ends the follower, any other re
 
 /// A failure of the TP pair itself, after which neither rank can run another primitive: the collectives poisoned
 /// (coll.Error), the control link gone, the ranks out of step.
-fn broken(err: anyerror) bool {
+pub fn broken(err: anyerror) bool {
     return switch (err) {
         error.CollectiveFailed, error.PeerLost, error.Timeout, error.Mismatch, error.Aborted, error.PeerDown, error.OutOfStep, error.FrameTooLong => true,
         // a sticky device fault (illegal address, launch failure): every later call fails, so the pair restarts
         error.DeviceFault => true,
         error.TileSelectMismatch => true, // TF_DS_INDEX_TILE_SELECT=check: the collectives are aborted
         error.GpuContextFailed => true, // (refused: a failed GPU call that left the device faulted)
+        error.KlCheckFailed => true, // (forced.zig, a test: rank 0's results cannot be kept, rank 1 may be in a gather)
         else => false,
     };
 }
@@ -2699,8 +2735,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try followView(m, &seqs, slot, b.base);
             },
             .fill_chunk => {
-                const f = try ChunkFrame.read(&r);
+                const f = try ChunkFrame.read(&r, m.prefill_kl != null);
                 try r.end();
+                if (f.pass) |p| m.prefill_kl.?.pass = p;
                 passes.paused = false;
                 if (f.start + f.n > seqs[slot].items.len) return error.BadChunk;
                 if (f.pre_read != m.preRead(f.start, f.n)) {
@@ -3555,6 +3592,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.spans = .empty;
     m.fill_seq = &.{};
     m.fill_slot = 0;
+    m.prefill_kl = null;
     m.ahead = null;
     m.ahead_planned = false;
     m.eprefetch = null;
@@ -3622,7 +3660,7 @@ const Rank1 = struct {
                 try followView(f.m, &f.seqs, f.slot, b.base);
             },
             .fill_chunk => {
-                f.chunk = try ChunkFrame.read(&r);
+                f.chunk = try ChunkFrame.read(&r, false);
                 try r.end();
                 f.passes.paused = false;
                 try std.testing.expect(f.chunk.start + f.chunk.n <= f.seqs[f.slot].items.len);
@@ -4140,14 +4178,29 @@ test "a chunk's frame carries rank 0's read-ahead plan to rank 1" {
         var r: Reader = .{ .b = w.buf.items };
         _ = try r.int(u8);
         _ = try r.int(u64);
-        const g = try ChunkFrame.read(&r);
+        const g = try ChunkFrame.read(&r, false);
         try std.testing.expectEqual(f, g);
         try std.testing.expectEqual(r.b.len, r.at);
     }
+    // TF_DS_PREFILL_KL, on both ranks or on neither: one byte more, the check's pass; without it today's frame
+    try w.begin(gpa, .fill_chunk, 9);
+    const plain = w.buf.items.len;
+    var k: ChunkFrame = .{ .start = 0, .n = 2048, .replay = 5000, .pre_read = true };
+    try k.write(&w, gpa);
+    try std.testing.expectEqual(plain + 21, w.buf.items.len);
+    k.pass = 2;
+    try w.begin(gpa, .fill_chunk, 9);
+    try k.write(&w, gpa);
+    var rk: Reader = .{ .b = w.buf.items, .at = plain };
+    try std.testing.expectEqual(k, try ChunkFrame.read(&rk, true));
+    try rk.end();
+    rk.at = plain;
+    _ = try ChunkFrame.read(&rk, false);
+    try std.testing.expectError(error.BadFrame, rk.end());
     var bad: [21]u8 = @splat(0);
     bad[20] = 2;
     var rb: Reader = .{ .b = &bad };
-    try std.testing.expectError(error.BadFrame, ChunkFrame.read(&rb));
+    try std.testing.expectError(error.BadFrame, ChunkFrame.read(&rb, false));
 }
 
 test "a pass frame carries the race byte and the streams' draft keys to rank 1" {

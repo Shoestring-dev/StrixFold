@@ -212,6 +212,7 @@ pub const Stream = struct {
     context: std.ArrayList(u32) = .empty,
     pending: ?u32 = null,
     force: std.ArrayList(u32) = .empty,
+    force_rows: []const u8 = &.{}, // a test (dsv41/forced.zig): the forced windows' rows, round by round and over again
     cache_len: u64 = 0,
     finished: bool = false,
     reason: Reason = .none,
@@ -404,6 +405,11 @@ pub const Stream = struct {
     fn stopped(s: *const Stream) bool {
         const c = s.stop_check orelse return false;
         return c.check(c.ptr, s.emitted());
+    }
+
+    /// The most rows of the stream's window in the round to come when its tokens are forced (`usual`: outside a test).
+    pub fn forcedWidth(s: *const Stream, usual: usize) usize {
+        return if (s.force_rows.len > 0) s.force_rows[@intCast(s.rounds % s.force_rows.len)] else usual;
     }
 
     pub fn popForce(s: *Stream) ?u32 {
