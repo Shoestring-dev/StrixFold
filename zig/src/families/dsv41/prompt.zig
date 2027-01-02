@@ -1595,17 +1595,19 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
         kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
-        try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        try tri_norm.route(e.t, ch.gl, kc, lay.laterBias(), c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     } else {
         if (!try tri_norm.gateLogits(e.t, ch.x, lay.gate_w, ch.logits, n, d, c.experts)) {
             try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
             try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
             try e.blas.xwT(ch.xf, ch.gate_f, ch.logits, n, d, c.experts);
         }
-        try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+        try tri_norm.route(e.t, ch.logits, 0, lay.laterBias(), c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
+    // TF_DS_NON_BOS_GUARD: the stream's first token, routed again with the checkpoint's own bias
+    if (lay.gate_b_later != 0 and ch.start == 0) try tri_norm.route(e.t, ch.route_in, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, 1, c.experts, sl);
     try routeSpans(e, ch, lay, shared_id, sl, kc);
 }
 
