@@ -61,6 +61,21 @@ pub const Required = struct {
     engram: []const []const u8 = &.{},
     profile: []const []const u8 = &.{},
     graphs: []const []const u8 = &.{},
+    card: []const []const u8 = &.{},
+
+    /// `card` only when it is not empty: a loader from before it refuses a field it does not know.
+    pub fn jsonStringify(r: Required, w: anytype) !void {
+        try w.beginObject();
+        inline for (@typeInfo(Required).@"struct".field_names) |f| {
+            const ids = @field(r, f);
+            const always = comptime !std.mem.eql(u8, f, "card");
+            if (always or ids.len > 0) {
+                try w.objectField(f);
+                try w.write(ids);
+            }
+        }
+        try w.endObject();
+    }
 };
 
 pub const Manifest = struct {

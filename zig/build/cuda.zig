@@ -33,6 +33,10 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
 };
 
+/// The DeepSeek-V4.1 card's kernels (zig/kernels/cuda/dsv41_card) and their flags: none of torch's defines.
+const card_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link" };
+const card_flags = [_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "-std=c++20" };
+
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
 const torch_flags = [_][]const u8{
     "-D__CUDA_NO_HALF_OPERATORS__",
@@ -42,6 +46,82 @@ const torch_flags = [_][]const u8{
     "--expt-relaxed-constexpr",
     "-std=c++20",
 };
+
+fn nvccVersion(b: *std.Build, nvcc: []const u8) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{ nvcc, "--version" });
+    run.has_side_effects = true;
+    return run.captureStdOut(.{});
+}
+
+/// The oldest nvcc release that takes -std=c++20.
+const card_nvcc_least = 12;
+
+/// Why this nvcc cannot build the card's kernels, or null.
+fn cardNvccWrong(b: *std.Build, nvcc: []const u8) ?[]const u8 {
+    var code: u8 = 0;
+    const text = b.runAllowFail(&.{ nvcc, "--version" }, &code, .ignore) catch |err| return b.fmt("-Dcard-nvcc={s} does not run ({t})", .{ nvcc, err });
+    const key = "release ";
+    const at = (std.mem.indexOf(u8, text, key) orelse return b.fmt("-Dcard-nvcc={s}: its --version names no release, so it is no nvcc", .{nvcc})) + key.len;
+    const release = text[at..std.mem.indexOfAnyPos(u8, text, at, ", \n") orelse text.len];
+    const major = std.fmt.parseInt(u32, release[0 .. std.mem.indexOfScalar(u8, release, '.') orelse release.len], 10) catch 0;
+    if (major >= card_nvcc_least) return null;
+    return b.fmt("-Dcard-nvcc={s} is release {s}: the card's kernels need nvcc {d}.0 or later (-std=c++20)", .{ nvcc, release, card_nvcc_least });
+}
+
+/// What card/card.zig imports: the CUDA runtime without its kernels (libcuda is a dlopen), and the card's fatbins.
+pub const Card = struct {
+    cuda: *std.Build.Module,
+    kernels: *std.Build.Module,
+
+    pub fn addTo(c: Card, m: *std.Build.Module) void {
+        m.addImport("cuda", c.cuda);
+        m.addImport("card_kernels", c.kernels);
+    }
+};
+
+/// The card's half of a build, from its own options (the other CUDA kernels are not built with it); null with neither.
+pub fn cardOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Card {
+    const nvcc = b.option([]const u8, "card-nvcc", "nvcc for the DeepSeek-V4.1 card's kernels: the HIP server is then built with the card's half");
+    const prebuilt = b.option([]const u8, "card-fatbins", "instead of -Dcard-nvcc: absolute directory of the card's prebuilt <name>.fatbin files");
+    const sms = b.option([]const u8, "card-sm", "SASS targets of the card's kernels, comma separated (default 86,89: RTX 3080, RTX 4090)") orelse "86,89";
+    const step = b.step("dsv41-card-fatbins", "The card's fatbins alone into zig-out/card-fatbins (-Dcard-fatbins takes that directory)");
+    if (nvcc == null and prebuilt == null) {
+        step.dependOn(&b.addFail("dsv41-card-fatbins needs a CUDA compiler: -Dcard-nvcc=/path/to/nvcc").step);
+        return null;
+    }
+    if (nvcc != null and prebuilt != null) @panic("-Dcard-nvcc and -Dcard-fatbins: one of them");
+    const files = b.addWriteFiles();
+    if (nvcc) |tool| if (cardNvccWrong(b, tool)) |why| files.step.dependOn(&b.addFail(why).step); // ends whatever takes the kernels
+    const version = if (nvcc) |tool| nvccVersion(b, tool) else null;
+    var root: []const u8 = "";
+    for (card_kernels) |name| {
+        const file = b.fmt("{s}.fatbin", .{name});
+        const image = if (nvcc) |tool|
+            fatbinWith(b, tool, version.?, &card_flags, .{ .name = name, .src = b.fmt("dsv41_card/{s}", .{name}), .flags = &.{} }, sms)
+        else
+            b.graph.cwdRelativePath(b.pathJoin(&.{ prebuilt.?, file }));
+        _ = files.addCopyFile(image, file);
+        root = b.fmt("{s}pub const {s} align(16) = @embedFile(\"{s}\").*;\n", .{ root, name, file });
+        step.dependOn(&b.addInstallFile(image, b.fmt("card-fatbins/{s}", .{file})).step);
+    }
+    return .{ .cuda = runtime(b, target, optimize, &.{}), .kernels = b.createModule(.{ .root_source_file = files.add("card_kernels.zig", root) }) };
+}
+
+/// The CUDA family's module with card/card.zig, for the card's tests. Its kernels are empty: a program reads fatbins.
+fn withCard(b: *std.Build, dsv41: *std.Build.Module) *std.Build.Module {
+    var root: []const u8 = "";
+    for (card_kernels) |name| root = b.fmt("{s}pub const {s} align(16) = [0]u8{{}};\n", .{ root, name });
+    dsv41.addImport("card_build", cardBuild(b, true));
+    dsv41.addImport("card_kernels", b.createModule(.{ .root_source_file = b.addWriteFiles().add("card_kernels.zig", root) }));
+    return dsv41;
+}
+
+/// `card_build` of a dsv41 module: whether it has `cuda` and `card_kernels` for card/card.zig.
+pub fn cardBuild(b: *std.Build, on: bool) *std.Build.Module {
+    const o = b.addOptions();
+    o.addOption(bool, "on", on);
+    return o.createModule();
+}
 
 /// core/stagger.zig, the segment schedule the Metal and CUDA runners share, as its own module (no imports).
 fn stagger(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -85,11 +165,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files to embed");
     const sms = b.option([]const u8, "sm", "SASS targets, comma separated (121; later 120,89)") orelse "121";
     // the compiler's version text is an input of every fatbin, so a new nvcc rebuilds them all
-    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) blk: {
-        const run = b.addSystemCommand(&.{ nvcc.?, "--version" });
-        run.has_side_effects = true;
-        break :blk run.captureStdOut(.{});
-    } else null;
+    const version: ?std.Build.LazyPath = if (prebuilt == null and nvcc != null) nvccVersion(b, nvcc.?) else null;
     var images: [kernels.len]?std.Build.LazyPath = @splat(null);
     const fatbin_step = b.step("fatbins", "Build and install the CUDA kernel fatbins alone");
     for (kernels, &images) |k, *image| {
@@ -164,6 +240,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("lanes", mods.lanes);
     ds_lanes.addImport("log_time", logTime(b, target, optimize));
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    // the NVIDIA card of a decode round (card/card.zig) with a host thread in the iGPU's place
+    const ds_card = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/round_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_card.addImport("dsv41", withCard(b, engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
+    ds_card.addImport("cuda", cuda);
+    b.step("tf-dsv41-card-round", "Whole rounds through the card's scheduler, on made-up inputs: agreement, faults, memory, weights").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-round", .root_module = ds_card }), .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 
@@ -172,6 +253,7 @@ fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // DeepSeek-V4.1-Flash (our port): its module reads the runtime and the lane core, as Nemotron's does
     const dsv41 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/dsv41.zig"), .target = target, .optimize = optimize, .link_libc = true });
     dsv41.addImport("cuda", cuda);
+    dsv41.addImport("card_build", cardBuild(b, false));
     // the family's backend-neutral GPU module over this runtime (zig/src/gpu/cuda_facade.zig, tools/dsv41-hip/ADAPTER.md D1)
     const gpu = b.createModule(.{ .root_source_file = b.path("zig/src/gpu/cuda_facade.zig"), .target = target, .optimize = optimize, .link_libc = true });
     gpu.addImport("cuda", cuda);
@@ -251,6 +333,31 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
         m.addImport("log_time", logTime(b, host, .debug));
         step.dependOn(&b.addExecutable(.{ .name = name, .root_module = m }).step);
     }
+    // the card rounds' shared memory: slab.zig against the header the CUDA and HIP kernels include
+    const slab = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/slab_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    slab.addImport("card_slab_h", b.addTranslateC(.{ .root_source_file = b.path("zig/kernels/dsv41_card_slab.h"), .target = host, .optimize = .debug }).createModule());
+    const slab_tests = b.addRunArtifact(b.addTest(.{ .root_module = slab }));
+    const card_step = b.step("test-dsv41-card", "The card rounds' shared memory: layout, C header, epoch and split rules (no GPU work)");
+    card_step.dependOn(&slab_tests.step);
+    step.dependOn(&slab_tests.step);
+    // Linux only, as the card is: futexes, sendmsg, TCP options
+    if (host.result.os.tag == .linux) {
+        // the card scheduler's argument structs and limits against the kernels' C headers
+        const glue = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.zig"), .target = host, .optimize = .debug, .link_libc = true });
+        glue.addImport("dsv41", withCard(b, engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core).dsv41));
+        glue.addImport("cuda", cuda);
+        glue.addImport("glue_h", b.addTranslateC(.{ .root_source_file = b.path("zig/src/families/dsv41/card/glue_test.h"), .target = host, .optimize = .debug }).createModule());
+        glue.addCSourceFile(.{ .file = b.path("zig/src/families/dsv41/card/glue_test.c"), .flags = &.{"-std=c11"} });
+        const glue_tests = b.addRunArtifact(b.addTest(.{ .root_module = glue }));
+        b.step("test-dsv41-card-glue", "The card scheduler's structs, limits and builders against the kernels' C headers (no GPU work)").dependOn(&glue_tests.step);
+        step.dependOn(&glue_tests.step);
+        // the ranks' second connection over loopback, and its benchmark for two nodes
+        const link = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/card_link_main.zig"), .target = host, .optimize = .safe, .link_libc = true });
+        const link_tests = b.addRunArtifact(b.addTest(.{ .root_module = link }));
+        card_step.dependOn(&link_tests.step);
+        step.dependOn(&link_tests.step);
+        b.step("dsv41-card-link", "tf-dsv41-card-link into zig-out/bin: the card link's checks and times, loopback or two nodes (no GPU)").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "tf-dsv41-card-link", .root_module = link }), .{}).step);
+    }
     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
     cli.addImport("cuda", cuda);
     cli.addImport("core", mods.core);
@@ -292,9 +399,13 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
 
 /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
 fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kernel, sms: []const u8) std.Build.LazyPath {
+    return fatbinWith(b, nvcc, version, &torch_flags, k, sms);
+}
+
+fn fatbinWith(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, base: []const []const u8, k: Kernel, sms: []const u8) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ nvcc, "-fatbin" });
     run.addFileInput(version);
-    run.addArgs(&torch_flags);
+    run.addArgs(base);
     run.addArgs(k.flags);
     const a = if (k.arch_specific) "a" else "";
     var it = std.mem.tokenizeScalar(u8, sms, ',');

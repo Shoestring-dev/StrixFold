@@ -44,6 +44,7 @@ const Job = struct {
 
 /// Rank 1's exit without libc exit(): the dlopened GPU runtime's fini list faults once the device is torn down.
 fn rank1Exit(code: u8) noreturn {
+    dsv41.pair_exit.hangUp();
     std.c._exit(code);
 }
 
@@ -71,6 +72,7 @@ pub fn main(init: std.process.Init) !u8 {
         .port = try std.fmt.parseInt(u16, args[6], 10),
         .kit_dir = args[7],
         .open_coll = if (gpu.backend == .hip) dsv41.tcp_coll.open else null,
+        .open_link = if (gpu.backend == .hip) dsv41.card_link.open else null,
         .attn_side = gpu.backend == .hip, // --attn-side 0: off (rank 0: TF_DS_ATTN_SIDE)
     };
     var requests_file: ?[]const u8 = null;

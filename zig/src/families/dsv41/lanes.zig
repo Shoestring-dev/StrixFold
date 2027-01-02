@@ -18,6 +18,7 @@ const lanes = @import("lanes");
 const model = @import("model.zig");
 const coll_mod = @import("coll.zig");
 const round = @import("round.zig");
+const card_state = @import("card/state.zig");
 const draft = @import("draft.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
@@ -1830,6 +1831,11 @@ pub const Lanes = struct {
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
             try self.flush();
         }
+        // ended first: after a failure here the errdefers' free may wait for the device without end
+        if (self.m.card) |x| card_state.beforeSave(&x.side, &self.m.eng, &self.m.caches, self.m.rings, l.slot, at) catch |err| {
+            ended(err);
+            return err;
+        };
         self.m.snapCopy(l.slot, sn.buf.ptr, true) catch |err| {
             // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
             self.sendDrop(sn.id) catch {};
@@ -2577,6 +2583,7 @@ const PeerWatch = struct {
             _ = std.c.nanosleep(&tick, null);
             if (stop.load(.acquire)) return;
             for (followers, 1..) |l, rank| if (l) |f| if (f.peerGone()) {
+                if (pair_exit.leaving.load(.acquire)) return; // (this rank's own hangUp)
                 std.log.err("dsv41: rank {d}'s end of the control link closed", .{rank});
                 ended(error.PeerDown);
                 return;
@@ -2756,9 +2763,14 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
+                if (m.card) |x| card_state.beforeSave(&x.side, &m.eng, &m.caches, m.rings, s, 0) catch |err| {
+                    try refused(m, err);
+                    continue;
+                };
                 var b = try m.snapTake();
                 m.snapCopy(s, b.ptr, true) catch |err| {
                     try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
+                    if (m.card != null) return error.CollectiveFailed; // (rank 0 may have kept the state)
                     b.free();
                     continue;
                 };
@@ -3555,6 +3567,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.spans = .empty;
     m.fill_seq = &.{};
     m.fill_slot = 0;
+    m.card = null;
     m.ahead = null;
     m.ahead_planned = false;
     m.eprefetch = null;
@@ -4240,6 +4253,7 @@ test "a failed pair ends rank 0 with status 3 even when an atexit handler never 
 test "fillStart refuses TooManyImageRows before placement without evicting another chat's kept state" {
     const gpa = std.testing.allocator;
     var m: Model = undefined;
+    m.card = null;
     m.context_cap = 2 * model.chunk_rows;
     m.eng.round_rows = 4;
     m.streams = 1;
@@ -4264,6 +4278,7 @@ test "fillStart refuses TooManyImageRows when placeResume would drop kept state 
     const gpa = std.testing.allocator;
     const c = model.chunk_rows;
     var m: Model = undefined;
+    m.card = null;
     m.context_cap = 12 * c;
     m.pool_cap = 12 * c;
     m.cfg.window = 4;
