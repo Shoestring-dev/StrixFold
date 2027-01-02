@@ -162,6 +162,7 @@ pub const Engine = struct {
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: the rounds' and the drafter's expert launches by rows
     dense_fuse: exl3_linear.FuseMode = .off, // TF_DS_DENSE_FUSE: a decode window's wo_a and wo_b in one launch
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: the ranks split a decode round's index selection by rows
+    split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: a round_index split's layers before the candidate source by keys (index_keys.zig); check: round.checkIndexRows
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
